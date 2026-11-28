@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { err, ok, type ToolDef } from "agent-runtime";
-import { actingFor, authorisation } from "../../agent/acting.ts";
+import { actingFor, authorisation, type Acting } from "../../agent/acting.ts";
 import { createJob, runningJobs, type JobKind } from "../../store/jobs.ts";
 import { defineCapability } from "../types.ts";
 import { callDesk, parseDeskReply, type DeskConfig, type DeskHandoff, type DeskStatus } from "./desk.ts";
@@ -50,9 +50,17 @@ import { wakeRoute } from "./wake.ts";
  * whose policy says `delegate: [workstream]` lets its operators use them (the owner decided this, so a
  * group can use the desk without him; agent/acting.ts). That is safe to hand over because nothing here
  * writes by itself: the reads only read (within the chat's products), and whatever a request would change
- * waits on an approval card on the OWNER's phone. An operator's request says so in what the desk reads
- * (`requesterMark`), so the desk does not take it for the owner's, and its job records the operator
+ * waits on an approval card on the OWNER's phone. An operator's request says so to the desk as data,
+ * `requester: "operator"` with the chat's title as its `group`, and workstream composes the line the desk
+ * reads from it, so the desk does not take it for the owner's; its job records the operator here
  * (`authorisedBy`).
+ *
+ * PEOPLE BY ROLE, NOT BY NAME. workstream does not know the names people go by here (the owner's Telegram
+ * name, an operator's): a name in a request reads to the desk as a stranger, and travels on into what it
+ * relays. So who asked goes as that role, never an id or a name, and the model is told to name people in the
+ * message as "the owner" or "a group operator" (the tool's `message`, the WORKSTREAM section). workstream's
+ * docs/decisions/desk-sources.md, "People by role". A workstream older than `requester` drops it unread,
+ * and the request then reads as the owner's: deploy workstream first.
  *
  * POLICY can narrow it per chat (home/policy.yaml, src/policy/): `workstream: { products: [widgetry] }` (or
  * the design's name for it, `workstream-read`) lets that chat ask and read only those products: every tool
@@ -89,16 +97,19 @@ The owner's software work runs in workstream. Two ways in:
 
 - **To look something up** (what is waiting on him, how a workstream or PR is going, what a session said or asked), use the \`workstream_*\` read tools: they answer right away, in this turn. Start with \`workstream_waiting\`, or \`workstream_list_products\` to resolve a name.
 - **To have something looked into or done** (research in the code, a message or answer to a session, opening a workstream), \`ask_workstream\` brings it to that product's desk (anything that would change something waits for the owner's approval on his phone). It returns a job id at once; the desk's answer arrives later in this chat as a job event. So after asking, tell the owner briefly that you asked, and end your turn: do not wait or check on it. To follow up on an answer (a clarification, the next question on the same thing), pass its request id as \`request\`. An answer that says the desk handed the work on (a message to a session, a workstream it opened) means the work has started, not finished: tell the chat it was handed off, and that the owner follows it in workstream.
-- **When a group's operator asks** (in a group whose policy delegates workstream to its operators), both work for them too. But anything that would change something (a message or answer to a session, opening a workstream, anything the desk would do rather than look up) happens only once the owner approves it on his phone: say so when you ask the desk for them, and do not promise it is done until the answer says it was.`;
+- **When a group's operator asks** (in a group whose policy delegates workstream to its operators), both work for them too. But anything that would change something (a message or answer to a session, opening a workstream, anything the desk would do rather than look up) happens only once the owner approves it on his phone: say so when you ask the desk for them, and do not promise it is done until the answer says it was.
+- **Name people by role, not by name, in what you send the desk.** It does not know anyone's name here: write "the owner" for the owner, "a group operator" for an operator, "someone in the group" for anyone else. Whether an operator asked is told to the desk for you.`;
 
 function positive(v: string | undefined, fallback: number): number {
   const n = Number(v);
   return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
-/** The line an operator's request opens with, so the desk knows the owner did not ask it himself. */
-export const requesterMark = (userId: number, chatTitle: string | null | undefined): string =>
-  `(Asked by a group operator, Telegram user ${userId}${chatTitle ? `, in "${chatTitle}"` : ""}: not the owner himself. Anything it would change still waits for the owner's approval.)`;
+/** Who asked, as `tell_desk` takes it (see the header, PEOPLE BY ROLE): an operator with the chat's title as its group. */
+export function requesterArgs(acting: Acting | null, chatTitle: string | null | undefined): { requester: "owner" } | { requester: "operator"; group?: string } {
+  if (acting?.by !== "operator") return { requester: "owner" };
+  return { requester: "operator", ...(chatTitle ? { group: chatTitle } : {}) };
+}
 
 /** What a job records of a desk answer it must not take for its own (see the header, A FOLLOW-UP). */
 interface Stale {
@@ -190,7 +201,10 @@ export const workstream = defineCapability<WorkstreamConfig>({
         (only ? ` From this chat, only these products: ${listed(only)}.` : ""),
       inputSchema: {
         product: z.string().min(1).describe("The product, by id or name"),
-        message: z.string().min(1).describe("The request, in the owner's words where you have them"),
+        message: z
+          .string()
+          .min(1)
+          .describe('The request, in the owner\'s words where you have them, but naming people by role ("the owner", "a group operator"), never by name: the desk does not know them'),
         request: z.string().optional().describe("An earlier request's id (from its job), to follow up on it in the same desk conversation"),
       },
       async handler({ product, message, request }) {
@@ -208,11 +222,10 @@ export const workstream = defineCapability<WorkstreamConfig>({
           if (now.status === "running" || now.status === "waiting-approval") return err(`The desk is still working on request ${request} (${now.status}). Wait for its answer, then follow up.`);
         }
         const acting = actingFor(state, "ask_workstream");
-        const said = acting?.by === "operator" ? `${requesterMark(acting.userId, chat.title)}\n\n${message}` : message;
         let reply;
         try {
           // wait: 0 returns the request id at once; the answer is woken for and polled (see the header).
-          reply = parseDeskReply(await callDesk(cfg, "tell_desk", { product, message: said, wait: 0, ...(request ? { request } : {}) }));
+          reply = parseDeskReply(await callDesk(cfg, "tell_desk", { product, message, wait: 0, ...requesterArgs(acting, chat.title), ...(request ? { request } : {}) }));
         } catch (e) {
           return err(`The workstream desk did not take the request: ${e instanceof Error ? e.message : String(e)}`);
         }

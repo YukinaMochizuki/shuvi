@@ -205,8 +205,8 @@ delegate: [workstream]
       expect(a.toolResults[1]!.result.isError).toBe(true);
       expect(a.toolResults[2]!.result.isError).toBeFalsy();
       const told = desk.calls.find((c) => c.tool === "tell_desk")!;
-      expect(String(told.args.message)).toStartWith(`(Asked by a group operator, Telegram user ${ALICE}, in "Friends": not the owner himself.`);
-      expect(String(told.args.message)).toEndWith("\n\nis the login PR merged?");
+      // Who asked goes as a role, with the group's name; the message itself is the model's, with no id or mark in it.
+      expect(told.args).toEqual({ product: "widgetry", message: "is the login PR merged?", wait: 0, requester: "operator", group: "Friends" });
       const job = db.$client.query("select owner_authorised as o, authorised_by as by from jobs where kind = 'workstream'").get() as { o: number; by: number };
       expect(job).toEqual({ o: 0, by: ALICE });
       closeTurn(db);
