@@ -49,8 +49,11 @@ export class FakeDesk {
     const failed = (name: string, m: string) => ({ ...text(`${name} failed: ${m}`), isError: true });
     server.registerTool(
       "tell_desk",
-      { description: "tell", inputSchema: { product: z.string(), message: z.string(), request: z.string().optional(), wait: z.number().optional() } },
-      async (a: { product: string; message: string; request?: string; wait?: number }) => {
+      {
+        description: "tell",
+        inputSchema: { product: z.string(), message: z.string(), request: z.string().optional(), wait: z.number().optional(), requester: z.enum(["owner", "operator"]).optional(), group: z.string().optional() },
+      },
+      async (a: { product: string; message: string; request?: string; wait?: number; requester?: string; group?: string }) => {
         this.calls.push({ tool: "tell_desk", args: a });
         if (!this.products.has(a.product)) return failed("tell_desk", `no product "${a.product}"; list_products names them`);
         if (a.request) {

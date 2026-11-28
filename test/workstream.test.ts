@@ -101,7 +101,9 @@ describe("ask_workstream as a job", () => {
     const adapter = await turnWith(db, [{ tool: "ask_workstream", args: { product: "widgetry", message: "is the login PR merged?" } }]);
     expect(adapter.calls[0]!.tools).toContain("ask_workstream");
     expect(adapter.calls[0]!.systemPrompt).toContain("## Workstream");
-    expect(desk.calls.at(-1)).toEqual({ tool: "tell_desk", args: { product: "widgetry", message: "is the login PR merged?", wait: 0 } });
+    // People go to the desk by role: the prompt says so, and who asked is a field, not a name in the text.
+    expect(adapter.calls[0]!.systemPrompt).toContain("Name people by role, not by name");
+    expect(desk.calls.at(-1)).toEqual({ tool: "tell_desk", args: { product: "widgetry", message: "is the login PR merged?", wait: 0, requester: "owner" } });
     const [job] = runningJobs(db);
     expect(job).toMatchObject({ kind: "workstream", report: "poll", chatId: ownerChatId(db), originSeq: origin, title: "widgetry: is the login PR merged?" });
     const request = String(job!.spec.request);
@@ -285,7 +287,7 @@ describe("following up on a request", () => {
     ownerSays(db, "why?");
     const adapter = await turnWith(db, [{ tool: "ask_workstream", args: { product: "widgetry", message: "why SQLite?", request } }]);
     desk.followUpLeavesAnswer = false;
-    expect(desk.calls.findLast((c) => c.tool === "tell_desk")!.args).toEqual({ product: "widgetry", message: "why SQLite?", wait: 0, request });
+    expect(desk.calls.findLast((c) => c.tool === "tell_desk")!.args).toEqual({ product: "widgetry", message: "why SQLite?", wait: 0, requester: "owner", request });
     const second = runningJobs(db)[0]!;
     expect(second.id).not.toBe(first.id);
     expect(second.spec).toMatchObject({ request, stale: { status: "answered", turn: "answered:t1", text: "SQLite." } });
