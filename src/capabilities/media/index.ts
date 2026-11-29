@@ -6,7 +6,7 @@ import { computersFor, localSheet, SHEET_DESCRIPTION, SHEET_FILE_NOTE, sheetSche
 import { sheetActsForOwner, sheetOptions, type SheetArgs } from "../computer/media.ts";
 import { actingFor, authorisation } from "../../agent/acting.ts";
 import { defineCapability, policyDelegates, policyEnables } from "../types.ts";
-import { AUTOREAD_HOLD_MS, AUTOREAD_MAX_CHARS, AUTOREAD_READ_MS, autoread, autoreadHolds, autoreadParts, type Autoread, type AutoreadConfig } from "./autoread.ts";
+import { AUTOREAD_HOLD_MS, AUTOREAD_READ_MS, autoread, autoreadHolds, autoreadParts, notesWithout, WHY_NOT, type Autoread, type AutoreadConfig } from "./autoread.ts";
 import { FETCH_JOB_KIND, fetchJobKind, startFetch } from "./fetch.ts";
 import { JOIN_WAIT_MS, joinedProbe, preparedLines, pruneResults, startPrewarms } from "./prewarm.ts";
 import { readTools, SAVE_NOTE } from "./read.ts";
@@ -46,9 +46,9 @@ import { probeText, subsText } from "./text.ts";
  *             asking twice (single-flight, across the server and the runner child, through the store).
  *             video_probe asks porchkit itself, whose probe cache the read filled. Each is recorded with
  *             whether a turn then used it: the console's turn view shows "prewarmed: used / unused".
- *   auto-read a message that opens a turn with one or two links and at most SHUVI_AUTOREAD_MAX_CHARS of its own
- *             text, from a sender the boundary lets call read_link, opens with its links already read
- *             (autoread.ts): `holds` keeps its turn from opening while its prewarm is in flight (at most
+ *   auto-read a message that opens a turn with a link, whatever its length, from a sender the boundary lets
+ *             call read_link, opens with its first two links already read (autoread.ts; no rule on its length):
+ *             `holds` keeps its turn from opening while their prewarm is in flight (at most
  *             SHUVI_AUTOREAD_WAIT_SEC; never a message a running turn would append); then, in the runner child
  *             before the driver (`prepare`), each link whose prewarm answered is read by read_link's own handler,
  *             through the turn's boundary (authority, redaction, the prewarm's join and accounting), recorded as
@@ -56,6 +56,8 @@ import { probeText, subsText } from "./text.ts";
  *             shows what it gave as an unforgeable framework part after the message, instead of the
  *             "(Prepared: …)" line. A prewarm past the cap, failed or refused: as without it. A read that fails,
  *             runs past its cap or is stopped: not retried, a note says so. The framework still never speaks.
+ *             Every message with links in a turn gets a transcript note saying what auto-read did with each,
+ *             and why not (autoread.ts `WHY_NOT`); where the chat's policy leaves media out, `unprepared` says so.
  *   section   reading links, then videos; with auto-read on, one sentence says a link may arrive already read.
  *   jobs      `video_fetch`: porchkit's download, then a resumable copy onto the computer (fetch.ts).
  *   loops     `media-prune`: drop prewarm answers older than an hour (the accounting stays).
@@ -70,9 +72,8 @@ import { probeText, subsText } from "./text.ts";
  *   SHUVI_MEDIA_JOIN_WAIT_SEC   how long video_probe waits on a prewarm of its link still in flight before
  *                               asking porchkit itself (default 15: a prewarm lost to a restart never ends)
  *   SHUVI_AUTOREAD              "off" turns auto-read off (default on)
- *   SHUVI_AUTOREAD_MAX_CHARS    the most characters of a message's own text, links removed and trimmed, for it to
- *                               be auto-read (default 40)
- *   SHUVI_AUTOREAD_WAIT_SEC     the longest a qualifying message's turn is held for its prewarm (default 8)
+ *   SHUVI_AUTOREAD_WAIT_SEC     the longest a qualifying message's turn is held for its prewarm (default 15, as
+ *                               read_link's join wait)
  *   SHUVI_AUTOREAD_READ_SEC     the longest the framework's read of one link may take before the turn goes on
  *                               without it (default 10)
  */
@@ -94,7 +95,7 @@ export const FETCH_NOTE =
 
 /** The sentence the reading section adds where auto-read is on. */
 export const AUTOREAD_SENTENCE =
-  'A link in a short message may arrive already read: its content follows the message between "[⚙ #N\'s link, read by the framework …]" and "[⚙ end of #N\'s link]", and you then need not call read_link for it.';
+  'A message\'s links (its first two) may arrive already read: each one\'s content follows the message between "[⚙ #N\'s link, read by the framework …]" and "[⚙ end of #N\'s link]", and you then need not call read_link for it.';
 
 /** The reading part of the section; `computer`: save_link is there; `autoread`: links may arrive already read. */
 export function readSection(computer: boolean, delegated = false, autoread = false): string {
@@ -163,7 +164,6 @@ export function mediaConfig(env: Record<string, string | undefined>): MediaConfi
     env.SHUVI_AUTOREAD === "off"
       ? null
       : {
-          maxChars: positive(env.SHUVI_AUTOREAD_MAX_CHARS, AUTOREAD_MAX_CHARS),
           holdMs: positive(env.SHUVI_AUTOREAD_WAIT_SEC, AUTOREAD_HOLD_MS / 1000) * 1000,
           readMs: positive(env.SHUVI_AUTOREAD_READ_SEC, AUTOREAD_READ_MS / 1000) * 1000,
         };
@@ -347,7 +347,12 @@ export const media = defineCapability<MediaConfig>({
     return !!cfg.autoread && autoreadHolds(ctx, event, now, cfg.autoread);
   },
   async prepare(events, ctx, cfg) {
-    return cfg.autoread ? autoread(events, ctx, cfg.autoread) : undefined;
+    if (cfg.autoread) return autoread(events, ctx, cfg.autoread);
+    notesWithout(events, ctx.note, WHY_NOT.off);
+    return undefined;
+  },
+  unprepared(events, ctx) {
+    notesWithout(events, ctx.note, WHY_NOT.mediaOff);
   },
   perceive(event, _cfg, { db, prepared }): ToolContent[] {
     if (!db || event.kind !== "message") return [];

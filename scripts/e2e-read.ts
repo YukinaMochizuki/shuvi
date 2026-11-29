@@ -5,20 +5,23 @@
  *   fake Telegram ⇄ shuvi server ⇄ runner child ⇄ real Claude Code CLI ⇄ fake Anthropic;  the media
  *   capability ⇄ a fake porchkit (test/fake-porchkit.ts, its `/read`);  the computer ⇄ a fake Hangar
  *
- *   1. the owner sends an X post's link in a LONG message (no auto-read): the server reads it at once (`/read`,
- *      speculative) while the turn starts; the turn's input says it is prepared; the turn calls read_link, which
- *      joins the prewarm and reads it again normally; what the model receives is text and FOUR images (2
- *      pictures, the video's poster and its contact sheet), never a file key, a porchkit path or the token;
- *      web_fetch is not offered (porchkit is configured), read_link and save_link are
+ *   1. TODAY'S PATH, on a first server run with SHUVI_AUTOREAD=off (every message with a link is auto-read now,
+ *      whatever its length, so the switch is how the path without it is reached): the owner sends an X post's
+ *      link in a long message: the server reads it at once (`/read`, speculative) while the turn starts; the
+ *      turn's input says it is prepared; the turn calls read_link, which joins the prewarm and reads it again
+ *      normally; what the model receives is text and FOUR images (2 pictures, the video's poster and its
+ *      contact sheet), never a file key, a porchkit path or the token; web_fetch is not offered (porchkit is
+ *      configured), read_link and save_link are; the transcript says auto-read is off. Then the server is
+ *      stopped (SIGTERM) and started again on the same data dir with auto-read on, for everything after.
  *      1b. AUTO-READ: the same link with a few words: the turn is held for the prewarm, the framework reads it
  *      through read_link before the model runs, and the model's FIRST request already carries the post (text
  *      and its four images) as a framework part; no read_link call; the transcript's step is the framework's;
  *      the time from the message to the model having the post is compared with 1's
+ *      1d. a message calling her with three @mentions and a long question (production #8605): auto-read too
  *      1c. a prewarm past the cap (SHUVI_AUTOREAD_WAIT_SEC): as in 1, the "(Preparing: …)" line and the model's
- *      own read_link
- *   2. the owner asks about a long article (a short message: auto-read reads its first part): the server
- *      prewarms it too (every link is read, not only posts); read_link gives the first part and how to read on;
- *      the model
+ *      own read_link; the transcript says why it was not read ahead
+ *   2. the owner asks about a long article (auto-read reads its first part): the server prewarms it too (every
+ *      link is read, not only posts); read_link gives the first part and how to read on; the model
  *      reads on with offset, then saves the whole text and the page as received with save_link: both land
  *      in ~/inbox on the computer, byte for byte
  *   3. the owner asks her to open a shop: her own browser (porchkit's `/browse`, the fake's made-up shop):
@@ -109,6 +112,7 @@ const SCRIPT: Array<[RegExp, (text: string) => Response]> = [
   [/Saved on your computer: ~\/inbox\//, () => say("Saved it on your computer.")],
   [/\(from character 20,000 of/, () => use("save_link", { url: LONG_PAGE, what: "both" })],
   [/To read on, call read_link again with offset: 20000/, () => use("read_link", { url: LONG_PAGE, offset: 20000 })],
+  [/what is this post actually claiming/, (t) => say(`Mentions: ${/\[⚙ #\d+'s link, read by the framework/.test(t) && /Post on X by Example Person/.test(t) ? "had it" : "did not have it"}, ${t.split('"type":"image"').length - 1} image(s).`)],
   [/any good\?/, (t) => ((firstRequestOfAutoread = t), postSeenAt.push(Date.now()), say(`Auto-read: ${/Post on X by Example Person/.test(t) ? "had it" : "did not have it"}, ${t.split('"type":"image"').length - 1} image(s).`))],
   [/Post on X by Example Person/, (t) => ((postResult = t), postSeenAt.push(Date.now()), say(postReply(t.split('"type":"image"').length - 1)))],
   [/and this one\?/, () => use("read_link", { url: X_POST })],
@@ -164,23 +168,30 @@ const env: Record<string, string | undefined> = {
 delete env.SHUVI_WEB; // the web capability on: web_fetch must still not be offered
 delete env.SHUVI_TAVILY_API_KEY;
 let serverOut = "";
-const server = Bun.spawn([process.execPath, "src/server/main.ts"], { env, stdout: "pipe", stderr: "pipe", detached: true });
-for (const [from, to] of [
-  [server.stdout, process.stdout],
-  [server.stderr, process.stderr],
-] as const) {
-  void (async () => {
-    const dec = new TextDecoder();
-    for await (const chunk of from) {
-      const s = dec.decode(chunk);
-      serverOut += s;
-      to.write(s);
-    }
-  })();
+let server: ReturnType<typeof Bun.spawn> | null = null;
+/** Start the server, with `extra` over `env`; resolves once it says it is up. */
+async function startServer(extra: Record<string, string> = {}) {
+  const from = serverOut.length;
+  const s = Bun.spawn([process.execPath, "src/server/main.ts"], { env: { ...env, ...extra }, stdout: "pipe", stderr: "pipe", detached: true });
+  server = s;
+  for (const [stream, to] of [
+    [s.stdout, process.stdout],
+    [s.stderr, process.stderr],
+  ] as const) {
+    void (async () => {
+      const dec = new TextDecoder();
+      for await (const chunk of stream as ReadableStream<Uint8Array>) {
+        const t = dec.decode(chunk);
+        serverOut += t;
+        to.write(t);
+      }
+    })();
+  }
+  await until("the server to start", () => serverOut.slice(from).includes("shuvi server:"), 20_000);
 }
 function cleanup() {
   try {
-    process.kill(-server.pid, "SIGKILL");
+    if (server) process.kill(-server.pid, "SIGKILL");
   } catch {}
   tg.stop();
   porch.stop();
@@ -196,14 +207,19 @@ async function replied(text: string, what: string) {
 }
 const db = openDb(join(dataDir, "shuvi.db"));
 const turnsIdle = () => (db.$client.query("select count(*) as n from turns where status = 'running'").get() as { n: number }).n === 0;
-await until("the server to start", () => serverOut.includes("shuvi server:"), 20_000);
+// Today's path first: auto-read off for this first run (every message with a link is auto-read otherwise).
+await startServer({ SHUVI_AUTOREAD: "off" });
 
 const turnRow = (id: number) => db.$client.query("select id, timings from turns where id = ?").get(id) as { id: number; timings: string | null };
 const lastTurn = () => (db.$client.query("select max(id) as id from turns").get() as { id: number }).id;
 const marks = (id: number) => JSON.parse(turnRow(id).timings ?? "{}") as Record<string, number>;
 const eventAt = (text: string) => Date.parse((db.$client.query("select at from chat_events where json_extract(payload, '$.text') = ?").get(text) as { at: string }).at);
+const eventSeq = (text: string) => (db.$client.query("select seq from chat_events where json_extract(payload, '$.text') = ?").get(text) as { seq: number }).seq;
 
-// ---- 1. a post's link from the owner in a long message: prewarm, read_link, its images (no auto-read) -----
+/** The turn's auto-read notes, in order. */
+const autoNotes = (id: number) => (db.$client.query("select text from turn_steps where turn_id = ? and kind = 'note' and text like 'Auto-read:%' order by n").all(id) as { text: string }[]).map((r) => r.text);
+
+// ---- 1. today's path (auto-read off): a post's link in a long message: prewarm, read_link, its images -----
 const LONG_ASK = `could you tell me what this post says, and whether it is worth my time? ${X_POST}`;
 let requestsBefore = modelRequests;
 modelDelayMs = 2000;
@@ -232,7 +248,13 @@ const longTurn = lastTurn();
 const longRequests = modelRequests - requestsBefore;
 // When the request carrying the post reached the model (before its own delay).
 const longToPost = postSeenAt.at(-1)! - modelDelayMs - eventAt(LONG_ASK);
-check(!first.includes("read by the framework") && marks(longTurn).autoread === undefined, "a long message is not auto-read");
+check(!first.includes("read by the framework") && marks(longTurn).autoread === undefined, "with auto-read off, nothing is read ahead");
+check(JSON.stringify(autoNotes(longTurn)) === JSON.stringify([`Auto-read: not for #${eventSeq(LONG_ASK)}: auto-read is off (SHUVI_AUTOREAD=off)`]), `the transcript says why: ${autoNotes(longTurn).join(" | ")}`);
+
+// The same data dir, auto-read on, for everything after.
+server!.kill("SIGTERM");
+check((await server!.exited) === 0, "the first server (auto-read off) stopped");
+await startServer();
 
 // ---- 1b. auto-read: the same link with a few words --------------------------------------------------------
 const SHORT_ASK = `any good? ${X_POST}`;
@@ -258,17 +280,28 @@ const lm = marks(longTurn);
 check(am.autoread && am.query && am.autoread <= am.query, "timings: autoread is marked, before the driver was called");
 check(am.held && am.claimed && am.held <= am.claimed && lm.held === undefined, `timings: the waker's held mark on the auto-read turn only (${am.held ? am.claimed! - am.held : "none"} ms)`);
 const rel = (m: Record<string, number>, at: number) => Object.entries(m).sort((a, b) => a[1] - b[1]).map(([k, v]) => `${k} +${v - at}`).join(", ");
-log(`TIMING long message (today): message → model has the post ${longToPost} ms, ${longRequests} model requests; turn: ${rel(lm, eventAt(LONG_ASK))}`);
+log(`TIMING today's path (off):   message → model has the post ${longToPost} ms, ${longRequests} model requests; turn: ${rel(lm, eventAt(LONG_ASK))}`);
 log(`TIMING auto-read:             message → model has the post ${autoToPost} ms, ${autoRequests} model request;  turn: ${rel(am, eventAt(SHORT_ASK))}`);
 log(`TIMING (the fake model takes ${modelDelayMs} ms per request in both; "has the post" is when the request carrying it reached the model)`);
 modelDelayMs = 0;
+check(autoNotes(autoTurn).at(-1) === `Auto-read: #${eventSeq(SHORT_ASK)}'s link: read ahead.`, `the transcript says it was read ahead: ${autoNotes(autoTurn).at(-1)}`);
+
+// ---- 1d. @mentions and a long question (production #8605: 63 characters besides the link): auto-read --------
+const MENTIONS_ASK = `@shuvi_test_bot @other_helper_bot @third_one_bot what is this post actually claiming, and does it hold up? ${X_POST}`;
+tg.updates.push(dmUpdate(3, MENTIONS_ASK));
+await replied("Mentions: had it, 4 image(s).", "the long message with @mentions came with the post already read");
+await until("the turn to close", turnsIdle);
+const mentionsTurn = lastTurn();
+const mentionsSteps = db.$client.query("select name, status, made_by as by from turn_steps where turn_id = ? and kind = 'tool'").all(mentionsTurn) as { name: string; status: string; by: string | null }[];
+check(JSON.stringify(mentionsSteps) === JSON.stringify([{ name: "read_link", status: "ok", by: "framework" }]), `its one tool step is the framework's read_link (${JSON.stringify(mentionsSteps)})`);
+check(autoNotes(mentionsTurn).at(-1) === `Auto-read: #${eventSeq(MENTIONS_ASK)}'s link: read ahead.`, `the transcript says it was read ahead: ${autoNotes(mentionsTurn).at(-1)}`);
 
 // ---- 1c. a prewarm past the cap: as without auto-read -------------------------------------------------------
 porch.readDelayMs = 3000; // past SHUVI_AUTOREAD_WAIT_SEC (2 s)
 postReply = (n) => `Past the cap: read it myself, ${n} image(s).`;
 const CAP_ASK = `and this one? ${X_POST}`;
 requestsBefore = modelRequests;
-tg.updates.push(dmUpdate(3, CAP_ASK));
+tg.updates.push(dmUpdate(4, CAP_ASK));
 await replied("Past the cap: read it myself, 4 image(s).", "past the cap, the model read the post itself");
 await until("the turn to close", turnsIdle);
 porch.readDelayMs = 300;
@@ -282,11 +315,16 @@ check(capWait >= 1900 && capWait < 3000, `the turn was held about the cap, then 
 check(marks(capTurn).autoread === undefined, "no autoread mark");
 const capNote = db.$client.query("select text from turn_steps where turn_id = ? and kind = 'note' and text like 'Auto-read:%'").get(capTurn) as { text: string } | null;
 check(capNote?.text.startsWith("Auto-read: the turn was held ") && capNote.text.includes("still running when it opened"), `the transcript says it was held to the cap: ${capNote?.text}`);
+check(
+  autoNotes(capTurn).at(-1) === `Auto-read: #${eventSeq(CAP_ASK)}'s link: not read ahead, its prewarm was still running when the turn opened (the hold's cap is 2.0 s).`,
+  `the transcript says why it was not read ahead: ${autoNotes(capTurn).at(-1)}`,
+);
 
 // ---- 2. a long article: read on, then save it -----------------------------------------------------------
-tg.updates.push(dmUpdate(4, `read me this article ${LONG_PAGE}`));
+const readsBeforePage = porch.of("/read").length;
+tg.updates.push(dmUpdate(5, `read me this article ${LONG_PAGE}`));
 await replied("Saved it on your computer.", "the turn read the article, read on, and saved it");
-const pageReads = porch.of("/read").slice(6).map((c) => c.body);
+const pageReads = porch.of("/read").slice(readsBeforePage).map((c) => c.body);
 check(JSON.stringify(pageReads) === JSON.stringify([{ url: LONG_PAGE, speculative: true }, { url: LONG_PAGE }, { url: LONG_PAGE, offset: 20000 }, { url: LONG_PAGE }]), `the prewarm (a page is read too), then read, read on, and save_link's read (${JSON.stringify(pageReads)})`);
 const inbox = join(hangar.home("shuvi-1001"), "inbox");
 const saved = readdirSync(inbox);
@@ -299,7 +337,7 @@ await until("the turn to close", turnsIdle);
 
 // ---- 3. her own browser: open a page, click a ref from its text ----------------------------------------
 
-tg.updates.push(dmUpdate(5, "open the example shop and look at the teapot"));
+tg.updates.push(dmUpdate(6, "open the example shop and look at the teapot"));
 await replied("The teapot page is open.", "the turn opened the shop and clicked through");
 const acts = porch.of("/browse/sessions/").map((c) => ({ path: c.path, ...c.body }));
 const dmChat = (db.$client.query("select id from chats where tg_chat_id = ?").get(OWNER) as { id: number }).id;
@@ -313,13 +351,13 @@ check(toolsOffered.includes("mcp__shuvi__browser_open") && toolsOffered.includes
 check(bodies.some((b) => b.includes("## Your browser")), "the browser's section is in the system prompt");
 await until("the turn to close", turnsIdle);
 
-tg.updates.push(dmUpdate(6, "send me a screenshot of it"));
+tg.updates.push(dmUpdate(7, "send me a screenshot of it"));
 await replied("There it is.", "the turn sent a screenshot");
 const photos = tg.sent("sendPhoto");
 check(photos.length === 1 && Number(photos[0]!.chat_id) === OWNER && photos[0]!.caption === "the teapot", `the screenshot reached the DM as a photo, once (${JSON.stringify(photos.map((p) => ({ chat: p.chat_id, caption: p.caption })))})`);
 await until("the turn to close", turnsIdle);
 
-tg.updates.push(dmUpdate(7, "start the canvas game"));
+tg.updates.push(dmUpdate(8, "start the canvas game"));
 await replied("Started the game.", "the turn opened the game, looked with a grid and clicked its Start button");
 const pointers = porch.browse.pointers;
 check(pointers.length === 1 && pointers[0]!.x === 150 && pointers[0]!.y === 125 && pointers[0]!.image_width === 1280, `one pointer act, in the screenshot's pixels (${JSON.stringify(pointers)})`);

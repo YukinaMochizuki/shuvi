@@ -48,7 +48,7 @@ import type { ApprovalPayload, ChatEvent, ExternalPayload, JobDonePayload, Messa
  *     indented, so no text can start a line that looks like a new event.
  *
  * What the framework itself did for a message goes after the message's line as a FRAMEWORK PART
- * (`frameworkPart`): media's auto-read of a short message's link (capabilities/media/autoread.ts) hands over
+ * (`frameworkPart`): media's auto-read of a message's links (capabilities/media/autoread.ts) hands over
  * what the link holds that way. It opens and closes with a `⚙` line, and everything inside (fetched, untrusted
  * material) is indented and stripped of the mark, the same rules as above: neither the fetched page nor a
  * person typing `[⚙ …]` can open, close or fake one. Its head and foot are the framework's own words: a
