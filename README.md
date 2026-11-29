@@ -92,6 +92,12 @@ toward `SHUVI_WARM_MAX`, and is started again by the server whenever it has none
 so even its first message after a quiet stretch is answered without a cold start. Pinning is saved with the switch
 off too, and has effect once it is on; only a chat on a Claude model can be warm.
 
+**Progress reminders** (on by default; `src/agent/progress.ts`). When a turn has sent nothing to the chat by its
+2nd tool call, and again after every `SHUVI_PROGRESS_NUDGE_EVERY` (default 5) calls without a message, the
+framework adds one line to the call's result asking her for a short `say` in the chat's language if more work
+remains. `SHUVI_PROGRESS_NUDGE_EVERY=0` keeps only the first; `SHUVI_PROGRESS_NUDGE=off` turns them off. Claude
+Code's own silent-turn reminder, which does not count a `say` as heard, is always off for the CLIs shuvi starts.
+
 Which models turns run on is the model catalog in `shuvi.db` (`src/store/models.ts`): providers (a Claude
 login, or an OpenAI-compatible endpoint whose key is named in the secrets file) and their models, one of
 them the default; each chat runs on its own model or the default. A first start seeds it with the Claude

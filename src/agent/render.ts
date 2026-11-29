@@ -54,6 +54,11 @@ import type { ApprovalPayload, ChatEvent, ExternalPayload, JobDonePayload, Messa
  * person typing `[⚙ …]` can open, close or fake one. Its head and foot are the framework's own words: a
  * caller puts nothing a person or a page wrote there (no URL, no title), and `frameworkPart` itself turns any
  * `[`, `]` or mark in them into plain parentheses, so a label always ends where the framework ended it.
+ *
+ * The PROGRESS REMINDER (agent/progress.ts) is a framework label of its own, `[⚙ progress: …]`, added to a tool
+ * call's result when the turn has sent nothing for a while (`progressReminder`): made safe the same way, so
+ * neither a tool's output nor a person can end it early, and no message can produce one. It and auto-read's head
+ * ask for a progress `say` in the CHAT's language (`chatLanguage`).
  */
 
 /**
@@ -69,6 +74,27 @@ export function frameworkPart(head: string, content: readonly ToolContent[], foo
     ...content.map((c): ToolContent => (c.type === "text" ? { type: "text", text: body(plain(c.text)) } : c)),
     { type: "text", text: label(foot) },
   ];
+}
+
+/**
+ * The chat's language, as a framework line asking for a message names it ("… with `say`, <this>"): in the owner's
+ * DM the owner's language (`SHUVI_OWNER_LANGUAGE`) when it is set; otherwise, and in any group, the language the
+ * people in the chat write in. How a reply picks its language is the system prompt's (agent/prompt.ts); this only
+ * names it in words the model can act on.
+ */
+export function chatLanguage(group: boolean, ownerLanguage?: string): string {
+  const lang = ownerLanguage?.trim();
+  return !group && lang ? `in ${lang}` : "in the language the people in this chat write in";
+}
+
+/**
+ * The progress reminder (agent/progress.ts), as one framework label: `first` when the turn has sent nothing yet,
+ * otherwise after `calls` tool calls without a message. `language` is `chatLanguage`'s. Made safe like a framework
+ * part's head (`labelText`): one line, no mark, no brackets.
+ */
+export function progressReminder(first: boolean, calls: number, language: string): string {
+  const quiet = first ? "nothing from this turn has reached the chat yet" : `nothing from this turn has reached the chat for a while (${calls} tool calls)`;
+  return `[${FRAMEWORK_MARK} ${labelText(`progress: ${quiet}. If more work remains, send a short progress update with say, ${language}: what you found or are doing, and what is left. Skip it if you are about to answer`)}]`;
 }
 
 /** A framework part's head or foot, made safe: one line, no mark, no brackets. */

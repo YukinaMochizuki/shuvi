@@ -354,11 +354,11 @@ export const media = defineCapability<MediaConfig>({
   unprepared(events, ctx) {
     notesWithout(events, ctx.note, WHY_NOT.mediaOff);
   },
-  perceive(event, _cfg, { db, prepared }): ToolContent[] {
+  perceive(event, _cfg, { db, prepared, language }): ToolContent[] {
     if (!db || event.kind !== "message") return [];
     const read = (prepared as Autoread | undefined)?.get(event.seq);
     const lines = preparedLines(db, event, Date.now(), new Set(read?.keys() ?? []));
-    return [...(lines.length ? [{ type: "text" as const, text: lines.join("\n") }] : []), ...(read?.size ? autoreadParts(event, read) : [])];
+    return [...(lines.length ? [{ type: "text" as const, text: lines.join("\n") }] : []), ...(read?.size ? autoreadParts(event, read, language) : [])];
   },
   loops: ({ db }) => [{ name: "media-prune", everyMs: 10 * 60_000, run: async () => void pruneResults(db) }],
   secrets: (cfg) => ({ porchkit: cfg.porchkit.token }),

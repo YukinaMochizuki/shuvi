@@ -248,7 +248,14 @@ anything worth saying mid-turn is said through an explicit tool.
   - in a group, if someone else has spoken since the message that triggered the turn, makes the first
     text a reply to that message; otherwise sends it plainly. In a DM, no reply by default. A message
     the assistant named a reply target for (`say`'s `reply_to`, or `reply_to` before it) replies to that
-    instead, the first one included.
+    instead, the first one included;
+  - reminds her to give progress, never saying it for her (`src/agent/progress.ts`): when a turn has sent
+    nothing to the chat by its 2nd tool call, and again after every `SHUVI_PROGRESS_NUDGE_EVERY` (5) calls
+    without a message (text, `say`, a sticker, a file; not a reaction), one framework line `[⚙ progress: …]`
+    is added to that call's result asking for a short `say` in the chat's language if more work remains.
+    Never on `say`/`react`/`pass` themselves, after `pass`, or in a group turn no trigger woke; each is a
+    note in the turn's transcript. Claude Code's own silent-turn reminder is off for every CLI shuvi starts
+    (it counts only text as heard, not a `say`), so this is the one source.
 - **Idempotency keys** are `(turn, block number)` or the tool call id. When a turn is picked up after a
   restart, what was already sent is skipped.
 
@@ -471,10 +478,12 @@ Where a forward came from and the text being replied to are recorded as event fi
   tool boundary (the same authority, redaction and accounting as her own call, recorded as the
   framework's), for at most `SHUVI_AUTOREAD_READ_SEC` (default 10 s) and never past a stop. The answer
   follows the message as a framework part that nobody can forge, its page text marked as untrusted fetched
-  material. A prewarm past the cap, failed or refused leaves the message as above; a read that fails or does
-  not finish leaves a note saying `read_link` is there. Every message with links gets a note in the turn's
-  transcript (the console's Conversation tab) saying what auto-read did with each link, and why it did not
-  read one. It only changes what the model is given: the framework still never speaks (§1, 5).
+  material; its head also asks her, when answering needs more than the page (searching, checking, several
+  steps), to send a short `say` in the chat's language first, on what it is and what she will check. A
+  prewarm past the cap, failed or refused leaves the message as above; a read that fails or does not finish
+  leaves a note saying `read_link` is there. Every message with links gets a note in the turn's transcript
+  (the console's Conversation tab) saying what auto-read did with each link, and why it did not read one.
+  It only changes what the model is given: the framework still never speaks (§1, 5).
 - **Her own browser** goes through porchkit too (`src/capabilities/browser/`): a real Chrome on the
   owner's home machine, signed in to accounts made for her, driven step by step through `/browse` with
   generic tools (no per-site scripts), one window per chat. Unlike reading, it is not anonymous and not

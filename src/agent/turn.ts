@@ -47,7 +47,8 @@ import { eq } from "drizzle-orm";
 import { withCall } from "./call-context.ts";
 import { buildPromptSections, joinSections } from "./prompt.ts";
 import { claimSwitches, isStartClean, opensClean, switchNote } from "./switch.ts";
-import { renderMidTurn, renderTurnInput, renderWithHistory, timeNote, type InputOptions, type Perceive } from "./render.ts";
+import { chatLanguage, renderMidTurn, renderTurnInput, renderWithHistory, timeNote, type InputOptions, type Perceive } from "./render.ts";
+import { progressBoundary, ProgressNudge, sentCount, type ProgressConfig } from "./progress.ts";
 import { recordingBoundary, TurnRecorder, type RecorderOptions } from "./transcript.ts";
 import { isTrigger, type BotIdentity } from "./triggers.ts";
 
@@ -119,6 +120,11 @@ export function isLostSession(e: unknown): boolean {
  *     the rules they rely on (queueMessage, the boundary) stay here.
  *   - `pass` ends the turn's speech: nothing written after it is sent, and every later tool call is
  *     refused with a note to stop.
+ *   - PROGRESS REMINDERS (agent/progress.ts): when the turn has sent nothing for a while (from its 2nd tool call
+ *     with nothing sent, then every `SHUVI_PROGRESS_NUDGE_EVERY` calls without a message), the boundary adds a
+ *     framework line to the call's result asking for a short `say` in the chat's language; never on speech
+ *     tools, after `pass`, or in a group turn no trigger woke. A transcript note records each.
+ *     Claude Code's own silent-turn reminder is off (server/spawn.ts `childEnv`), so this is the one source.
  * Each queued message carries the idempotency key `turn:<id>:<n>`, numbered in the order the turn
  * produced them.
  *
@@ -208,6 +214,8 @@ export interface TurnDeps {
   signal?: AbortSignal;
   /** How the transcript is recorded (agent/transcript.ts). Default: the data dir above `home`, no redaction. */
   record?: RecorderOptions;
+  /** Progress reminders (agent/progress.ts, `SHUVI_PROGRESS_NUDGE*`). Absent: none. */
+  progress?: ProgressConfig;
 }
 
 export interface TurnState {
@@ -531,7 +539,9 @@ export async function runTurn(deps: TurnDeps): Promise<TurnOutcome> {
   const unseen = untilHeld(triggersAfter(db, chat.id, turn.fromSeq), deps.capabilities, Date.now(), turn.toSeq, { db }).filter((e) => chat.cleanSince == null || e.seq > chat.cleanSince);
   // What the capabilities prepared before the driver ran (`capabilityPrepare`, below), shown through their `perceive`.
   const prepared = new Map<string, unknown>();
-  const perceive: Perceive = (e) => capabilityPerception(capabilities, e, { db, prepared });
+  // The chat's language, as framework lines asking for a message name it (render.ts `chatLanguage`).
+  const language = chatLanguage(group, deps.ownerLanguage);
+  const perceive: Perceive = (e) => capabilityPerception(capabilities, e, { db, prepared, language });
   // A fresh conversation (the first turn, or after `/new`) opens with the chat's last few exchanges, so
   // starting over forgets the model's context, not what was just being talked about.
   if (!unseen.length) {
@@ -566,6 +576,8 @@ export async function runTurn(deps: TurnDeps): Promise<TurnOutcome> {
   }
   // In a group the input names the messages that called her (the first that woke the turn, and any after it).
   const called = group ? input.slice(context).filter((e) => isTrigger(db, e, chatPolicy, deps.bot)).map((e) => e.seq) : [];
+  // A group turn no trigger woke gets no progress reminder (agent/progress.ts).
+  const triggered = !group || called.length > 0;
   if (group && !called.length) called.push(s.wokenBy!);
   const renderOpts: InputOptions = {
     ...(s.markOwner !== undefined ? { owner: s.markOwner } : {}),
@@ -601,7 +613,9 @@ export async function runTurn(deps: TurnDeps): Promise<TurnOutcome> {
   const firstAfter = (seq: number) => triggersAfter(db, chat.id, seq)[0]?.seq;
   let adapter: BackendAdapter;
   try {
-    adapter = deps.makeAdapter(recordingBoundary(inner, rec, () => s.toSeq, firstAfter), (text) => rec.note(text));
+    const recording = recordingBoundary(inner, rec, () => s.toSeq, firstAfter);
+    const nudge = deps.progress?.enabled && triggered ? new ProgressNudge(deps.progress, { sent: () => sentCount(db, chat.id, turnId), passed: () => s.passed || s.stopping }, language) : null;
+    adapter = deps.makeAdapter(nudge ? progressBoundary(recording, nudge, (t) => rec.note(t)) : recording, (text) => rec.note(text));
   } catch (e) {
     // A driver that cannot be built (a provider's key missing from the secrets file) fails the turn, saying why.
     rec.end();

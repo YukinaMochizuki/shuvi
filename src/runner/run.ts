@@ -190,6 +190,7 @@ export async function runOne(runner: RunnerContext, turnId: number, signal: Abor
         : makeDriver({ db, chatId: chat!.id, model: model!, boundary, note, secrets: cfg.secrets }),
     signal,
     record: { dataDir: cfg.dataDir, redact, notes },
+    progress: cfg.progress,
   });
   return { turnId, line: `turn ${turnId}: ${outcome}`, outcome, ...(chat ? { chatId: chat.id } : {}), ...(model ? { kind: model.provider.kind } : {}) };
 }
