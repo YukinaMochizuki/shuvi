@@ -8,7 +8,8 @@ import { runTurn } from "../src/agent/turn.ts";
 import { saveBotIdentity, TriggerScan, type BotIdentity } from "../src/agent/triggers.ts";
 import { enabledCapabilities } from "../src/capabilities/index.ts";
 import { AUTOREAD_SENTENCE, media } from "../src/capabilities/media/index.ts";
-import { AUTOREAD_HOLD_MS, autoreadHolds, autoreadParts, qualifies } from "../src/capabilities/media/autoread.ts";
+import { AUTOREAD_HOLD_MS, AUTOREAD_MAX_LINKS, autoreadHolds, autoreadParts, qualifies, WHY_NOT } from "../src/capabilities/media/autoread.ts";
+import { turnsPage } from "../src/console/pages.ts";
 import { urlKey } from "../src/capabilities/media/links.ts";
 import { holdContext, wakerPass } from "../src/server/waker.ts";
 import { markTurn } from "../src/store/turns.ts";
@@ -20,12 +21,13 @@ import type { Db } from "../src/store/db.ts";
 import { allChats, getEvent, type Chat, type ChatEvent } from "../src/store/events.ts";
 import { stepsOf } from "../src/store/transcripts.ts";
 import { claimTurn, getTurn } from "../src/store/turns.ts";
-import { FakePorchkit, LONG_PAGE, X_POST } from "./fake-porchkit.ts";
+import { FakePorchkit, LONG_PAGE, SHORT_PAGE, X_POST } from "./fake-porchkit.ts";
 import { dmUpdate, groupUpdate, memDb, OWNER, ownerChatId, ScriptedAdapter, type Step } from "./helpers.ts";
 
 /**
- * Auto-read (src/capabilities/media/autoread.ts): a short message with a link opens with the link already read,
- * through read_link's own handler and the turn's boundary.
+ * Auto-read (src/capabilities/media/autoread.ts): a message with a link, whatever its length, opens with its first
+ * two links already read, through read_link's own handler and the turn's boundary; every message with links gets a
+ * transcript note saying what was done with them, and why not.
  */
 
 const BOT: BotIdentity = { id: 1, username: "shuvi_test_bot" };
@@ -118,45 +120,55 @@ const textOfPrompt = (p: Prompt) =>
     .join("\n");
 const imagesIn = (p: Prompt) => parts(p).filter((x) => x.type === "image").length;
 const readSteps = (db: Db, turnId: number) => stepsOf(db, turnId).filter((s) => s.kind === "tool" && s.name === "read_link");
+/** The turn's auto-read notes, in order. */
+const autoNotes = (db: Db, turnId: number) => stepsOf(db, turnId).flatMap((s) => (s.kind === "note" && s.text?.startsWith("Auto-read:") ? [s.text] : []));
 
 const msg = (seq: number, text: string, replyTo?: { text: string }): ChatEvent =>
   ({ seq, chatId: 1, kind: "message", at: new Date().toISOString(), payload: { text, from: { id: OWNER, name: "Owner" }, messageId: seq, ...(replyTo ? { replyTo: { fromName: "Alice", ...replyTo } } : {}) } }) as unknown as ChatEvent;
 
 // ---- which messages ------------------------------------------------------------------------------------
 
+const THIRD = SHORT_PAGE;
+
 describe("qualification", () => {
-  test("a link and at most 40 characters of its own text; the links themselves do not count", () => {
-    expect(qualifies(msg(1, X_POST), 40)?.map((l) => l.url)).toEqual([X_POST]);
-    expect(qualifies(msg(1, `what does this post say? ${X_POST}`), 40)).not.toBeNull();
-    expect(qualifies(msg(1, `${"a".repeat(40)} ${X_POST}`), 40)).not.toBeNull();
-    expect(qualifies(msg(1, `${"a".repeat(41)} ${X_POST}`), 40)).toBeNull();
-    // Characters, not bytes: 40 CJK characters fit, 41 do not.
-    expect(qualifies(msg(1, `${"這".repeat(40)}${X_POST}`), 40)).not.toBeNull();
-    expect(qualifies(msg(1, `${"這".repeat(41)}${X_POST}`), 40)).toBeNull();
-    // The threshold is the setting's.
-    expect(qualifies(msg(1, `twelve chars ${X_POST}`), 10)).toBeNull();
+  test("any message with a link qualifies, whatever its length: no rule on the rest of its text", () => {
+    expect(qualifies(msg(1, X_POST))?.map((l) => l.url)).toEqual([X_POST]);
+    expect(qualifies(msg(1, `what does this post say? ${X_POST}`))).not.toBeNull();
+    // A long message (what used to be over the 40-character rule), in any script.
+    expect(qualifies(msg(1, `${"a".repeat(500)} ${X_POST}`))?.map((l) => l.url)).toEqual([X_POST]);
+    expect(qualifies(msg(1, `${"這".repeat(300)}${X_POST}`))?.map((l) => l.url)).toEqual([X_POST]);
   });
 
-  test("one or two links, not none and not three", () => {
-    expect(qualifies(msg(1, "no link at all"), 40)).toBeNull();
-    expect(qualifies(msg(1, `${X_POST} ${LONG_PAGE}`), 40)?.length).toBe(2);
-    expect(qualifies(msg(1, `${X_POST} ${LONG_PAGE} https://blog.example/p`), 40)).toBeNull();
+  test("a group message calling her with @mentions and a question qualifies (production #8605: 63 characters of its own)", () => {
+    const text = `@shuvi_test_bot @other_helper_bot @third_one_bot 這個影片裡面講了什麼？可以幫我看一下嗎 ${X_POST}`;
+    expect(qualifies(msg(1, text))?.map((l) => l.url)).toEqual([X_POST]);
   });
 
-  test("a short reply to a message with a link qualifies: the replied-to text's links count, its words do not", () => {
-    expect(qualifies(msg(1, "what is this?", { text: `a very long message about something, with a link in it ${X_POST}` }), 40)?.map((l) => l.url)).toEqual([X_POST]);
-    expect(qualifies(msg(1, "what is this?", { text: "no link here" }), 40)).toBeNull();
+  test("with three links, it qualifies and its first two are the ones read", () => {
+    expect(AUTOREAD_MAX_LINKS).toBe(2);
+    expect(qualifies(msg(1, `${X_POST} ${LONG_PAGE}`))?.map((l) => l.url)).toEqual([X_POST, LONG_PAGE]);
+    expect(qualifies(msg(1, `${X_POST} ${LONG_PAGE} ${THIRD}`))?.map((l) => l.url)).toEqual([X_POST, LONG_PAGE]);
+  });
+
+  test("a message without links does not qualify, however short", () => {
+    expect(qualifies(msg(1, "no link at all"))).toBeNull();
+    expect(qualifies(msg(1, "hi"))).toBeNull();
+  });
+
+  test("a reply to a message with a link qualifies: the replied-to text's links count", () => {
+    expect(qualifies(msg(1, "what is this?", { text: `a very long message about something, with a link in it ${X_POST}` }))?.map((l) => l.url)).toEqual([X_POST]);
+    expect(qualifies(msg(1, "what is this?", { text: "no link here" }))).toBeNull();
   });
 
   test("only messages", () => {
-    expect(qualifies({ ...msg(1, X_POST), kind: "external" } as ChatEvent, 40)).toBeNull();
+    expect(qualifies({ ...msg(1, X_POST), kind: "external" } as ChatEvent)).toBeNull();
   });
 });
 
 // ---- the hold -------------------------------------------------------------------------------------------
 
 describe("the hold", () => {
-  test("a qualifying message is held while its prewarm is in flight, up to the cap; not after it ended, nor a long one", async () => {
+  test("a qualifying message is held while its prewarm is in flight, up to the cap; not after it ended; a long one too", async () => {
     const p = porch();
     p.readDelayMs = 400;
     const env = ENV(p, { SHUVI_AUTOREAD_WAIT_SEC: "2" });
@@ -169,23 +181,41 @@ describe("the hold", () => {
     const at = Date.parse(short.at);
     expect(capabilityHolds(caps, short, at + 100, { db })).toBe(true);
     expect(capabilityHolds(caps, short, at + 2_100, { db })).toBe(false); // past the cap (2 s)
-    expect(capabilityHolds(caps, long, Date.parse(long.at) + 100, { db })).toBe(false);
+    expect(capabilityHolds(caps, long, Date.parse(long.at) + 100, { db })).toBe(true); // no length rule
     expect(capabilityHolds(caps, short, at + 100)).toBe(false); // without the store, nothing is known: no hold
     await prewarmed(db, short.seq);
+    await prewarmed(db, long.seq);
     expect(capabilityHolds(caps, short, at + 100, { db })).toBe(false); // it ended
   });
 
-  test("the default cap is 8 s; the switch off holds nothing", async () => {
-    expect(AUTOREAD_HOLD_MS).toBe(8_000);
+  test("a third link's prewarm is not waited for: only those of the two links read ahead hold", async () => {
+    const p = porch();
+    const env = ENV(p);
+    const db = memDb();
+    inbound(db, env, DM, dmUpdate(upd++, `${X_POST} ${LONG_PAGE} ${THIRD}`));
+    const e = getEvent(db, lastSeq(db))!;
+    await prewarmed(db, e.seq);
+    // Make the third link's prewarm look in flight again: the first two have ended.
+    db.$client.query("update media_prewarms set finished_at = null, outcome = null where seq = ? and n = 3").run(e.seq);
+    const cfg = { holdMs: AUTOREAD_HOLD_MS, readMs: 10_000 };
+    expect(autoreadHolds({ db }, e, Date.parse(e.at) + 100, cfg)).toBe(false);
+    db.$client.query("update media_prewarms set finished_at = null, outcome = null where seq = ? and n = 2").run(e.seq);
+    expect(autoreadHolds({ db }, e, Date.parse(e.at) + 100, cfg)).toBe(true);
+  });
+
+  test("the default cap is 15 s; the switch off holds nothing", async () => {
+    expect(AUTOREAD_HOLD_MS).toBe(15_000);
     const p = porch();
     p.readDelayMs = 400;
     const db = memDb();
     inbound(db, ENV(p), DM, dmUpdate(upd++, X_POST));
     const e = getEvent(db, lastSeq(db))!;
     const at = Date.parse(e.at);
-    const cfg = { maxChars: 40, holdMs: AUTOREAD_HOLD_MS, readMs: 10_000 };
-    expect(autoreadHolds({ db }, e, at + 7_900, cfg)).toBe(true);
-    expect(autoreadHolds({ db }, e, at + 8_000, cfg)).toBe(false);
+    const cfg = { holdMs: AUTOREAD_HOLD_MS, readMs: 10_000 };
+    expect(autoreadHolds({ db }, e, at + 14_900, cfg)).toBe(true);
+    expect(autoreadHolds({ db }, e, at + 15_000, cfg)).toBe(false);
+    // The setting's default is the same.
+    expect(enabledCapabilities(ENV(p)).find((c) => c.capability.id === "media")!.config).toMatchObject({ autoread: { holdMs: 15_000 } });
     expect(capabilityHolds(enabledCapabilities(ENV(p, { SHUVI_AUTOREAD: "off" })), e, at + 100, { db })).toBe(false);
     await prewarmed(db, e.seq);
   });
@@ -253,9 +283,24 @@ describe("auto-read in a turn", () => {
     expect(readSteps(db, turnId).map((s) => s.madeBy ?? null)).toEqual(["framework", null]);
   });
 
-  test("a long message with a link: as before (the Prepared line, no read by the framework)", async () => {
+  test("a long message with a link is read ahead (no length rule)", async () => {
     const p = porch();
     const env = ENV(p);
+    const db = memDb();
+    inbound(db, env, DM, dmUpdate(upd++, `could you please read this one and tell me what you make of it? I have been wondering about it all day long. ${X_POST}`));
+    const seq = lastSeq(db);
+    await prewarmed(db, seq);
+    const { a, turnId } = await turnIn(db, dm(db), enabledCapabilities(env), [{ tool: "pass" }], DM);
+    const text = textOfPrompt(a.calls[0]!.prompt);
+    expect(text).toContain(`[⚙ #${seq}'s link, read by the framework`);
+    expect(text).not.toContain("(Prepared:");
+    expect(readSteps(db, turnId).map((s) => s.madeBy)).toEqual(["framework"]);
+    expect(autoNotes(db, turnId).at(-1)).toBe(`Auto-read: #${seq}'s link: read ahead.`);
+  });
+
+  test("today's path, with the switch off: the Prepared line, no read by the framework", async () => {
+    const p = porch();
+    const env = ENV(p, { SHUVI_AUTOREAD: "off" });
     const db = memDb();
     inbound(db, env, DM, dmUpdate(upd++, `could you please read this one and tell me what you make of it? ${X_POST}`));
     const seq = lastSeq(db);
@@ -341,7 +386,7 @@ describe("auto-read in a turn", () => {
     expect(stepsOf(db, turnId).find((s) => s.kind === "note" && s.text?.startsWith("Auto-read:"))?.text).toContain(`Auto-read: not for #${seq}: the boundary would refuse read_link here (Refused:`);
   });
 
-  test("in a group, anyone's short message that calls her is read ahead, as in the DM", async () => {
+  test("in a group, anyone's message that calls her is read ahead, as in the DM", async () => {
     const p = porch();
     const env = ENV(p);
     const db = memDb();
@@ -351,6 +396,19 @@ describe("auto-read in a turn", () => {
     const { a, turnId } = await turnIn(db, group(db), enabledCapabilities(env), [{ tool: "pass" }], GROUP_POLICY);
     expect(textOfPrompt(a.calls[0]!.prompt)).toContain(`[⚙ #${seq}'s link, read by the framework`);
     expect(readSteps(db, turnId).map((s) => s.madeBy)).toEqual(["framework"]);
+  });
+
+  test("in a group, @mentions and a long question (production #8605): read ahead", async () => {
+    const p = porch();
+    const env = ENV(p);
+    const db = memDb();
+    const text = `@shuvi_test_bot @other_helper_bot @third_one_bot could you tell me what this post is actually claiming, and whether it holds up? ${X_POST}`;
+    inbound(db, env, GROUP_POLICY, groupUpdate(upd++, { id: GROUP, title: "Friends" }, { id: ALICE, first: "Alice" }, text));
+    const seq = lastSeq(db);
+    await prewarmed(db, seq);
+    const { a, turnId } = await turnIn(db, group(db), enabledCapabilities(env), [{ tool: "pass" }], GROUP_POLICY);
+    expect(textOfPrompt(a.calls[0]!.prompt)).toContain(`[⚙ #${seq}'s link, read by the framework`);
+    expect(readSteps(db, turnId).map((s) => [s.madeBy, s.status])).toEqual([["framework", "ok"]]);
   });
 
   test("a chat whose policy leaves media out never auto-reads; nor does any chat with the switch off", async () => {
@@ -385,6 +443,38 @@ describe("auto-read in a turn", () => {
     expect(text).toContain(`[⚙ #${seq}'s link 2 (news.example.com), read by the framework`);
     expect(text.indexOf("link 1 (x.com)")).toBeLessThan(text.indexOf("link 2 (news.example.com)"));
     expect(readSteps(db, turnId)).toHaveLength(2);
+  });
+
+  test("three links: the first two read (named by their place among all three), the third as before", async () => {
+    const p = porch();
+    const env = ENV(p);
+    const db = memDb();
+    inbound(db, env, DM, dmUpdate(upd++, `these three ${X_POST} ${LONG_PAGE} ${THIRD}`));
+    const seq = lastSeq(db);
+    await prewarmed(db, seq);
+    expect(prewarmsOf(db, seq)).toHaveLength(3);
+    const { a, turnId } = await turnIn(db, dm(db), enabledCapabilities(env), [{ tool: "pass" }], DM);
+    const text = textOfPrompt(a.calls[0]!.prompt);
+    expect(text).toContain(`[⚙ #${seq}'s link 1 (x.com), read by the framework`);
+    expect(text).toContain(`[⚙ #${seq}'s link 2 (news.example.com), read by the framework`);
+    expect(text).not.toContain(`[⚙ #${seq}'s link 3`);
+    // The third: its Prepared line, as without auto-read.
+    expect(text).toMatch(/\(Prepared: #\d+'s link 3 /);
+    expect(readSteps(db, turnId).map((s) => JSON.parse(s.args ?? "{}").url)).toEqual([X_POST, LONG_PAGE]);
+    expect(autoNotes(db, turnId).at(-1)).toBe(
+      `Auto-read: #${seq}'s link 1 (x.com): read ahead; #${seq}'s link 2 (news.example.com): read ahead; #${seq}'s link 3 (news.example.com): not read ahead, ${WHY_NOT.beyond}.`,
+    );
+  });
+
+  test("a message without links: nothing read, no auto-read note", async () => {
+    const p = porch();
+    const env = ENV(p);
+    const db = memDb();
+    inbound(db, env, DM, dmUpdate(upd++, "just saying hi, nothing to read here"));
+    const { turnId } = await turnIn(db, dm(db), enabledCapabilities(env), [{ tool: "pass" }], DM);
+    expect(readSteps(db, turnId)).toHaveLength(0);
+    expect(autoNotes(db, turnId)).toEqual([]);
+    expect(p.of("/read")).toHaveLength(0);
   });
 });
 
@@ -445,7 +535,7 @@ describe("labels hold no caller text (B1)", () => {
 
   test("the reviewer's URL: the link is named by #N only, never by its URL; one [ and one ] per ⚙ line", () => {
     const e = msg(41, `look ${EVIL}`);
-    expect(qualifies(e, 40)?.map((l) => l.url)).toEqual([EVIL]); // linksIn takes the brackets in
+    expect(qualifies(e)?.map((l) => l.url)).toEqual([EVIL]); // linksIn takes the brackets in
     const parts = autoreadParts(e, new Map([[urlKey(EVIL), { ok: true, content: [{ type: "text", text: `Page: x\nLink: ${EVIL}` }] }]]));
     const lines = parts.flatMap((p) => (p.type === "text" ? p.text.split("\n") : [])).filter((l) => l.includes("⚙"));
     expect(lines).toHaveLength(2);
@@ -655,5 +745,97 @@ describe("the transcript says held only when the waker held (N1)", () => {
     const now = Date.now();
     const { turnId } = await turnIn(db, dm(db), enabledCapabilities(env), [{ tool: "pass" }], DM, { before: (id) => markTurn(db, id, { held: now - 1500, claimed: now }) });
     expect(stepsOf(db, turnId).find((s) => s.kind === "note" && s.text?.startsWith("Auto-read:"))?.text).toMatch(new RegExp(`^Auto-read: the turn was held 1\\.5 s for #${seq}'s prewarm, which ended \\d+\\.\\d s after the message arrived\\.$`));
+  });
+});
+
+// ---- why not: a note for every message with links -------------------------------------------------------
+
+describe("why a link was not read ahead: the transcript says it, and the console shows it", () => {
+  /** A DM turn on `text`, recorded under `inPolicy` (the prewarm) and run under `turnPolicy`, after `setup`. */
+  async function noted(opts: { env?: Record<string, string>; inPolicy?: Policy; turnPolicy?: Policy; text?: string; before?: (p: FakePorchkit) => void; after?: (p: FakePorchkit) => void; wait?: number } = {}) {
+    const p = porch();
+    const env = ENV(p, opts.env ?? {});
+    const db = memDb();
+    opts.before?.(p);
+    inbound(db, env, opts.inPolicy ?? DM, dmUpdate(upd++, opts.text ?? X_POST));
+    const seq = lastSeq(db);
+    if (opts.wait) await Bun.sleep(opts.wait);
+    else await prewarmed(db, seq);
+    opts.after?.(p);
+    const { turnId } = await turnIn(db, dm(db), enabledCapabilities(env), [{ tool: "pass" }], opts.turnPolicy ?? DM);
+    await prewarmed(db, seq);
+    return { db, seq, turnId, notes: autoNotes(db, turnId) };
+  }
+
+  /** The turn's page, Conversation tab (the default), as text: the notes are its marker rows. */
+  const conversation = (db: Db, turnId: number) =>
+    turnsPage({ db, timeZone: "UTC", now: Date.now() }, new URLSearchParams(), turnId)!.replaceAll("&#39;", "'").replaceAll("&#x27;", "'").replaceAll("&quot;", '"').replaceAll("&amp;", "&");
+
+  const cases: [string, () => ReturnType<typeof noted>, (seq: number) => string][] = [
+    ["auto-read off", () => noted({ env: { SHUVI_AUTOREAD: "off" } }), (seq) => `Auto-read: not for #${seq}: auto-read is off (SHUVI_AUTOREAD=off)`],
+    ["the chat's policy leaves media out", () => noted({ inPolicy: NO_MEDIA, turnPolicy: NO_MEDIA }), (seq) => `Auto-read: not for #${seq}: this chat's policy leaves media out`],
+    ["no prewarm", () => noted({ inPolicy: NO_MEDIA }), (seq) => `Auto-read: not for #${seq}: there is no prewarm of it (only a message that starts a turn, in a chat with media, is prewarmed)`],
+    [
+      "the prewarm still running past the cap",
+      () => noted({ env: { SHUVI_AUTOREAD_WAIT_SEC: "0.1" }, before: (p) => (p.readDelayMs = 500), wait: 150 }),
+      (seq) => `Auto-read: #${seq}'s link: not read ahead, its prewarm was still running when the turn opened (the hold's cap is 0.1 s).`,
+    ],
+    [
+      "the prewarm refused, with porchkit's code",
+      () => noted({ before: (p) => p.failNext("/read", 429, { error: "rate_limited", reason: "speculative", retry_after: 30, detail: "x: speculative" }, { "retry-after": "30" }) }),
+      (seq) => `Auto-read: #${seq}'s link: not read ahead, its prewarm failed or was refused (porchkit: rate_limited).`,
+    ],
+    [
+      "the read failed",
+      () => noted({ after: (p) => p.failNext("/read", 502, { error: "upstream_failed", detail: "the site answered 500" }) }),
+      (seq) => `Auto-read: #${seq}'s link: not read ahead, the framework's read failed (`,
+    ],
+    [
+      "the read ran past its cap",
+      () => noted({ env: { SHUVI_AUTOREAD_READ_SEC: "0.3" }, after: (p) => (p.readDelayMs = 3000) }),
+      (seq) => `Auto-read: #${seq}'s link: not read ahead, the framework's read did not finish (it did not finish within 0.3 s).`,
+    ],
+    ["read ahead", () => noted(), (seq) => `Auto-read: #${seq}'s link: read ahead.`],
+  ];
+
+  for (const [name, run, expected] of cases)
+    test(`${name}: its note, on the turn's Conversation tab`, async () => {
+      const { db, seq, turnId, notes } = await run();
+      const want = expected(seq);
+      // One note per message says what was done with its links (after the hold's own note, where there is one).
+      expect(notes.filter((n) => n.startsWith(`Auto-read: not for #${seq}`) || n.startsWith(`Auto-read: #${seq}'s link`))).toHaveLength(1);
+      expect(notes.at(-1)!.startsWith(want)).toBe(true);
+      expect(conversation(db, turnId)).toContain(want);
+    });
+
+  test("the boundary would refuse: its note, on the turn's Conversation tab", async () => {
+    const p = porch();
+    const env = ENV(p);
+    const db = memDb();
+    inbound(db, env, GROUP_POLICY, groupUpdate(upd++, { id: GROUP, title: "Friends" }, { id: ALICE, first: "Alice" }, `@shuvi_test_bot ${X_POST}`));
+    const seq = lastSeq(db);
+    await prewarmed(db, seq);
+    const caps = enabledCapabilities(env).map((c) => (c.capability.id === "media" ? { ...c, capability: { ...media, ownerOnly: [...(media.ownerOnly ?? []), "read_link"] } } : c));
+    const { turnId } = await turnIn(db, group(db), caps as EnabledCapability[], [{ tool: "pass" }], GROUP_POLICY);
+    const want = `Auto-read: not for #${seq}: ${WHY_NOT.refused("Refused:")}`.slice(0, -1);
+    expect(autoNotes(db, turnId)).toHaveLength(1);
+    expect(autoNotes(db, turnId)[0]).toStartWith(want);
+    expect(conversation(db, turnId)).toContain(want);
+  });
+
+  test("every message with links in the turn gets its own note; one without links gets none", async () => {
+    const p = porch();
+    const env = ENV(p);
+    const db = memDb();
+    inbound(db, env, DM, dmUpdate(upd++, X_POST));
+    const a = lastSeq(db);
+    inbound(db, env, DM, dmUpdate(upd++, "and nothing to read in this one"));
+    inbound(db, env, DM, dmUpdate(upd++, `and this, much longer, with two: ${LONG_PAGE} ${THIRD}`));
+    const b = lastSeq(db);
+    await prewarmed(db, a);
+    await prewarmed(db, b);
+    const { turnId } = await turnIn(db, dm(db), enabledCapabilities(env), [{ tool: "pass" }], DM);
+    const said = autoNotes(db, turnId).filter((n) => !n.includes("'s prewarm had ended"));
+    expect(said).toEqual([`Auto-read: #${a}'s link: read ahead.`, `Auto-read: #${b}'s link 1 (news.example.com): read ahead; #${b}'s link 2 (news.example.com): read ahead.`]);
   });
 });

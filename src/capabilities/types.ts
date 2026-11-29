@@ -286,13 +286,19 @@ export interface Capability<C = unknown> {
    */
   perceive?(event: ChatEvent, config: C, ctx: Omit<PerceiveContext, "prepared"> & { prepared?: unknown }): ToolContent[];
   /**
-   * Work done in the runner child for a turn's input BEFORE the driver is called (media's auto-read: a short
-   * message's link read ahead). `events` are the events the turn answers (no context lines). It may call ITS OWN
+   * Work done in the runner child for a turn's input BEFORE the driver is called (media's auto-read: a message's
+   * first two links read ahead). `events` are the events the turn answers (no context lines). It may call ITS OWN
    * tools, and only those, through the turn's boundary (`PrepareContext.call`); what it returns is handed back to its own
    * `perceive` (`ctx.prepared`) when the input is rendered. It must never speak (invariant 5) and should be
    * quick: the model waits on it. A throw is logged and the turn goes on without it.
    */
   prepare?(events: readonly ChatEvent[], ctx: PrepareContext, config: C): Promise<unknown>;
+  /**
+   * For a turn in a chat whose policy leaves this capability out (it is configured, so `prepare` would have run
+   * otherwise): notes in the turn's transcript only, saying why it did nothing for `events` (media: "not auto-read:
+   * the chat's policy leaves media out"). It reads `events` and nothing else; it calls nothing and changes nothing.
+   */
+  unprepared?(events: readonly ChatEvent[], ctx: { note(text: string): void }, config: C): void;
   /**
    * The server's hook for each NEW inbound message or command, right after it is recorded and before any
    * turn for it can start, in chats whose policy enables this capability. It may write rows (synchronously,
@@ -520,6 +526,22 @@ export async function capabilityPrepare(enabled: readonly EnabledCapability[], e
     }),
   );
   return out;
+}
+
+/**
+ * The `unprepared` notes of the capabilities configured (`all`) but left out of this turn (`enabled`), for its
+ * `events`. Never throws.
+ */
+export function capabilityUnprepared(all: readonly EnabledCapability[], enabled: readonly EnabledCapability[], events: readonly ChatEvent[], note: (text: string) => void): void {
+  const on = new Set(enabled.map((c) => c.capability.id));
+  for (const { capability, config } of all) {
+    if (on.has(capability.id) || !capability.unprepared) continue;
+    try {
+      capability.unprepared(events, { note }, config);
+    } catch (e) {
+      console.error(`${capability.id}: unprepared failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
 }
 
 export function capabilityJobKinds(enabled: readonly EnabledCapability[]): JobKind[] {

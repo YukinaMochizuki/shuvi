@@ -460,19 +460,21 @@ Where a forward came from and the text being replied to are recorded as event fi
   media out gets none. The framework only says what is ready ("(Prepared: #53's link — read_link returns at once.)"),
   and the assistant asks when it wants it, except under auto-read. Each prewarm is recorded with whether the
   turn then used it.
-- **Auto-read** (`src/capabilities/media/autoread.ts`): a message that opens a turn with one or two links
-  and little else (at most `SHUVI_AUTOREAD_MAX_CHARS` characters of its own, default 40), from a sender the
-  boundary would let call `read_link`, opens with its links already read, which saves the model's first
-  round trip. While its prewarm is in flight its turn waits, up to `SHUVI_AUTOREAD_WAIT_SEC` (default 8 s):
-  this is perception gating, so like any hold it holds the chat's turn, and a message after it waits too. A
-  message a running turn would take in is not held, and is appended as before. Then, before the model runs,
+- **Auto-read** (`src/capabilities/media/autoread.ts`): a message that opens a turn with a link, whatever
+  its length (there is no rule on the rest of its text: a group's @mentions, a long question), from a sender
+  the boundary would let call `read_link`, opens with its first two links already read, which saves the
+  model's first round trip; a third link is left as above. While its prewarm is in flight its turn waits,
+  up to `SHUVI_AUTOREAD_WAIT_SEC` (default 15 s, as `read_link`'s own join wait): this is perception
+  gating, so like any hold it holds the chat's turn, and a message after it waits too. A message a running
+  turn would take in is not held, and is appended as before. Then, before the model runs,
   the runner child reads each link the prewarm answered through `read_link`'s own handler and the turn's
   tool boundary (the same authority, redaction and accounting as her own call, recorded as the
   framework's), for at most `SHUVI_AUTOREAD_READ_SEC` (default 10 s) and never past a stop. The answer
   follows the message as a framework part that nobody can forge, its page text marked as untrusted fetched
   material. A prewarm past the cap, failed or refused leaves the message as above; a read that fails or does
-  not finish leaves a note saying `read_link` is there. It only changes what the model is given: the
-  framework still never speaks (§1, 5).
+  not finish leaves a note saying `read_link` is there. Every message with links gets a note in the turn's
+  transcript (the console's Conversation tab) saying what auto-read did with each link, and why it did not
+  read one. It only changes what the model is given: the framework still never speaks (§1, 5).
 - **Her own browser** goes through porchkit too (`src/capabilities/browser/`): a real Chrome on the
   owner's home machine, signed in to accounts made for her, driven step by step through `/browse` with
   generic tools (no per-site scripts), one window per chat. Unlike reading, it is not anonymous and not

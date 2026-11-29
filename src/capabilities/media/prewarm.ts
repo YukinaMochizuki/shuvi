@@ -38,10 +38,10 @@ import { prewarmLinks, urlKey, type PrewarmEndpoint } from "./links.ts";
  * server and the runner child are different processes, so they meet in the store. Each tool joins only the
  * rows of its own endpoint.
  *
- * AUTO-READ (autoread.ts) builds on this: a short message with one or two links is held (`holds`) while its
- * prewarm is in flight, at most `SHUVI_AUTOREAD_WAIT_SEC`; then, in the runner child before the driver, each link
- * whose prewarm answered `ok` is read through read_link itself (`joinedRead`, which marks the prewarm used), and
- * its "(Prepared: …)" line gives way to the content. A prewarm still in flight, failed or refused leaves the
+ * AUTO-READ (autoread.ts) builds on this: a message with a link, whatever its length, is held (`holds`) while
+ * the prewarm of its first two links is in flight, at most `SHUVI_AUTOREAD_WAIT_SEC`; then, in the runner child
+ * before the driver, each link whose prewarm answered `ok` is read through read_link itself (`joinedRead`, which
+ * marks the prewarm used), and its "(Prepared: …)" line gives way to the content. A prewarm still in flight, failed or refused leaves the
  * message as it is without auto-read. So a prewarm's "used" (`used_turn_id`, the console's "prewarmed: used",
  * /metrics' `shuvi_prewarm_hits_total`) now counts a framework read too, not only the model's own read_link.
  */

@@ -9,6 +9,7 @@ import {
   capabilityOwnerOnlyWhen,
   capabilityPerception,
   capabilityPrepare,
+  capabilityUnprepared,
   capabilityTools,
   looksBack,
   turnCapabilities,
@@ -129,7 +130,7 @@ export function isLostSession(e: unknown): boolean {
  * is not taken in yet, nor anything after it, so the chat stays in order; the next tool call or the next
  * turn takes it, once ready or once the short wait is over. What a message shows (an image) follows its line
  * (`Capability.perceive`), in the turn's input and in what is appended. Before the driver is called, a
- * capability may prepare the input (`Capability.prepare`: media's auto-read of a short message's link), calling
+ * capability may prepare the input (`Capability.prepare`: media's auto-read of a message's links), calling
  * the turn's own tools through this same boundary, recorded as the framework's calls; what it got is shown
  * through its `perceive`.
  *
@@ -636,9 +637,12 @@ export async function runTurn(deps: TurnDeps): Promise<TurnOutcome> {
     return def ? runAtBoundary(framework, { name, recordedName: name, args, ...(signal ? { signal } : {}) }, () => def.handler(args)) : null;
   };
   const refusal = (name: string, args: Record<string, unknown>) => callRefusal(db, s, authority, name, args);
-  if (!s.stopping)
+  if (!s.stopping) {
     for (const [id, v] of await capabilityPrepare(capabilities, input.slice(context), { db, chat, turnId, chatPolicy, call, refusal, owners, ...(deps.signal ? { signal: deps.signal } : {}), note: (t) => rec.note(t) }))
       prepared.set(id, v);
+    // The capabilities this chat's policy leaves out say only why they did nothing (media: no auto-read here).
+    capabilityUnprepared(deps.capabilities, capabilities, input.slice(context), (t) => rec.note(t));
+  }
   const opening: InputOptions = { ...withNote(!chat.backendSessionId), ...(isRetryAfterDrain(db, turn, chat.backendSessionId) ? { retry: true } : {}) };
   const prompt = history.length ? renderWithHistory(history, input, deps.timeZone, perceive, opening) : renderTurnInput(input, deps.timeZone, perceive, opening);
   let lastThinking = false;

@@ -5,7 +5,8 @@
  *   fake Telegram ⇄ shuvi server ⇄ runner child ⇄ real Claude Code CLI ⇄ fake Anthropic;  the media
  *   capability ⇄ a fake porchkit (test/fake-porchkit.ts);  the computer ⇄ a fake Hangar
  *
- *   1. the owner sends a YouTube link (with more words than auto-read takes): the server reads it at once through porchkit's `/read` (speculative;
+ *   1. the owner sends a YouTube link (auto-read is off for this script, SHUVI_AUTOREAD=off, so the prewarm is left
+ *      for the turn to use or not; a link read ahead is e2e-read's): the server reads it at once through porchkit's `/read` (speculative;
  *      porchkit probes a video site's video itself), while the turn starts; the turn's input says it is
  *      prepared, for read_link; the turn calls video_probe, which asks porchkit itself (a read prewarm is not
  *      a probe to join; porchkit answers from the cache the read filled), and video_sheet with the url (the
@@ -116,6 +117,8 @@ const env = {
   SHUVI_MODEL: "claude-sonnet-4-5",
   SHUVI_TZ: "Asia/Taipei",
   SHUVI_WEB: "off",
+  // Every message with a link is auto-read otherwise: this script looks at a video with the prewarm left unused.
+  SHUVI_AUTOREAD: "off",
   ...hangar.env(),
   ...porch.env(),
   SHUVI_SECRETS_FILE: join(dataDir, "no-secrets.yaml"),
@@ -159,9 +162,10 @@ const turnsIdle = () => (db.$client.query("select count(*) as n from turns where
 await until("the server to start", () => serverOut.includes("shuvi server:"), 20_000);
 
 // ---- 1. a link from the owner: prewarm, probe, sheet --------------------------------------------------
-// Longer than auto-read's threshold (SHUVI_AUTOREAD_MAX_CHARS): this is about looking at a video, with the prewarm
-// left unused; a short message's link read ahead is e2e-read's.
-tg.updates.push(dmUpdate(1, `what is in this video? tell me before I sit through all of it ${LINK}`));
+// Auto-read is off here (env): this is about looking at a video, with the prewarm left unused; a link read ahead is
+// e2e-read's.
+const ASK = `what is in this video? ${LINK}`;
+tg.updates.push(dmUpdate(1, ASK));
 await replied("It is a talk with two chapters; I looked at 2 sheet(s).", "the turn probed the link and looked at its sheets");
 const reads = porch.of("/read");
 check(reads.length === 1 && reads[0]!.body.speculative === true && reads[0]!.body.url === LINK, `the server's prewarm was a speculative /read of the link (${JSON.stringify(reads.map((c) => c.body))})`);
@@ -179,6 +183,8 @@ check(!bodies.some((b) => b.includes("/media/sheets/")), "no sheet URL reached t
 const pre = db.$client.query("select endpoint, outcome, result, used_turn_id as used from media_prewarms").all() as { endpoint: string; outcome: string; result: string; used: number | null }[];
 check(pre.length === 1 && pre[0]!.endpoint === "read" && pre[0]!.outcome === "ok" && pre[0]!.used === null, `the prewarm is recorded as a read, unused (${JSON.stringify(pre)})`);
 check(!/https?:|youtu|abc123def45/.test(pre[0]!.result), `what the prewarm keeps holds no URL: ${pre[0]!.result}`);
+const autoNotes = (db.$client.query("select text from turn_steps where kind = 'note' and text like 'Auto-read:%'").all() as { text: string }[]).map((r) => r.text);
+check(autoNotes.length === 1 && /^Auto-read: not for #\d+: auto-read is off \(SHUVI_AUTOREAD=off\)$/.test(autoNotes[0]!), `the transcript says why it was not read ahead: ${autoNotes.join(" | ")}`);
 const dump = (db.$client.query("select group_concat(coalesce(payload, ''), '') as t from chat_events").get() as { t: string }).t + JSON.stringify(db.$client.query("select * from turn_steps").all());
 check(!dump.includes(porch.token) && !bodies.some((b) => b.includes(porch.token)), "the porchkit token is nowhere in the store or what the model was sent");
 await until("the turn to close", turnsIdle);

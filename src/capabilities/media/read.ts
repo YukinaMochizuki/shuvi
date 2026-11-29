@@ -30,7 +30,7 @@ import { probeText } from "./text.ts";
  *   raw    the text, with the same read-on line when cut.
  *
  * AUTO-READ (autoread.ts) calls this same read_link, its handler through the turn's boundary, before the driver
- * runs, for a short message's link; what it returns here is what the model then finds after the message, inside a
+ * runs, for a message's first two links; what it returns here is what the model then finds after the message, inside a
  * framework part (render.ts `frameworkPart`). One read path: anything read_link renders, auto-read shows the same.
  *
  * `save_link` puts a page's (or raw answer's) whole text and/or the page as received into ~/inbox/ on the

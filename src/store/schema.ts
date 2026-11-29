@@ -692,7 +692,7 @@ export const turnSteps = sqliteTable(
     endedAt: text("ended_at"),
     /**
      * tool: who made the call. Null: the model. `framework`: the framework itself, through the same boundary,
-     * before the driver ran (media's auto-read of a short message's link: capabilities/media/autoread.ts).
+     * before the driver ran (media's auto-read of a message's links: capabilities/media/autoread.ts).
      */
     madeBy: text("made_by", { enum: ["framework"] }),
   },
