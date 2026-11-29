@@ -21,6 +21,10 @@
  * the fresh conversation's opening request carries the chat's recent messages but not those two. Last,
  * `/newclean`: the clean conversation's opening request carries none of the chat's earlier messages, and is
  * offered neither search_chats nor read_chat, which the request before it was.
+ * Last, progress reminders (agent/progress.ts): a silent turn of 7 tool calls finds the framework's reminder in
+ * the results of its 2nd and 7th calls, and one that `say`s first only 5 calls after that; and although the
+ * server's environment forces Claude Code's own silent-turn reminder on, no request in the whole run carries it
+ * (server/spawn.ts `childEnv` turns it off).
  *
  *   bun scripts/e2e-fake.ts
  */
@@ -82,6 +86,14 @@ let afterDeleteTools: string[] = [];
 let afterClean = { messages: "", system: "", tools: [] as string[] };
 /** The messages of the request that opened a fresh conversation after a whole turn was deleted (section 8b). */
 let afterTurnDelete = "";
+/** Section 10: each request of the progress turns, by turn, as the messages JSON; and any sign of Claude Code's own reminder. */
+const progressRequests: Record<string, string[]> = { silent: [], sayFirst: [] };
+let cliReminder = "";
+/** The text of the turn's input: the last user message with a text block of its own (not inside a tool_result). */
+function turnInput(messages: Msg[] | undefined): string {
+  const m = [...(messages ?? [])].reverse().find((x) => x.role === "user" && (typeof x.content === "string" || x.content.some((b) => b.type === "text")));
+  return m ? JSON.stringify(m.content) : "";
+}
 /** The system prompt of each request of the memory section (4), by step. */
 const memorySystems: Record<string, string> = {};
 const anthropic = Bun.serve({
@@ -94,6 +106,20 @@ const anthropic = Bun.serve({
     if (!url.pathname.endsWith("/v1/messages")) return Response.json({});
     if (!body.tools?.some((t) => t.name === "mcp__shuvi__say")) return stream("msg_side", [{ type: "text", text: "ok" }], "end_turn");
     modelRequests++;
+    // Claude Code's silent-turn reminder, in any request of the run: its default words, or a `system` message.
+    const all = JSON.stringify(body.messages ?? []);
+    if (!cliReminder && (all.includes("hasn't heard from you") || (body.messages ?? []).some((m) => m.role === "system"))) cliReminder = all.slice(-600);
+    // Section 10: a silent turn of 7 calls; a turn that says first, then 6 calls.
+    const input = turnInput(body.messages);
+    const progressTurn = input.includes("progress check: silent") ? "silent" : input.includes("progress check: say first") ? "sayFirst" : null;
+    if (progressTurn) {
+      const seen = progressRequests[progressTurn]!;
+      seen.push(all);
+      const n = seen.length; // this request comes after n-1 calls
+      const say = progressTurn === "sayFirst" && n === 1;
+      if (n <= 7) return stream(`msg_${modelRequests}`, [say ? { type: "tool_use", id: `toolu_p${progressTurn}${n}`, name: "mcp__shuvi__say", input: { text: "Looking now." } } : { type: "tool_use", id: `toolu_p${progressTurn}${n}`, name: "mcp__shuvi__find_sticker", input: { terms: ["hello"] } }], "tool_use");
+      return stream(`msg_${modelRequests}`, [{ type: "text", text: progressTurn === "silent" ? "Silent done." : "Said done." }], "end_turn");
+    }
     // Sections 4 (memory) and 8 (deleting). Matched on the LAST message, since the conversation's history holds
     // the earlier sections'.
     const latest = JSON.stringify(body.messages?.at(-1) ?? "");
@@ -178,6 +204,10 @@ const env = {
   SHUVI_CONSOLE_USERS: "owner@example.com",
   ANTHROPIC_BASE_URL: `http://localhost:${anthropic.port}`,
   ANTHROPIC_API_KEY: "sk-ant-fake",
+  SHUVI_OWNER_LANGUAGE: "Traditional Chinese (Taiwan)",
+  // Claude Code's own silent-turn reminder forced on, every 2 calls: shuvi must turn it off for its CLIs (section 10).
+  CLAUDE_CODE_SILENT_TURN_REMINDER: "1",
+  CLAUDE_CODE_SILENT_TURN_REMINDER_TURNS: "2",
 };
 let server: ReturnType<typeof Bun.spawn> | null = null;
 const startServer = () => {
@@ -409,6 +439,42 @@ await until("the clean conversation's answer", () => texts().includes("Clean sla
 check(!afterClean.messages.includes("(A new conversation. The last") && !afterClean.messages.includes("what was the word") && !afterClean.messages.includes("Which word?"), "the clean conversation opened with none of the chat's earlier messages");
 check(!afterClean.tools.includes("mcp__shuvi__read_chat") && !afterClean.tools.includes("mcp__shuvi__search_chats") && afterClean.tools.includes("mcp__shuvi__say"), "and is offered neither search_chats nor read_chat");
 check(!afterClean.system.includes("Looking back"), "nor their section of the system prompt");
+
+// ---- 10. progress reminders: the framework's, in a tool result; never Claude Code's own ----------------------------
+await until("that turn to close", lastTurnClosed, 15_000);
+tg.updates.push(dmUpdate(17, "/new"));
+await until("the /new acknowledgement", () => tg.sent("setMessageReaction").length >= 6);
+/** The 1-based calls whose result, as the next request carries it, holds the framework's reminder (the LAST message only). */
+const remindedCalls = (reqs: string[]) =>
+  reqs.flatMap((r, i) => {
+    const msgs = JSON.parse(r) as Msg[];
+    const last = msgs.at(-1)!;
+    const results = Array.isArray(last.content) ? last.content.filter((b) => b.type === "tool_result") : [];
+    return i > 0 && results.some((b) => JSON.stringify(b.content).includes("[⚙ progress:")) ? [i] : [];
+  });
+tg.updates.push(dmUpdate(18, "progress check: silent"));
+await until("the silent turn's answer", () => texts().includes("Silent done."), 60_000);
+const silentAt = remindedCalls(progressRequests.silent!);
+check(JSON.stringify(silentAt) === "[2,7]", `a silent turn of 7 calls is reminded in the results of its 2nd and 7th (${JSON.stringify(silentAt)})`);
+const excerpt = (reqs: string[], call: number) => {
+  const last = (JSON.parse(reqs[call]!) as Msg[]).at(-1)!;
+  return JSON.stringify((last.content as Block[]).find((b) => b.type === "tool_result")!.content);
+};
+const second = excerpt(progressRequests.silent!, 2);
+log(`    2nd call's result: ${second}`);
+log(`    7th call's result: ${excerpt(progressRequests.silent!, 7)}`);
+check(second.includes("nothing from this turn has reached the chat yet") && second.includes("with say, in Traditional Chinese (Taiwan)"), "the first says nothing has reached the chat yet, and asks for a say in the owner's language");
+check(excerpt(progressRequests.silent!, 7).includes("for a while (5 tool calls)"), "the second says it has been a while");
+await until("that turn to close", lastTurnClosed, 15_000);
+const silentTurn = (db.$client.query("select id from turns order by id desc limit 1").get() as { id: number }).id;
+const notes = (db.$client.query("select text from turn_steps where turn_id = ? and kind = 'note'").all(silentTurn) as { text: string }[]).filter((n) => n.text.startsWith("Progress reminder"));
+check(notes.length === 2, `each reminder is a note in the turn's transcript (${notes.length})`);
+tg.updates.push(dmUpdate(19, "progress check: say first"));
+await until("the say-first turn's answer", () => texts().includes("Said done."), 60_000);
+check(texts().includes("Looking now."), "its say went out");
+const sayAt = remindedCalls(progressRequests.sayFirst!);
+check(JSON.stringify(sayAt) === "[6]", `a turn that says first is reminded only 5 calls later, at its 6th (${JSON.stringify(sayAt)})`);
+check(!cliReminder, `no request of the run carries Claude Code's own silent-turn reminder, though forced on in the server's environment${cliReminder ? `: ${cliReminder}` : ""}`);
 
 log("PASS");
 cleanup();

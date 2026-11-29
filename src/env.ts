@@ -1,4 +1,5 @@
 import { join, resolve } from "node:path";
+import { progressFromEnv, type ProgressConfig } from "./agent/progress.ts";
 import { parseLoopbackListen } from "./listen.ts";
 import { secretSource, type SecretSource } from "./secrets/source.ts";
 
@@ -52,6 +53,10 @@ import { secretSource, type SecretSource } from "./secrets/source.ts";
  *                             (runner/warm.ts). Default off: every turn spawns a child that exits after it
  *   SHUVI_WARM_IDLE_SEC       how long a warm runner waits for its chat's next turn before it exits (default 600)
  *   SHUVI_WARM_MAX            the most warm runners at once; one more retires the least recently idle (default 2)
+ *   SHUVI_PROGRESS_NUDGE      "off" turns progress reminders off (agent/progress.ts): a framework line in a tool
+ *                             call's result when the turn has sent nothing for a while. Default on
+ *   SHUVI_PROGRESS_NUDGE_EVERY  remind again after this many tool calls without a message (default 5; 0: only
+ *                             the first reminder, at the 2nd call of a turn that has sent nothing)
  *
  * These are the framework's own variables. A capability reads its own (e.g. SHUVI_WEB,
  * SHUVI_TAVILY_API_KEY) in its own module, src/capabilities/<id>/, which lists them in its header.
@@ -81,6 +86,8 @@ export interface Config {
   metricsListen: string;
   /** Warm runners (`SHUVI_WARM_*`, runner/warm.ts). */
   warm: WarmConfig;
+  /** Progress reminders (`SHUVI_PROGRESS_NUDGE*`, agent/progress.ts). */
+  progress: ProgressConfig;
 }
 
 export interface WarmConfig {
@@ -171,6 +178,7 @@ export function loadConfig(opts: { needToken?: boolean } = {}): Config {
     drainGraceMs: seconds("SHUVI_DRAIN_GRACE_SEC", DEFAULT_DRAIN_GRACE_SEC),
     metricsListen: metricsListenFrom(process.env),
     warm: warmFromEnv(process.env),
+    progress: progressFromEnv(process.env),
   };
 }
 

@@ -139,6 +139,11 @@ export interface PerceiveContext {
    * `perceive` is handed its own (`prepared`), never another's.
    */
   prepared?: ReadonlyMap<string, unknown>;
+  /**
+   * In a turn's input: the chat's language as a framework line asking for a message names it (agent/render.ts
+   * `chatLanguage`, e.g. "in Traditional Chinese"). Absent: the language the people in the chat write in.
+   */
+  language?: string;
 }
 
 /**

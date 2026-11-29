@@ -34,11 +34,19 @@ export type SpawnTurn = (turnId: number) => number;
 /**
  * The environment of every process the server starts that runs Claude Code (a turn's runner child, a Claude
  * login's listing: list-claude.ts): the server's, minus the bot tokens. Only the senders talk to Telegram.
+ *
+ * And with Claude Code's own SILENT-TURN REMINDER off (`CLAUDE_CODE_SILENT_TURN_REMINDER=0`): left to itself the
+ * CLI may add "The user hasn't heard from you in a while…" to the conversation every few tool calls, counting
+ * only text the model writes (and a few of its own tools) as heard, never an MCP tool such as `say`, so it would
+ * nag a turn that just said something. shuvi's own reminder (agent/progress.ts) knows what the turn actually
+ * sent. agent-runtime hands the CLI its process's environment (`claudeSubprocessEnv`), so setting it here
+ * reaches every CLI a child starts, cold or resident; it overrides whatever the server's environment says.
  */
 export function childEnv(): Record<string, string | undefined> {
   const env = { ...process.env };
   delete env.SHUVI_BOT_TOKEN;
   delete env.SHUVI_CONTROL_BOT_TOKEN;
+  env.CLAUDE_CODE_SILENT_TURN_REMINDER = "0";
   return env;
 }
 
