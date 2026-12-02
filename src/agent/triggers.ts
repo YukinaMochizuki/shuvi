@@ -14,6 +14,10 @@ import { chatEvents, turns } from "../store/schema.ts";
  *   followup   it comes from someone her last turn was answering, while that turn ran or within
  *              `followup_minutes` after it ended (its end, or its last message if later), and is not
  *              addressed to someone else (not a reply to another person, no mention of anyone but her)
+ *   keyword    its text says one of the chat's words (`ChatPolicy.wakeWords`: the entry's `keywords`, or the
+ *              file's `default_keywords`) in plain text, as `matchesKeyword` finds them: only what the sender
+ *              typed (a stand-in's sticker set or file name is not), judged before followup, so a message to
+ *              someone else that also names her still wakes her
  *
  * "Her last turn" is the chat's latest turn woken by an event before this message (`turns.trigger_seq`),
  * so a message sent WHILE a turn runs and not shown to it (the turn made no tool call after it arrived)
@@ -22,7 +26,8 @@ import { chatEvents, turns } from "../store/schema.ts";
  * belongs to a DM turn, so it neither opens nor closes a follow-up window here.
  *
  * ANOTHER BOT starts a turn only by mentioning her: never by a reply or as a follow-up, so two bots cannot
- * keep waking each other.
+ * keep waking each other; by a keyword only where the owner said so (`keywords_from_bots: true`), since bots
+ * name each other in passing far more often than they tag each other.
  *
  * Framework events (a schedule, a job's result, an approval, an external event that asks for one) start a
  * turn wherever they land, as in the DM.
@@ -63,6 +68,50 @@ export function repliesToBot(p: MessagePayload, bot: BotIdentity | undefined): b
   return !!bot && p.replyTo?.fromId === bot.id;
 }
 
+/** Folded for matching: compatibility forms unified (full-width letters, half-width kana), then lower case. */
+const fold = (s: string) => s.normalize("NFKC").toLowerCase();
+
+const LATIN_OR_DIGIT = /[\p{Script=Latin}\p{N}]/u;
+const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const keywordPatterns = new Map<string, RegExp>();
+
+/** One word as a pattern over folded text: a Latin letter or digit at either end must not run on into another. */
+function keywordPattern(word: string): RegExp {
+  let re = keywordPatterns.get(word);
+  if (!re) {
+    const w = [...fold(word)];
+    const edge = "(?![\\p{Script=Latin}\\p{N}])";
+    re = new RegExp(`${LATIN_OR_DIGIT.test(w[0] ?? "") ? "(?<![\\p{Script=Latin}\\p{N}])" : ""}${escape(w.join(""))}${LATIN_OR_DIGIT.test(w.at(-1) ?? "") ? edge : ""}`, "u");
+    if (keywordPatterns.size > 1000) keywordPatterns.clear();
+    keywordPatterns.set(word, re);
+  }
+  return re;
+}
+
+/**
+ * Does `text` say one of `words`? Case and compatibility forms are ignored (NFKC, lower case). A word that begins
+ * or ends with a Latin letter or a digit must not run on into another there (`Shuvi` is in "Shuvi," and
+ * "Shuvi醬", not in "Shuvivi"); any other end matches anywhere, since Chinese and Japanese have no word
+ * boundaries (シュヴィ is in "シュヴィちゃん"). Plain words only, never patterns.
+ */
+export function matchesKeyword(text: string, words: readonly string[]): boolean {
+  if (!words.length || !text) return false;
+  const t = fold(text);
+  return words.some((w) => !!fold(w) && keywordPattern(w).test(t));
+}
+
+type KeywordPolicy = Pick<ChatPolicy, "trigger" | "wakeWords">;
+
+/**
+ * Does the message say one of the words this chat's `keyword` trigger listens for (whoever sent it)? Only what was
+ * typed counts: with a stand-in (`placeholder`) its caption alone, since a sticker set's name (`*_by_<bot>`) or a
+ * file's would otherwise wake her.
+ */
+export function saysKeyword(p: MessagePayload, cp: KeywordPolicy): boolean {
+  if (cp.trigger === "all" || !cp.trigger.includes("keyword")) return false;
+  return matchesKeyword(p.placeholder ? (p.caption ?? "") : p.text, cp.wakeWords);
+}
+
 /** Is the message addressed to someone other than her (a reply to them, or a mention of them only)? */
 export function addressedElsewhere(p: MessagePayload, bot: BotIdentity | undefined): boolean {
   if (p.replyTo && !repliesToBot(p, bot)) return true;
@@ -100,13 +149,15 @@ export function isFollowup(db: Db, e: ChatEvent, p: MessagePayload, minutes: num
 }
 
 /** Does `e` start a turn in a chat with policy `cp`? */
-export function isTrigger(db: Db, e: ChatEvent, cp: Pick<ChatPolicy, "trigger" | "followupMinutes">, bot: BotIdentity | undefined): boolean {
+export function isTrigger(db: Db, e: ChatEvent, cp: Pick<ChatPolicy, "trigger" | "followupMinutes" | "wakeWords" | "keywordsFromBots">, bot: BotIdentity | undefined): boolean {
   if (e.kind === "external") return (e.payload as unknown as ExternalPayload).trigger !== false;
   if (e.kind !== "message") return e.kind === "approval" || e.kind === "scheduled" || e.kind === "job_done";
   if (cp.trigger === "all") return true;
   const p = e.payload as unknown as MessagePayload;
   if (cp.trigger.includes("mention") && mentionsBot(p, bot)) return true;
-  if (p.from.isBot) return false; // another bot: a mention only (see the header)
+  // another bot: a mention only, and a keyword where the chat lets bots wake her by one (see the header)
+  if (p.from.isBot) return !!cp.keywordsFromBots && saysKeyword(p, cp);
+  if (saysKeyword(p, cp)) return true;
   if (cp.trigger.includes("reply") && repliesToBot(p, bot)) return true;
   return cp.trigger.includes("followup") && isFollowup(db, e, p, cp.followupMinutes, bot);
 }

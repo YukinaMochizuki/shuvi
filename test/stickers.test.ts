@@ -137,7 +137,7 @@ async function groupTurn(w: World, script: Step[]): Promise<ScriptedAdapter> {
   const t = claimTurn(w.db, chat.id)!;
   let adapter!: ScriptedAdapter;
   // The group is listed in policy (src/policy/), with every capability: dm_only is the stickers' own rule.
-  const policy: Policy = { chats: { "-100777": { ...GROUP_DEFAULTS, trigger: "all", tools: "all" } }, unknownChat: "ignore" };
+  const policy: Policy = { chats: { "-100777": { ...GROUP_DEFAULTS, trigger: "all", tools: "all" } }, unknownChat: "ignore", defaultKeywords: [] };
   await runTurn({ db: w.db, turnId: t.id, home: w.home, timeZone: "UTC", ownerId: OWNER, capabilities: capsFor(w), policy, makeAdapter: (b) => (adapter = new ScriptedAdapter(b, script)) });
   return adapter;
 }

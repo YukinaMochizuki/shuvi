@@ -336,7 +336,8 @@ Every button comes back to the tab it is on, with its result shown once.
   again, from then. The section shows the chat's warm runner now (its process, idle since, when its CLI started),
   and says when pinning does nothing: warm runners off (the pin is still saved), or a model not on a Claude login.
 - **Permissions**: the chat's entry in `home/policy.yaml` as a form: what wakes her (every message, or mentions,
-  replies and follow-ups within some minutes), what she sees (the private persona and memory are offered only for
+  replies, follow-ups within some minutes, and keywords: her names in plain text, this chat's own or, left empty,
+  the file's `default_keywords`, from people only unless other bots are ticked), what she sees (the private persona and memory are offered only for
   your DM, as the policy parser requires), each capability on or off with its parameters (a workstream's
   products), and in a group its operators and what is delegated to them. **Review changes** shows the change as a
   diff of `policy.yaml`; nothing is written until **Save to policy.yaml**, which commits it as you, from the

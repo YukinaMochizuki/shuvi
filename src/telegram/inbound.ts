@@ -173,6 +173,7 @@ export function classify(update: Update, ownerId: number, botUsername?: string, 
   if (!body) return { kind: "ignore", reason: "message with nothing to show" };
   const payload: MessagePayload = { from, text: body };
   if (stand) payload.placeholder = true;
+  if (stand && text) payload.caption = text;
   const media = mediaOf(m);
   if (media) payload.media = media;
   // Only the owner's files are ever copied into a computer, and in a group that delegates its computer,

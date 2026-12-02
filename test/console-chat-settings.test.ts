@@ -361,6 +361,32 @@ describe("permissions", () => {
     expect(d).toContain('name="persona" value="private" checked');
   });
 
+  test("keywords: the review carries them in its hidden fields, and saving what the review carried writes them", async () => {
+    const w = world();
+    const form = groupForm({ trigger: ["mention", "reply", "keyword"], keywords: ["Example, 範例醬"], keywords_from_bots: ["true"] });
+    const review = await act(w, w.group, "policy", [...form, ["action", "review"]]);
+    expect(review.html).toContain("keywords_from_bots: true");
+    // Save posts what the review page carries, not the form as first typed.
+    const carry = /<div class="carry">([\s\S]*?)<\/div>/.exec(review.html)![1]!;
+    const unescape = (s: string) => s.replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+    const carried = [...carry.matchAll(/<input type="hidden" name="([^"]+)" value="([^"]*)">/g)].map((m) => [m[1]!, unescape(m[2]!)] as [string, string]);
+    expect(carried).toContainEqual(["keywords", "Example, 範例醬"]);
+    expect(carried).toContainEqual(["keywords_from_bots", "true"]);
+    const base = /name="base" value="([0-9a-f]+)"/.exec(review.html)![1]!;
+    const saved = await act(w, w.group, "policy", [...carried, ["action", "save"], ["base", base]]);
+    expect(saved.html).toMatch(/Saved policy\.yaml \(commit [0-9a-f]+\)/);
+    const entry = (parsePolicy(policyText(w.home), OWNER) as { policy: { chats: Record<string, unknown> } }).policy.chats[String(GROUP)];
+    expect(entry).toMatchObject({ trigger: ["mention", "reply", "keyword"], keywords: ["Example", "範例醬"], keywordsFromBots: true });
+  });
+
+  test("keyword with no words, and no default_keywords in the file, is refused on the trigger row", async () => {
+    const w = world();
+    const { html } = await act(w, w.group, "policy", [...groupForm({ trigger: ["mention", "keyword"] }), ["action", "review"]]);
+    expect(html).toContain("keyword needs words");
+    expect(html).toMatch(/class="prow2 bad[^"]*"><div class="plab">Wakes her/);
+    expect(policyText(w.home)).not.toContain("keyword");
+  });
+
   test("review shows the diff and writes nothing; save is one commit as the owner from the console; comments and other entries kept byte for byte", async () => {
     const w = world();
     const before = policyText(w.home);

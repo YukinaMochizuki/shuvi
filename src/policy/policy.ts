@@ -5,6 +5,7 @@
  *
  *   # home/policy.yaml
  *   owner: 1001                    # optional; when present it must be SHUVI_OWNER_ID
+ *   default_keywords: [Shuvi, シュヴィ]  # optional: the words that wake her in a group with trigger keyword
  *   chats:
  *     dm:                          # the owner's DM. Absent: DM_DEFAULT, which is how the DM always worked
  *       persona: [public, private]
@@ -12,8 +13,10 @@
  *       tools:   all
  *     "-1001234567890":            # a group, by its Telegram chat id
  *       title: Friends             # optional, for people reading the file
- *       trigger: [mention, reply, followup]   # or `all`: every message starts a turn
+ *       trigger: [mention, reply, followup, keyword]   # or `all`: every message starts a turn
  *       followup_minutes: 3
+ *       keywords: [修維醬]         # optional: replaces default_keywords for this chat
+ *       keywords_from_bots: false  # optional: may another bot's message wake her by a keyword
  *       persona: [public]
  *       memory:  [chat]
  *       tools:
@@ -36,7 +39,15 @@
  *     build has is kept, and does nothing, so a file written for a later build is not broken by it. Speech
  *     and the other capabilities marked `always` are on in every chat whatever `tools` says.
  *   - A group listed with no `tools` gets none beyond the always-on ones; with no `trigger`, a mention, a
- *     reply or a follow-up.
+ *     reply or a follow-up, and a keyword too when the file has `default_keywords` (`groupDefaults`).
+ *   - KEYWORDS (design §7): `keyword` wakes her when a message has one of the chat's words in plain text. The
+ *     words are the entry's own `keywords`, or, when it has none, the file's `default_keywords`: a chat's own
+ *     list replaces the default, it does not add to it. An entry with `keyword` and no words from either is a
+ *     broken file. Which words apply is resolved per chat (`ChatPolicy.wakeWords`); the entry keeps only its
+ *     own, so writing it back never copies the default into it. Only people wake her this way unless the entry
+ *     says `keywords_from_bots: true`. How a word matches: agent/triggers.ts `matchesKeyword`. A group added
+ *     from the unknown-group card has its trigger written out, keyword included when the file had
+ *     `default_keywords`; emptying them later breaks the file until such entries list `keywords` or drop keyword.
  *   - OPERATORS (design §8): a group may name people besides the owner (`operators`: user ids, or
  *     `members`, everyone in it but bots) who may ask for the owner-only tools of the capabilities in
  *     `delegate`, and only those each capability declares delegable (capabilities/types.ts `delegable`).
@@ -45,7 +56,7 @@
  *     capabilities the entry's `tools` enables (or any, with `tools: all`).
  */
 
-export const TRIGGERS = ["mention", "reply", "followup"] as const;
+export const TRIGGERS = ["mention", "reply", "followup", "keyword"] as const;
 export type Trigger = (typeof TRIGGERS)[number];
 export type PersonaLayer = "public" | "private";
 export type MemoryLayer = "private" | "chat";
@@ -58,6 +69,10 @@ export interface ChatEntry {
   /** `all`: every message starts a turn (the DM). Otherwise only these. */
   trigger: "all" | Trigger[];
   followupMinutes: number;
+  /** The words that wake her with trigger `keyword`, as this entry writes them. Absent: the file's `default_keywords`. */
+  keywords?: string[];
+  /** May another bot's message wake her by a keyword? Absent: no. */
+  keywordsFromBots?: boolean;
   persona: PersonaLayer[];
   memory: MemoryLayer[];
   /** `all`, or capability id → parameters. */
@@ -99,6 +114,8 @@ export interface Policy {
   /** `dm`, or a Telegram chat id as a string. */
   chats: Record<string, ChatEntry>;
   unknownChat: "ignore";
+  /** The words that wake her in a chat with trigger `keyword` and no `keywords` of its own. */
+  defaultKeywords: string[];
 }
 
 /** One chat's policy, resolved: its entry, and whether it is the owner's DM. */
@@ -106,27 +123,35 @@ export interface ChatPolicy extends ChatEntry {
   /** The key it is listed under (`dm`, or the chat id). */
   key: string;
   ownerDm: boolean;
+  /** The words that wake her here with trigger `keyword`: the entry's own `keywords`, or the file's `default_keywords`. */
+  wakeWords: string[];
 }
 
 export const DEFAULT_FOLLOWUP_MINUTES = 3;
 
 export const DM_DEFAULT: ChatEntry = { trigger: "all", followupMinutes: DEFAULT_FOLLOWUP_MINUTES, persona: ["public", "private"], memory: ["private", "chat"], tools: "all", delegate: [] };
 
-export const GROUP_DEFAULTS: ChatEntry = { trigger: [...TRIGGERS] as Trigger[], followupMinutes: DEFAULT_FOLLOWUP_MINUTES, persona: ["public"] as PersonaLayer[], memory: ["chat"] as MemoryLayer[], tools: {}, delegate: [] };
+/** A group's defaults with no `default_keywords`. With them, see `groupDefaults`. */
+export const GROUP_DEFAULTS: ChatEntry = { trigger: ["mention", "reply", "followup"] as Trigger[], followupMinutes: DEFAULT_FOLLOWUP_MINUTES, persona: ["public"] as PersonaLayer[], memory: ["chat"] as MemoryLayer[], tools: {}, delegate: [] };
+
+/** A group's defaults in a file whose `default_keywords` are these: with any, a keyword wakes her too. */
+export function groupDefaults(defaultKeywords: readonly string[]): ChatEntry {
+  return defaultKeywords.length ? { ...GROUP_DEFAULTS, trigger: [...GROUP_DEFAULTS.trigger, "keyword"] as Trigger[] } : GROUP_DEFAULTS;
+}
 
 /** Policy names for capabilities, as the design writes them → capability ids. */
 export const TOOL_ALIASES: Record<string, string[]> = { chat: ["memory", "retrieval"], "workstream-read": ["workstream"] };
 
 /** The policy when there is no file: the owner's DM, as it always was, and nothing else. */
 export function defaultPolicy(): Policy {
-  return { chats: {}, unknownChat: "ignore" };
+  return { chats: {}, unknownChat: "ignore", defaultKeywords: [] };
 }
 
-/** The entry a group the owner approves from the unknown-chat card starts with. */
-export function proposedGroupEntry(title?: string): ChatEntry {
+/** The entry a group the owner approves from the unknown-chat card starts with (`defaultKeywords`: the file's). */
+export function proposedGroupEntry(title?: string, defaultKeywords: readonly string[] = []): ChatEntry {
   return {
     ...(title ? { title } : {}),
-    ...GROUP_DEFAULTS,
+    ...groupDefaults(defaultKeywords),
     tools: { web: {}, vision: {}, memory: {}, retrieval: {}, playbooks: {} },
   };
 }
@@ -139,10 +164,11 @@ export function proposedGroupEntry(title?: string): ChatEntry {
 export function resolveChat(policy: Policy, chat: { kind: "private" | "group"; tgChatId: number }, ownerId?: number): ChatPolicy | null {
   if (chat.kind === "private") {
     if (ownerId !== undefined && chat.tgChatId !== ownerId) return null;
-    return { ...(policy.chats.dm ?? DM_DEFAULT), key: "dm", ownerDm: true };
+    const dm = policy.chats.dm ?? DM_DEFAULT;
+    return { ...dm, key: "dm", ownerDm: true, wakeWords: dm.keywords ?? policy.defaultKeywords };
   }
   const entry = policy.chats[String(chat.tgChatId)];
-  return entry ? { ...entry, key: String(chat.tgChatId), ownerDm: false } : null;
+  return entry ? { ...entry, key: String(chat.tgChatId), ownerDm: false, wakeWords: entry.keywords ?? policy.defaultKeywords } : null;
 }
 
 /** Whether a group is listed. */
@@ -178,14 +204,30 @@ function object(v: unknown, where: string, field?: string): Record<string, unkno
 }
 
 /** The fields of a chat's entry, as the file writes them (src/policy/explain.ts documents each). */
-export const ENTRY_KEYS: ReadonlySet<string> = new Set(["title", "trigger", "followup_minutes", "persona", "memory", "tools", "operators", "delegate"]);
+export const ENTRY_KEYS: ReadonlySet<string> = new Set(["title", "trigger", "followup_minutes", "keywords", "keywords_from_bots", "persona", "memory", "tools", "operators", "delegate"]);
 
-/** One chat's entry, as written in the file, checked. Throws `Invalid`. */
-function parseEntry(key: string, raw: unknown): ChatEntry {
+/** A list of words (keywords): non-empty text, trimmed, each once. Throws `Invalid`. */
+function words(v: unknown, where: string, field: string): string[] {
+  if (!Array.isArray(v)) fail(`${where} must be a list of words`, field);
+  const out: string[] = [];
+  for (const x of v as unknown[]) {
+    if (typeof x !== "string" && typeof x !== "number") fail(`${where}: "${String(x)}" is not a word`, field);
+    const w = String(x).trim();
+    if (!w) fail(`${where}: an empty word would match every message`, field);
+    // The console's field lists words separated by these (console/policy-form.ts), so a word holding one could not
+    // be edited there without being split.
+    if (/[,，、\n]/.test(w)) fail(`${where}: "${w}" holds a comma or a line break; list each word on its own`, field);
+    if (!out.includes(w)) out.push(w);
+  }
+  return out;
+}
+
+/** One chat's entry, as written in the file, checked (`defaultKeywords`: the file's). Throws `Invalid`. */
+function parseEntry(key: string, raw: unknown, defaultKeywords: readonly string[]): ChatEntry {
   const where = key === "dm" ? "chats.dm" : `chats."${key}"`;
   const r = object(raw, where);
   for (const k of Object.keys(r)) if (!ENTRY_KEYS.has(k)) fail(`${where}: unknown key "${k}" (known: ${[...ENTRY_KEYS].join(", ")})`);
-  const base = key === "dm" ? DM_DEFAULT : GROUP_DEFAULTS;
+  const base = key === "dm" ? DM_DEFAULT : groupDefaults(defaultKeywords);
 
   let trigger: ChatEntry["trigger"] = base.trigger;
   if (r.trigger !== undefined) trigger = r.trigger === "all" ? "all" : list(r.trigger, TRIGGERS, `${where}.trigger`, "trigger");
@@ -195,6 +237,11 @@ function parseEntry(key: string, raw: unknown): ChatEntry {
     if (typeof r.followup_minutes !== "number" || !(r.followup_minutes > 0)) fail(`${where}.followup_minutes must be a positive number`, "followup_minutes");
     followupMinutes = r.followup_minutes as number;
   }
+
+  const keywords = r.keywords === undefined ? undefined : words(r.keywords, `${where}.keywords`, "keywords");
+  if (trigger !== "all" && trigger.includes("keyword") && !(keywords ?? defaultKeywords).length)
+    fail(keywords ? `${where}.keywords: trigger keyword needs at least one word` : `${where}.trigger: keyword needs words: list them in keywords (or in the file's default_keywords)`, keywords ? "keywords" : "trigger");
+  if (r.keywords_from_bots !== undefined && typeof r.keywords_from_bots !== "boolean") fail(`${where}.keywords_from_bots must be true or false`, "keywords_from_bots");
 
   const persona = r.persona === undefined ? base.persona : list(r.persona, ["public", "private"] as const, `${where}.persona`, "persona");
   const memory = r.memory === undefined ? base.memory : list(r.memory, ["private", "chat"] as const, `${where}.memory`, "memory");
@@ -235,11 +282,11 @@ function parseEntry(key: string, raw: unknown): ChatEntry {
   if (operators && !delegate.length) fail(`${where}.operators: nothing is delegated to them; list the capabilities in delegate`, "operators");
 
   if (r.title !== undefined && typeof r.title !== "string") fail(`${where}.title must be text`, "title");
-  return { ...(typeof r.title === "string" ? { title: r.title } : {}), trigger, followupMinutes, persona, memory, tools, ...(operators ? { operators } : {}), delegate };
+  return { ...(typeof r.title === "string" ? { title: r.title } : {}), trigger, followupMinutes, ...(keywords ? { keywords } : {}), ...(r.keywords_from_bots === true ? { keywordsFromBots: true } : {}), persona, memory, tools, ...(operators ? { operators } : {}), delegate };
 }
 
 /** The top-level keys of the file. */
-export const TOP_KEYS: ReadonlySet<string> = new Set(["owner", "chats", "unknown_chat"]);
+export const TOP_KEYS: ReadonlySet<string> = new Set(["owner", "default_keywords", "chats", "unknown_chat"]);
 
 /**
  * Parse and check policy.yaml's text. `ownerId` is SHUVI_OWNER_ID: a file naming another owner is
@@ -263,7 +310,7 @@ export function parsePolicy(text: string, ownerId?: number): { policy: Policy } 
 /** The policy a parsed YAML document describes. Throws `Invalid` (an Error) when it is not one. */
 export function policyFromDoc(doc: unknown, ownerId?: number): Policy {
   const top = object(doc, "the file");
-  for (const k of Object.keys(top)) if (!TOP_KEYS.has(k)) fail(`unknown top-level key "${k}" (known: owner, chats, unknown_chat)`);
+  for (const k of Object.keys(top)) if (!TOP_KEYS.has(k)) fail(`unknown top-level key "${k}" (known: ${[...TOP_KEYS].join(", ")})`);
   const policy: Policy = defaultPolicy();
   if (top.owner !== undefined) {
     const owner = typeof top.owner === "string" && /^\d+$/.test(top.owner) ? Number(top.owner) : top.owner;
@@ -271,23 +318,25 @@ export function policyFromDoc(doc: unknown, ownerId?: number): Policy {
     if (ownerId !== undefined && owner !== ownerId) fail(`owner is ${String(owner)}, but SHUVI_OWNER_ID is ${ownerId}`);
     policy.owner = owner as number;
   }
+  if (top.default_keywords !== undefined && top.default_keywords !== null) policy.defaultKeywords = words(top.default_keywords, "default_keywords", "default_keywords");
   if (top.unknown_chat !== undefined && top.unknown_chat !== "ignore") fail(`unknown_chat: "${String(top.unknown_chat)}" is not supported (only "ignore")`);
   for (const [key, raw] of Object.entries(object(top.chats, "chats"))) {
     if (key !== "dm" && !/^-?\d+$/.test(key)) fail(`chats: "${key}" must be dm or a Telegram chat id`);
     if (key !== "dm" && Number(key) > 0) fail(`chats: "${key}" is a private chat; only the owner's DM (dm) and groups can be listed`);
-    policy.chats[key] = parseEntry(key, raw);
+    policy.chats[key] = parseEntry(key, raw, policy.defaultKeywords);
   }
   return policy;
 }
 
 /**
  * Whether a value (a parsed entry) is a valid entry for `key`; the reason when not, and the entry field it
- * is about when it is about one (`trigger`, `tools.web`).
+ * is about when it is about one (`trigger`, `tools.web`). `defaultKeywords`: the `default_keywords` of the file it
+ * is to go into, which decide its default trigger and whether `keyword` has words.
  */
-export function checkEntry(key: string, raw: unknown): { entry: ChatEntry } | { error: string; field?: string } {
+export function checkEntry(key: string, raw: unknown, defaultKeywords: readonly string[] = []): { entry: ChatEntry } | { error: string; field?: string } {
   try {
     if (key !== "dm" && !/^-?\d+$/.test(key)) fail(`"${key}" must be dm or a Telegram chat id`);
-    return { entry: parseEntry(key, raw) };
+    return { entry: parseEntry(key, raw, defaultKeywords) };
   } catch (e) {
     if (e instanceof Invalid) return { error: e.message, ...(e.field ? { field: e.field } : {}) };
     throw e;
@@ -300,6 +349,8 @@ export function entryToDoc(e: ChatEntry): Record<string, unknown> {
     ...(e.title ? { title: e.title } : {}),
     trigger: e.trigger,
     ...(e.trigger !== "all" ? { followup_minutes: e.followupMinutes } : {}),
+    ...(e.keywords ? { keywords: e.keywords } : {}),
+    ...(e.keywordsFromBots ? { keywords_from_bots: true } : {}),
     persona: e.persona,
     memory: e.memory,
     tools: e.tools,
@@ -307,9 +358,17 @@ export function entryToDoc(e: ChatEntry): Record<string, unknown> {
   };
 }
 
-/** What a chat's triggers are, in words (the group's prompt section, the approval card). */
-export function describeTriggers(t: ChatEntry["trigger"], followupMinutes: number): string {
+/** What a chat's triggers are, in words (the group's prompt section, the approval card). `wakeWords`: for `keyword`. */
+export function describeTriggers(t: ChatEntry["trigger"], followupMinutes: number, wakeWords: readonly string[] = [], keywordsFromBots = false): string {
   if (t === "all") return "every message";
-  const words = t.map((x) => (x === "mention" ? "a mention of you" : x === "reply" ? "a reply to one of your messages" : `a follow-up from someone you just answered (within ${followupMinutes} min of your last message)`));
-  return words.length ? words.join(", ") : "nothing (you are never woken by a message here)";
+  const said = t.map((x) =>
+    x === "mention"
+      ? "a mention of you"
+      : x === "reply"
+        ? "a reply to one of your messages"
+        : x === "followup"
+          ? `a follow-up from someone you just answered (within ${followupMinutes} min of your last message)`
+          : `a message that says ${wakeWords.length ? wakeWords.map((w) => `"${w}"`).join(" or ") : "one of your keywords"} in plain text (${keywordsFromBots ? "from anyone, bots too" : "from a person, not a bot"})`,
+  );
+  return said.length ? said.join(", ") : "nothing (you are never woken by a message here)";
 }

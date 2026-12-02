@@ -227,7 +227,7 @@ describe("commands", () => {
     const A = -1000000000001;
     const B = -1000000000002;
     const C = -1000000000003;
-    const policyOf = (...groups: number[]): Policy => ({ chats: { dm: DM_DEFAULT, ...Object.fromEntries(groups.map((g) => [String(g), GROUP_DEFAULTS])) }, unknownChat: "ignore" });
+    const policyOf = (...groups: number[]): Policy => ({ chats: { dm: DM_DEFAULT, ...Object.fromEntries(groups.map((g) => [String(g), GROUP_DEFAULTS])) }, unknownChat: "ignore", defaultKeywords: [] });
     const memberScope = (g: number) => ({ type: "chat_member", chat_id: g, user_id: OWNER });
     const commands = [{ command: "new", description: expect.any(String) }, { command: "newclean", description: expect.any(String) }, { command: "stop", description: expect.any(String) }, { command: "model", description: expect.any(String) }, { command: "profile", description: expect.any(String) }];
 

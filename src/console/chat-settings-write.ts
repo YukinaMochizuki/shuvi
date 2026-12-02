@@ -270,11 +270,13 @@ function policyWrite(deps: ChatSettingsWriteDeps, chat: { kind: "private" | "gro
   // A private chat is only ever the owner's DM (policy.ts): its entry is `dm`.
   const key = chat.kind === "private" ? "dm" : String(chat.tgChatId);
   const before = readPolicyText(deps.home);
+  let defaultKeywords: string[] = [];
   if (before !== null && before.trim()) {
     const p = parsePolicy(before, deps.ownerId);
     if ("error" in p) return { section, form: f, refusal: { text: brokenText(p.error) } };
+    defaultKeywords = p.policy.defaultKeywords;
   }
-  const r = entryFromForm(f, key, rawEntry(before, key), deps.registry);
+  const r = entryFromForm(f, key, rawEntry(before, key), deps.registry, defaultKeywords);
   if ("error" in r) return { section, form: f, refusal: { text: r.error, ...(r.field ? { field: r.field } : {}) } };
   const edit = replaceEntry(before, key, r.doc, deps.ownerId);
   if ("error" in edit) return { section, form: f, refusal: { text: edit.error } };

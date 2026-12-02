@@ -100,7 +100,7 @@ describe("policy.yaml", () => {
 
   test("the owner's DM works with no file, and with a file that does not list it, exactly as before", () => {
     for (const policy of [policyOf(""), policyOf(`chats:\n  "${GROUP}": {}\n`)]) {
-      expect(resolveChat(policy, { kind: "private", tgChatId: OWNER }, OWNER)).toEqual({ ...DM_DEFAULT, key: "dm", ownerDm: true });
+      expect(resolveChat(policy, { kind: "private", tgChatId: OWNER }, OWNER)).toEqual({ ...DM_DEFAULT, key: "dm", ownerDm: true, wakeWords: [] });
     }
     expect(resolveChat(policyOf(""), { kind: "group", tgChatId: GROUP })).toBeNull();
     expect(resolveChat(policyOf(""), { kind: "private", tgChatId: 999 }, OWNER)).toBeNull();

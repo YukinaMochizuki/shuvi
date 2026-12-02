@@ -67,7 +67,7 @@ export const SECTION_JOIN = "\n\n";
  * handed to the sections to read from (a section never writes; capabilities/types.ts `PromptContext`).
  */
 export function buildPromptSections(home: string | HomeLayers, chat: Chat, owner: OwnerInfo, capabilities: readonly EnabledCapability[] = [], chatPolicy?: ChatPolicy, db?: Db): PromptSection[] {
-  const cp = chatPolicy ?? resolveChat(defaultPolicy(), chat) ?? { ...GROUP_DEFAULTS, key: String(chat.tgChatId), ownerDm: false };
+  const cp = chatPolicy ?? resolveChat(defaultPolicy(), chat) ?? { ...GROUP_DEFAULTS, key: String(chat.tgChatId), ownerDm: false, wakeWords: [] };
   const isOwnerDm = cp.ownerDm && chat.kind === "private";
   const layers = layersOf(home);
   const sections: PromptSection[] = [];

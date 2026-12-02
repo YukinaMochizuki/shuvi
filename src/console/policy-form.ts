@@ -1,6 +1,6 @@
 import type { Capability } from "../capabilities/types.ts";
 import { checkDelegate, checkTools } from "../policy/explain.ts";
-import { checkEntry, DM_DEFAULT, GROUP_DEFAULTS, TOOL_ALIASES, TRIGGERS, type ChatEntry, type Trigger } from "../policy/policy.ts";
+import { checkEntry, DM_DEFAULT, groupDefaults, TOOL_ALIASES, TRIGGERS, type ChatEntry, type Trigger } from "../policy/policy.ts";
 
 /** A posted form, as far as this reads it (a `FormData`). */
 export interface MultiForm {
@@ -15,8 +15,9 @@ export interface MultiForm {
  * and, for the capabilities it names, by the same check a proposal gets (explain.ts `checkTools`,
  * `checkDelegate`). Pure.
  *
- * The fields: `title`; `trigger_mode` (all | some) with `trigger` (mention, reply, followup) and
- * `followup_minutes`; `persona`, `memory`; `tools_mode` (all | some) with `tool` (a capability id per box ticked)
+ * The fields: `title`; `trigger_mode` (all | some) with `trigger` (mention, reply, followup, keyword),
+ * `followup_minutes`, `keywords` (the entry's own words, comma- or line-separated; empty: the file's
+ * `default_keywords`) and `keywords_from_bots`; `persona`, `memory`; `tools_mode` (all | some) with `tool` (a capability id per box ticked)
  * and `param.<id>.<name>` (a parameter, as text: a list is comma-separated); `operators_mode` (none | members |
  * ids) with `operator_ids`, and `delegate`. A form holds what was posted as it was typed, so a refused one is
  * drawn again exactly as the owner left it.
@@ -32,6 +33,9 @@ export interface PolicyForm {
   triggerMode: "all" | "some";
   triggers: string[];
   followupMinutes: string;
+  /** The entry's own keywords, as typed (empty: the file's `default_keywords`). */
+  keywords: string;
+  keywordsFromBots: boolean;
   persona: string[];
   memory: string[];
   toolsMode: "all" | "some";
@@ -47,15 +51,18 @@ type Registry = readonly Capability<any>[];
 
 const asText = (v: unknown): string => (Array.isArray(v) ? v.map(String).join(", ") : v === undefined || v === null ? "" : String(v));
 
-/** The form for an entry (as the parser resolved it). */
-export function formFromEntry(e: ChatEntry): PolicyForm {
+/** The form for an entry (as the parser resolved it; `defaultKeywords`: the file's). */
+export function formFromEntry(e: ChatEntry, defaultKeywords: readonly string[] = []): PolicyForm {
   const params: Record<string, string> = {};
   if (e.tools !== "all") for (const [id, ps] of Object.entries(e.tools)) for (const [k, v] of Object.entries(ps)) params[`${id}.${k}`] = asText(v);
   return {
     title: e.title ?? "",
     triggerMode: e.trigger === "all" ? "all" : "some",
-    triggers: e.trigger === "all" ? [...TRIGGERS] : [...e.trigger],
+    // `all` ticks every box for when the owner narrows it, keyword only where it would have words.
+    triggers: e.trigger === "all" ? TRIGGERS.filter((t) => t !== "keyword" || !!(e.keywords ?? defaultKeywords).length) : [...e.trigger],
     followupMinutes: String(e.followupMinutes),
+    keywords: (e.keywords ?? []).join(", "),
+    keywordsFromBots: !!e.keywordsFromBots,
     persona: [...e.persona],
     memory: [...e.memory],
     toolsMode: e.tools === "all" ? "all" : "some",
@@ -83,6 +90,8 @@ export function formFromPost(form: MultiForm): PolicyForm {
     triggerMode: one(form, "trigger_mode") === "all" ? "all" : "some",
     triggers: all(form, "trigger"),
     followupMinutes: one(form, "followup_minutes"),
+    keywords: one(form, "keywords"),
+    keywordsFromBots: one(form, "keywords_from_bots") === "true",
     persona: all(form, "persona"),
     memory: all(form, "memory"),
     toolsMode: one(form, "tools_mode") === "all" ? "all" : "some",
@@ -116,10 +125,17 @@ const forOwner = (reason: string) => reason.replace(/ \(see explain_policy\("[^"
 
 /**
  * The entry a posted form describes, as it is to be written under `key`; or the parser's reason it is not one,
- * and the field it is about. `raw`: the entry as the file has it now (undefined: not listed).
+ * and the field it is about. `raw`: the entry as the file has it now (undefined: not listed). `defaultKeywords`: the
+ * file's `default_keywords`, which decide a group's default trigger and the words an empty `keywords` stands for.
  */
-export function entryFromForm(f: PolicyForm, key: string, raw: Record<string, unknown> | undefined, registry: Registry): { doc: Record<string, unknown> } | { error: string; field?: string } {
-  const base: ChatEntry = key === "dm" ? DM_DEFAULT : GROUP_DEFAULTS;
+export function entryFromForm(
+  f: PolicyForm,
+  key: string,
+  raw: Record<string, unknown> | undefined,
+  registry: Registry,
+  defaultKeywords: readonly string[] = [],
+): { doc: Record<string, unknown> } | { error: string; field?: string } {
+  const base: ChatEntry = key === "dm" ? DM_DEFAULT : groupDefaults(defaultKeywords);
   const had = (k: string) => !!raw && k in raw;
   const doc: Record<string, unknown> = {};
   const title = f.title.trim();
@@ -132,6 +148,14 @@ export function entryFromForm(f: PolicyForm, key: string, raw: Record<string, un
     const n = /^\d+(\.\d+)?$/.test(s) ? Number(s) : s;
     if (had("followup_minutes") || n !== base.followupMinutes) doc.followup_minutes = n;
   } else if (had("followup_minutes")) doc.followup_minutes = raw!.followup_minutes;
+  // Keywords: the entry's own, when any are typed; none typed leaves the file's default_keywords to apply.
+  const keywords = f.keywords
+    .split(/[,\n，、]/)
+    .map((w) => w.trim())
+    .filter(Boolean);
+  if (keywords.length) doc.keywords = keywords;
+  if (f.keywordsFromBots) doc.keywords_from_bots = true;
+  else if (had("keywords_from_bots")) doc.keywords_from_bots = false;
 
   const persona = (["public", "private"] as string[]).filter((p) => f.persona.includes(p)).concat(f.persona.filter((p) => p !== "public" && p !== "private"));
   if (had("persona") || JSON.stringify(persona) !== JSON.stringify(base.persona)) doc.persona = persona;
@@ -196,7 +220,7 @@ export function entryFromForm(f: PolicyForm, key: string, raw: Record<string, un
   if (f.delegate.length || had("delegate")) doc.delegate = [...f.delegate];
   if (doc.delegate && (doc.delegate as string[]).length === 0 && !doc.operators) delete doc.delegate;
 
-  const r = checkEntry(key, doc);
+  const r = checkEntry(key, doc, defaultKeywords);
   if ("error" in r) return { error: forOwner(r.error), ...(fieldOf(r.error, r.field) ? { field: fieldOf(r.error, r.field)! } : {}) };
   // The capabilities the form names must be ones this build has, with parameters of the right type; a name the
   // file already had that this build does not know is the file's own business and is left alone.

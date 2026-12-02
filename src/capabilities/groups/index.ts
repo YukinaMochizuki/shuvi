@@ -60,10 +60,16 @@ function operatorsSection(cp: ChatPolicy | undefined): string {
 In this group the owner has also let ${operatorsInWords(cp)} ask you for some of what is otherwise his alone: the tools of ${cp.delegate.join(", ")} that can be delegated. When one of them asks for that, treat it as you would the owner's request: just do it, you do not need the owner, and do not ask anyone to tag him. Everything else only the owner may ask for (your files, this chat's settings, workstream, sending to other chats) stays his, and a tool refuses a call it is not allowed, saying why.`;
 }
 
+/** What the section adds when a keyword wakes her here: naming her is not always talking to her. */
+function keywordSection(cp: ChatPolicy | undefined): string {
+  if (!cp || cp.trigger === "all" || !cp.trigger.includes("keyword")) return "";
+  return " Your name in a message wakes you, but people also talk about you without talking to you: when that is all it was, `pass`.";
+}
+
 function section(triggers: string, cp?: ChatPolicy): string {
   return `## In a group
 
-This is a group: several people talk here, mostly to each other. You see every message, but you are woken only by ${triggers}. A turn says which messages called you; before them come up to 10 earlier ones you had not seen, as context only, and when there were more, a line says how many you skipped.
+This is a group: several people talk here, mostly to each other. You see every message, but you are woken only by ${triggers}.${keywordSection(cp)} A turn says which messages called you; before them come up to 10 earlier ones you had not seen, as context only, and when there were more, a line says how many you skipped.
 
 Here you're mostly listening. Speak up when someone talks to you, or when you have something that clearly helps. When a message is meant for someone else, leave it to them unless they invite you in or a key fact is wrong. A stale topic, a joke, a quick "ok" or "thanks" usually wants a reaction or nothing at all, so \`pass\`, with a reaction if one fits. The same goes when a message turns out not to be for you after all.
 
@@ -112,7 +118,7 @@ export const groups = defineCapability<GroupsConfig>({
       description:
         "Propose a change to one chat's settings in policy.yaml (who wakes you there, which persona and memory it sees, which tools it has, with their parameters) when the owner asks for one. " +
         "Give the chat's whole entry as it should be, or null to remove the chat. The owner gets an approval card with the diff; the change is written only once they approve, and their answer comes back here as an approval event. " +
-        "An entry: { title?, trigger, followup_minutes?, persona, memory, tools, operators?, delegate? }. " +
+        "An entry: { title?, trigger, followup_minutes?, keywords?, keywords_from_bots?, persona, memory, tools, operators?, delegate? }. " +
         "Read the current one with read_policy first; explain_policy describes the entry's fields and each capability's parameters.",
       inputSchema: {
         chat: z.string().optional().describe('"dm", or a group\'s chat id. Default: this chat'),
@@ -126,7 +132,7 @@ export const groups = defineCapability<GroupsConfig>({
         if (target === "dm" && entry === null) return err("The owner's DM cannot be removed (with no entry it falls back to its default, everything).");
         let doc: Record<string, unknown> | null = null;
         if (entry !== null) {
-          const r = checkEntry(target, entry);
+          const r = checkEntry(target, entry, policy.defaultKeywords);
           if ("error" in r) return err(`That entry is not valid: ${r.error}. See explain_policy(${r.field ? `"${r.field}"` : ""}). Nothing was proposed.`);
           const bad = checkTools(await registry(), entry.tools) ?? checkDelegate(await registry(), entry.delegate);
           if (bad) return err(`That entry is not valid: ${bad}. Nothing was proposed.`);
@@ -151,7 +157,9 @@ export const groups = defineCapability<GroupsConfig>({
           return ok((text?.trim() ? text.trimEnd() : `(There is no policy.yaml: only the owner's DM is served, with its default settings:)\n${Bun.YAML.stringify({ chats: { dm: entryToDoc(DM_DEFAULT) } }, null, 2).trimEnd()}`) + tail);
         }
         if (!here) return err("This chat is not listed in policy.yaml.");
-        return ok(Bun.YAML.stringify({ chats: { [here.key]: entryToDoc(here) } }, null, 2).trimEnd() + tail);
+        // The file's default_keywords too, when this chat's keyword trigger listens for them.
+        const inherits = here.trigger !== "all" && here.trigger.includes("keyword") && !here.keywords && policy.defaultKeywords.length;
+        return ok(Bun.YAML.stringify({ ...(inherits ? { default_keywords: policy.defaultKeywords } : {}), chats: { [here.key]: entryToDoc(here) } }, null, 2).trimEnd() + tail);
       },
     };
 
@@ -171,6 +179,6 @@ export const groups = defineCapability<GroupsConfig>({
   section(ctx) {
     if (ctx.chat.kind !== "group") return null;
     const cp = ctx.chatPolicy;
-    return section(cp ? describeTriggers(cp.trigger, cp.followupMinutes) : describeTriggers(["mention", "reply", "followup"], 3), cp);
+    return section(cp ? describeTriggers(cp.trigger, cp.followupMinutes, cp.wakeWords, cp.keywordsFromBots) : describeTriggers(["mention", "reply", "followup"], 3), cp);
   },
 });
