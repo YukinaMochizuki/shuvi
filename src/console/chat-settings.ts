@@ -106,6 +106,8 @@ export interface PermissionsView {
   /** The chat has an entry of its own (the DM without one runs on its defaults; a group without one is ignored). */
   listed: boolean;
   form: PolicyForm;
+  /** The file's `default_keywords`: what an empty keywords field stands for. */
+  defaultKeywords: string[];
   caps: CapabilityRow[];
   /** Names the entry gives that this build has no capability for: kept as they are. */
   unknown: string[];
@@ -344,13 +346,18 @@ function permissionsSection(v: ChatSettingsView): Raw {
   const bad = (field: string) => (p.refusal?.field && (p.refusal.field === field || p.refusal.field.startsWith(`${field}.`)) ? " bad" : "");
   const listedAs = p.key === "dm" ? 'listed as "dm"' : html`listed as <span class="mono">"${p.key}"</span>`;
 
-  const triggerRow = html`<div class="prow2${bad("trigger")}${bad("followup_minutes")}"><div class="plab">Wakes her</div><div class="pctl">
+  // Empty, the field stands for the file's default_keywords: the placeholder shows them.
+  const keywordHint = p.defaultKeywords.length ? `default: ${p.defaultKeywords.join(", ")}` : "words, comma-separated";
+  const triggerRow = html`<div class="prow2${bad("trigger")}${bad("followup_minutes")}${bad("keywords")}${bad("keywords_from_bots")}"><div class="plab">Wakes her</div><div class="pctl">
 <label class="opt"><input type="radio" name="trigger_mode" value="all"${checked(f.triggerMode === "all")}> Every message</label>
 <label class="opt"><input type="radio" name="trigger_mode" value="some"${checked(f.triggerMode === "some")}> Only:</label>
 <div class="sub">${TRIGGERS.map((t) =>
     t === "followup"
       ? html`<label class="opt"><input type="checkbox" name="trigger" value="followup"${checked(f.triggers.includes("followup"))}> a follow-up from someone she just answered, within <input class="num-in" type="text" inputmode="decimal" name="followup_minutes" value="${f.followupMinutes}" aria-label="follow-up minutes"> min</label>`
-      : html`<label class="opt"><input type="checkbox" name="trigger" value="${t}"${checked(f.triggers.includes(t))}> ${t === "mention" ? "a message that mentions her" : "a reply to one of her messages"}</label>`,
+      : t === "keyword"
+        ? html`<label class="opt"><input type="checkbox" name="trigger" value="keyword"${checked(f.triggers.includes("keyword"))}> a message that says <input class="kw-in" type="text" name="keywords" value="${f.keywords}" placeholder="${keywordHint}" aria-label="keywords"></label>
+<label class="opt kw-bots"><input type="checkbox" name="keywords_from_bots" value="true"${checked(f.keywordsFromBots)}> other bots too <span class="faint">(otherwise only people)</span></label>`
+        : html`<label class="opt"><input type="checkbox" name="trigger" value="${t}"${checked(f.triggers.includes(t))}> ${t === "mention" ? "a message that mentions her" : "a reply to one of her messages"}</label>`,
   )}</div></div></div>`;
 
   const layer = (name: "persona" | "memory", value: "public" | "private" | "chat", label: string) => {
@@ -429,7 +436,7 @@ ${p.review ? html`<div class="carry">${carryFields(p)}</div>` : ""}${foot}${revi
 function carryFields(p: PermissionsView): Raw {
   const f = p.form;
   const h = (name: string, value: string) => html`<input type="hidden" name="${name}" value="${value}">`;
-  return html`${h("title", f.title)}${h("trigger_mode", f.triggerMode)}${f.triggers.map((t) => h("trigger", t))}${h("followup_minutes", f.followupMinutes)}${f.persona.map((x) => h("persona", x))}${f.memory.map((x) => h("memory", x))}${h(
+  return html`${h("title", f.title)}${h("trigger_mode", f.triggerMode)}${f.triggers.map((t) => h("trigger", t))}${h("followup_minutes", f.followupMinutes)}${h("keywords", f.keywords)}${f.keywordsFromBots ? h("keywords_from_bots", "true") : ""}${f.persona.map((x) => h("persona", x))}${f.memory.map((x) => h("memory", x))}${h(
     "tools_mode",
     f.toolsMode,
   )}${f.tools.map((x) => h("tool", x))}${Object.entries(f.params).map(([k, x]) => h(`param.${k}`, x))}${h("operators_mode", f.operatorsMode)}${h("operator_ids", f.operatorIds)}${f.delegate.map((x) => h("delegate", x))}`;

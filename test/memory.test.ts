@@ -321,7 +321,7 @@ describe("home/ edits and failures", () => {
     const turn = claimTurn(db, chat.id)!;
     let adapter!: ScriptedAdapter;
     // A group is listed in policy, woken by every message and with every tool (src/policy/).
-    const policy: Policy = { chats: { [String(GROUP)]: { ...GROUP_DEFAULTS, trigger: "all", tools: "all" } }, unknownChat: "ignore" };
+    const policy: Policy = { chats: { [String(GROUP)]: { ...GROUP_DEFAULTS, trigger: "all", tools: "all" } }, unknownChat: "ignore", defaultKeywords: [] };
     await runTurn({ db, turnId: turn.id, home, timeZone: "UTC", ownerId: OWNER, capabilities: enabledCapabilities(ENV), policy, makeAdapter: (b) => (adapter = new ScriptedAdapter(b, script)) });
     return adapter.toolResults.map((r) => ({ name: r.name, isError: !!r.result.isError, text: r.result.content.map((c) => (c.type === "text" ? c.text : "")).join("\n") }));
   }

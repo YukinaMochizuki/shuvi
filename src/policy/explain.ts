@@ -36,6 +36,13 @@ export const TOP_FIELDS: readonly FieldDoc[] = [
     meaning: 'One entry per chat, keyed "dm" for the owner\'s DM, or by a group\'s Telegram chat id (a negative number, quoted). Without a "dm" entry the DM has its defaults.',
   },
   { name: "unknown_chat", type: "enum", values: ["ignore"], default: "ignore", meaning: "A group not listed in chats: nothing it says is recorded, and the owner gets a card once asking whether to add it." },
+  {
+    name: "default_keywords",
+    type: "[]string",
+    default: "[] (none)",
+    meaning:
+      "The words that wake you, in plain text, in a chat whose trigger has keyword and that lists no keywords of its own (usually your names). With any, a group listed without a trigger is woken by a keyword too. A chat whose trigger has keyword and no keywords of its own needs them: removing them breaks the file until it lists its own.",
+  },
 ];
 
 export const ENTRY_FIELDS: readonly FieldDoc[] = [
@@ -44,10 +51,24 @@ export const ENTRY_FIELDS: readonly FieldDoc[] = [
     name: "trigger",
     type: '"all" | []enum',
     values: ["all", ...TRIGGERS],
-    default: `dm: ${words(DM_DEFAULT.trigger)}; group: ${words(GROUP_DEFAULTS.trigger)}`,
-    meaning: "Which messages wake you. all: every message. mention: a message naming you. reply: a reply to one of your messages. followup: a message from someone you just answered, within followup_minutes of your last message.",
+    default: `dm: ${words(DM_DEFAULT.trigger)}; group: ${words(GROUP_DEFAULTS.trigger)}, and keyword when the file has default_keywords`,
+    meaning:
+      "Which messages wake you. all: every message. mention: a message that @mentions you. reply: a reply to one of your messages. followup: a message from someone you just answered, within followup_minutes of your last message. keyword: a message that says one of keywords (or the file's default_keywords) in plain text; it needs at least one word from either.",
   },
   { name: "followup_minutes", type: "number", default: String(GROUP_DEFAULTS.followupMinutes), meaning: "How long after your last message a follow-up still wakes you (with trigger followup). A positive number." },
+  {
+    name: "keywords",
+    type: "[]string",
+    default: "the file's default_keywords",
+    meaning:
+      "The words that wake you here with trigger keyword; they replace default_keywords, they do not add to them. Plain words, not patterns: case and full-width forms are ignored; a word that starts or ends with a Latin letter or digit must stand apart there (Shuvi matches \"Shuvi,\" and \"Shuvi醬\", not \"Shuvivi\"); other words, like Chinese or Japanese names, match anywhere in the text. Only letters and digits count as running on, so \"shuvi_fans\" or a link to shuvi.example.com matches Shuvi. No word may hold a comma or a line break.",
+  },
+  {
+    name: "keywords_from_bots",
+    type: "boolean",
+    default: "false",
+    meaning: "Whether another bot's message wakes you by a keyword. Off, only people do: bots name each other in passing, and two bots could keep waking each other. A bot's @mention wakes you either way.",
+  },
   {
     name: "persona",
     type: "[]enum",

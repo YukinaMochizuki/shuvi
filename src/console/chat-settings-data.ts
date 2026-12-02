@@ -5,7 +5,7 @@ import { listProfiles } from "../capabilities/memory/layers.ts";
 import type { Capability } from "../capabilities/types.ts";
 import { rawEntry } from "../policy/edit.ts";
 import { readPolicyText } from "../policy/load.ts";
-import { parsePolicy, proposedGroupEntry, resolveChat, TOOL_ALIASES, type Policy } from "../policy/policy.ts";
+import { defaultPolicy, parsePolicy, proposedGroupEntry, resolveChat, TOOL_ALIASES, type Policy } from "../policy/policy.ts";
 import type { Db } from "../store/db.ts";
 import { getChat } from "../store/events.ts";
 import { chatModel, defaultModel, effortLevelsOf, listModels, resolveEffort, type CatalogModel } from "../store/models.ts";
@@ -76,12 +76,12 @@ export function loadPermissions(deps: ChatSettingsDeps, chat: { kind: "private" 
   const text = readPolicyText(deps.home);
   const parsed = text === null || !text.trim() ? null : parsePolicy(text, deps.ownerId);
   const broken = parsed && "error" in parsed ? parsed.error : undefined;
-  const policy: Policy = parsed && "policy" in parsed ? parsed.policy : { chats: {}, unknownChat: "ignore" };
+  const policy: Policy = parsed && "policy" in parsed ? parsed.policy : defaultPolicy();
   const key = chat.kind === "private" ? "dm" : String(chat.tgChatId);
   const resolved = resolveChat(policy, chat, deps.ownerId);
   const listed = !!policy.chats[key];
   // A group not listed starts from what the unknown-group card proposes for it (policy.ts `proposedGroupEntry`).
-  const entry = resolved ?? proposedGroupEntry();
+  const entry = resolved ?? proposedGroupEntry(undefined, policy.defaultKeywords);
   const raw = rawEntry(text, key);
   const known = new Set([...deps.registry.map((c) => c.id), ...Object.keys(TOOL_ALIASES)]);
   const unknown = raw && raw.tools && typeof raw.tools === "object" && !Array.isArray(raw.tools) ? Object.keys(raw.tools).filter((n) => !known.has(n)) : [];
@@ -89,7 +89,8 @@ export function loadPermissions(deps: ChatSettingsDeps, chat: { kind: "private" 
     key,
     ownerDm: key === "dm",
     listed,
-    form: result?.form ?? formFromEntry(entry),
+    form: result?.form ?? formFromEntry(entry, policy.defaultKeywords),
+    defaultKeywords: policy.defaultKeywords,
     caps: capabilityRows(deps),
     unknown,
     ...(result?.review ? { review: result.review } : {}),

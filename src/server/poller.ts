@@ -62,7 +62,7 @@ function tellOwner(db: Db, c: ReturnType<typeof classify>, ownerId: number, ctx:
       db,
       ctx.home,
       ownerId,
-      { chat: String(c.chat.id), entry: entryToDoc(proposedGroupEntry(c.chat.title ?? undefined)) },
+      { chat: String(c.chat.id), entry: entryToDoc(proposedGroupEntry(c.chat.title ?? undefined, ctx.policy?.defaultKeywords)) },
       {
         title: `Add the group ${name} (${c.chat.id})?`,
         why: `${who(c.from)} wrote in ${name}, which home/policy.yaml does not list. Nothing said there is recorded or answered until it is. Add it with this entry? (You can edit it in the file later.)`,

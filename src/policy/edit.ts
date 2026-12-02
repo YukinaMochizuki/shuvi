@@ -174,7 +174,7 @@ const sameJson = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringif
 
 /** Does `after` say what `before` said everywhere but `key`'s entry? */
 function othersKept(before: Policy, after: Policy, key: string): boolean {
-  if (before.owner !== after.owner || before.unknownChat !== after.unknownChat) return false;
+  if (before.owner !== after.owner || before.unknownChat !== after.unknownChat || !sameJson(before.defaultKeywords, after.defaultKeywords)) return false;
   const keys = new Set([...Object.keys(before.chats), ...Object.keys(after.chats)]);
   keys.delete(key);
   for (const k of keys) if (!sameJson(before.chats[k], after.chats[k])) return false;
@@ -188,7 +188,7 @@ function othersKept(before: Policy, after: Policy, key: string): boolean {
 export function replaceEntry(text: string | null, key: string, doc: Record<string, unknown>, ownerId: number): EntryEdit | { error: string } {
   const before = text === null || !text.trim() ? null : parsePolicy(text, ownerId);
   if (before && "error" in before) return { error: `${POLICY_FILE} is broken as it is (${before.error}); fix it on the machine shuvi runs on first` };
-  const wanted = checkEntry(key, doc);
+  const wanted = checkEntry(key, doc, before && "policy" in before ? before.policy.defaultKeywords : []);
   if ("error" in wanted) return { error: wanted.error };
   /** Does `next` parse, say exactly `doc` for `key`, and what the file said everywhere else? */
   const holds = (next: string): boolean => {

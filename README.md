@@ -34,10 +34,11 @@ See [docs/console.md](docs/console.md).
 
 `home/policy.yaml` says which chats she serves and what each may do (docs/design.md §6–§8; the format is
 in the header of `src/policy/policy.ts`). With no file she serves only the owner's DM, with everything, as
-before. A group is listed by its chat id, with what wakes her there (`mention`, `reply`, `followup`), the
+before. A group is listed by its chat id, with what wakes her there (`mention`, `reply`, `followup`, and
+`keyword`: her names in plain text, from `keywords` or the file's `default_keywords`), the
 persona and memory layers it sees (never the private ones), and the capabilities it may use, with their
 parameters (e.g. `workstream: { products: [widgetry] }`). Every message in a listed group is recorded; only a
-mention, a reply to her or a follow-up starts a turn. The server reloads the file when it changes; a broken
+mention, a reply to her, a follow-up or one of her keywords starts a turn. The server reloads the file when it changes; a broken
 file is alerted and the last good policy stays.
 
 A group that is not listed is not recorded. Its first message brings an approval card to the control bot

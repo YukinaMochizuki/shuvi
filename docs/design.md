@@ -305,7 +305,14 @@ to hold it back.
   BotFather's privacy mode off, or the bot as an admin), but recording a message does not trigger a turn.
 - **Triggers** are set by policy. The usual ones: a mention, a reply to the assistant, and a follow-up
   in the thread the assistant just spoke in. Follow-ups are judged at the routing layer; a wrong call is
-  cheap, since the assistant can `pass()`.
+  cheap, since the assistant can `pass()`. A group may also be woken by **keywords**: her names written
+  in plain text, without tagging her (`keyword`, with the chat's `keywords` or the file's
+  `default_keywords`). Matching ignores case and full-width forms; a word with a Latin letter or digit at an
+  end must stand apart there, while Chinese and Japanese words match anywhere, as those scripts have no
+  word boundaries.
+- **Bots wake her only on purpose.** Another bot starts a turn by an @mention only, never by a reply or a
+  follow-up, so two bots cannot keep waking each other. A keyword from a bot counts only where the owner
+  turned it on (`keywords_from_bots`), since bots name each other in passing far more than they tag.
 - **Context**: a turn opens with up to 10 of the messages past the cursor that the assistant has not
   seen, each with its sender, time and reply target, plus the count of unread messages since the last
   trigger. Anything older is reached with `read_chat`. In a clean conversation (`/newclean`, §5) there is no
@@ -319,13 +326,15 @@ only:
 
 ```yaml
 owner: <telegram user id>
+default_keywords: [Shuvi, シュヴィ]   # her names; with them a group without a trigger is woken by keyword too
 chats:
   dm:
     persona: [public, private]
     memory:  [private, chat]
     tools:   all
   "<group id>":
-    trigger: [mention, reply, followup]
+    trigger: [mention, reply, followup, keyword]
+    keywords: [修維醬]     # optional: this group's own words, instead of default_keywords
     persona: [public]
     tools:
       chat: {}

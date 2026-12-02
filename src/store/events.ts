@@ -30,6 +30,11 @@ export interface MessagePayload {
   mentions?: { usernames: string[]; userIds: number[] };
   /** True when `text` stands in for content this slice cannot read yet (a sticker, a photo). */
   placeholder?: boolean;
+  /**
+   * With `placeholder`: what the sender typed with it (a caption), without the stand-in, which also carries
+   * names nobody typed (a sticker set's, a file's). Absent: nothing was typed.
+   */
+  caption?: string;
   /** Where a forwarded message came from. */
   forwardedFrom?: string;
   /** A picture the message carries that the model can be shown (a photo, a sticker). See MessageMedia. */

@@ -4636,6 +4636,13 @@ span.mrow {
   max-width: 100%;
   font-family: var(--mono);
 }
+.pform .kw-in {
+  width: 260px;
+  max-width: 100%;
+}
+.pform .kw-bots {
+  padding-left: 22px;
+}
 .pform .title-in {
   width: 320px;
   max-width: 100%;

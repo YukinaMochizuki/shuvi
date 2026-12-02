@@ -145,7 +145,7 @@ describe("explain_policy", () => {
     expect(e("tools.workstrem")).toContain("Valid here: speech, web,");
     expect(e("tools.workstream.product")).toContain("did you mean tools.workstream.products?");
     expect(e("tools.web.depth")).toBe('tools.web has no "depth": nothing is below tools.web. explain_policy("tools.web") describes it.');
-    expect(e("nonsense")).toContain("Valid here: owner, chats, unknown_chat, title, trigger,");
+    expect(e("nonsense")).toContain("Valid here: owner, chats, unknown_chat, default_keywords, title, trigger,");
   });
 });
 

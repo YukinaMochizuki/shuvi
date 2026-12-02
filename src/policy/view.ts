@@ -61,17 +61,35 @@ export function findListed(input: PolicyViewInput, arg: string): Listed | undefi
   return chats.find((c) => c.n === n && n > 0 && n <= chats.length) ?? chats.find((c) => c.tgId === n || c.key === a);
 }
 
-function wakes(e: ChatEntry): string {
+/** The words a chat's keyword trigger listens for: its own, or the file's default_keywords. */
+const wakeWords = (input: PolicyViewInput, e: ChatEntry) => e.keywords ?? input.policy.defaultKeywords;
+const quoted = (words: readonly string[]) => words.map((w) => `"${w}"`).join(" / ");
+
+/** In HTML: the keywords are escaped here. */
+function wakes(e: ChatEntry, words: readonly string[]): string {
   if (e.trigger === "all") return "every message";
   if (!e.trigger.length) return "nothing (never woken by a message)";
-  return e.trigger.map((t) => (t === "mention" ? "mention" : t === "reply" ? "reply" : `follow-up (${e.followupMinutes} min)`)).join(", ");
+  return e.trigger
+    .map((t) =>
+      t === "mention" ? "mention" : t === "reply" ? "reply" : t === "followup" ? `follow-up (${e.followupMinutes} min)` : `keyword (${escapeHtml(quoted(words))}${e.keywordsFromBots ? ", bots too" : ""})`,
+    )
+    .join(", ");
 }
 
-function wakesInDetail(e: ChatEntry): string {
+/** Plain text (the caller escapes it). */
+function wakesInDetail(e: ChatEntry, words: readonly string[]): string {
   if (e.trigger === "all") return "every message";
   if (!e.trigger.length) return "nothing: she is never woken by a message here";
   return e.trigger
-    .map((t) => (t === "mention" ? "a message that mentions her" : t === "reply" ? "a reply to one of her messages" : `a follow-up from someone she just answered, within ${e.followupMinutes} min`))
+    .map((t) =>
+      t === "mention"
+        ? "a message that mentions her"
+        : t === "reply"
+          ? "a reply to one of her messages"
+          : t === "followup"
+            ? `a follow-up from someone she just answered, within ${e.followupMinutes} min`
+            : `a message that says ${quoted(words)} (${e.keywordsFromBots ? "from anyone, bots too" : "from a person, not a bot"}${e.keywords ? "" : ", the default_keywords"})`,
+    )
     .join("; ");
 }
 
@@ -144,7 +162,7 @@ function title(l: Listed): string {
 function block(input: PolicyViewInput, l: Listed): string {
   const e = l.entry;
   const t = toolsOf(input, e);
-  const lines = [title(l), `<b>Wakes her:</b> ${wakes(e)}`, `<b>Sees:</b> ${escapeHtml(sees(e).join(", ") || "only this chat's messages")}`];
+  const lines = [title(l), `<b>Wakes her:</b> ${wakes(e, wakeWords(input, e))}`, `<b>Sees:</b> ${escapeHtml(sees(e).join(", ") || "only this chat's messages")}`];
   if (!t.on.length) lines.push(`<b>Can use:</b> nothing beyond talking`);
   else lines.push(`<b>Can use${e.tools === "all" ? " (everything)" : ""}:</b>`, ...t.on.map(({ c, params }) => `• ${capabilityLine(c, params)}`));
   if (t.notHere.length) lines.push(`<i>Listed but not set up on this server: ${escapeHtml(t.notHere.map((c) => c.label).join(", "))}</i>`);
@@ -188,7 +206,7 @@ export function policyDetail(input: PolicyViewInput, l: Listed): string[] {
     title(l),
     `<i>${l.key === "dm" ? 'listed as "dm"' : `listed as "${escapeHtml(l.key)}"`} in policy.yaml${l.key === "dm" && !input.policy.chats.dm ? " (not listed: its defaults)" : ""}</i>`,
     "",
-    `<b>Wakes her:</b> ${escapeHtml(wakesInDetail(e))}`,
+    `<b>Wakes her:</b> ${escapeHtml(wakesInDetail(e, wakeWords(input, e)))}`,
     `<b>Sees:</b> ${escapeHtml(seen.join(", ") || "only this chat's messages")}`,
   ];
   if (unseen.length) lines.push(`<b>Does not see:</b> ${escapeHtml(unseen.join(", "))}${l.key === "dm" ? "" : " (private layers are never seen in a group)"}`);
