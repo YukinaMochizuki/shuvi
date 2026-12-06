@@ -9,7 +9,7 @@ import { prewarmLinks } from "../src/capabilities/media/links.ts";
 import { prewarmsOf } from "../src/capabilities/media/prewarm.ts";
 import { MAX_READ_IMAGES, readContent, renderRead, SAVE_NOTE } from "../src/capabilities/media/read.ts";
 import { capabilityInbound } from "../src/capabilities/types.ts";
-import { describeRead, Porchkit, porchkitConfig, PorchkitError, READ_UNAVAILABLE, type Post } from "../src/porchkit/client.ts";
+import { describeRead, Porchkit, porchkitConfig, PorchkitError, READ_UNAVAILABLE, type Post, type PostVideo } from "../src/porchkit/client.ts";
 import { parsePolicy, type Policy } from "../src/policy/policy.ts";
 import { recordBatch } from "../src/server/poller.ts";
 import type { Db } from "../src/store/db.ts";
@@ -79,10 +79,11 @@ describe("a post", () => {
         "  Transcript (subtitles, en):",
         "    [00:01] Hello from the example clip.",
         "    [00:05] This is the second line.",
+        "  Song (Shazam): 夕暮れの練習曲 — サンプル楽団 (English: Yugure no Renshukyoku — Sample Gakudan) · Example Album, 2026 · heard at 01:23 of the song",
         "  Contact sheet: image 4, frames tiled in order with each one's time under it",
         "    video: a short clip · 00:42 (42.5s) · 1280x720",
         "    9 frame(s), spread evenly, on 1 sheet(s) of 3x3",
-        "  More from this video: video_subs (all it says, with times) and video_sheet (more frames) with url: https://x.com/example/status/1234567890/video/1",
+        "  More from this video: video_subs (all it says, with times), video_sheet (more frames) and video_song (the song it plays, heard at another point with at) with url: https://x.com/example/status/1234567890/video/1",
         "",
         "  Quoted post by Other Example (@other), 2026-11-13 08:00 UTC",
         "  Link: https://x.com/other/status/1234567000",
@@ -145,8 +146,22 @@ describe("a post", () => {
     expect(r.text).toContain("Notes:\n- replies need a login on X; none included");
     expect(r.text).toContain("Video 1 (00:43 · 1280x720)\n  More from this video:");
     expect(r.text).not.toContain("Transcript");
+    expect(r.text).not.toContain("Song");
+    expect(r.text).toContain("and video_song (the song it plays) with url:");
     // `syndication` (the site's own data) is not named.
     expect(renderRead(a, { saveable: false }).text).not.toContain("syndication");
+  });
+
+  test("a video's song: its own names with English beside them only when different, Japanese when porchkit adds it; Shazam not knowing it; no line when there is none", () => {
+    const video = (song: PostVideo["song"]): Post => ({ kind: "post", source: "x", author: { name: "Example" }, text: "a clip", media: [{ type: "video", duration: 30, media_url: "https://x.com/e/status/1/video/1", song }] });
+    const line = (song: PostVideo["song"]) => renderRead(video(song), { saveable: false }).text.split("\n").find((l) => l.includes("Song"));
+    expect(line({ found: true, title: "Example Song", artist: "Example Band", lang: "en-US", title_en: "Example Song", artist_en: "Example Band", album: null, released: "2025", song_offset: null })).toBe("  Song (Shazam): Example Song — Example Band · 2025");
+    expect(line({ found: true, title: "예시 노래", artist: "예시 밴드", lang: "ko-KR", title_en: "Example Song", artist_en: "Example Band", title_ja: "例の歌", artist_ja: "例のバンド", album: "Example Album", released: "2024", song_offset: 5 })).toBe(
+      "  Song (Shazam): 예시 노래 — 예시 밴드 (English: Example Song — Example Band; Japanese: 例の歌 — 例のバンド) · Example Album, 2024 · heard at 00:05 of the song",
+    );
+    expect(line({ found: false })).toBe("  Song: Shazam does not recognise it");
+    expect(line(null)).toBeUndefined();
+    expect(line(undefined)).toBeUndefined();
   });
 
   test("at most MAX_READ_IMAGES images per call; the rest are counted and said so; an image porchkit did not fetch is said so", () => {

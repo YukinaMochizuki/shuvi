@@ -1,16 +1,23 @@
 import { z } from "zod";
 import { err, ok, type ToolContent, type ToolDef, type ToolResult } from "agent-runtime";
-import { describe, Porchkit, PorchkitError, porchkitConfig, type FetchStatus, type PorchkitConfig, type SheetAnswer, type SheetRequest } from "../../porchkit/client.ts";
+import { describe, describeSong, Porchkit, PorchkitError, porchkitConfig, SONG_UPLOAD_MAX_BYTES, type FetchStatus, type PorchkitConfig, type SheetAnswer, type SheetRequest, type SongAnswer } from "../../porchkit/client.ts";
+import { dataDirFrom } from "../../env.ts";
+import type { Db } from "../../store/db.ts";
+import { getEvent, type Chat, type MessageAttachment } from "../../store/events.ts";
+import { attachmentOfEvent, mediaOfEvent } from "../../store/media.ts";
+import { attachmentFetcher, fileNotKept, TELEGRAM_DOWNLOAD_LIMIT } from "../attachments.ts";
+import { ComputerError } from "../computer/computer.ts";
 import { computerConfig, type ComputerConfig } from "../computer/config.ts";
+import { readFromComputer } from "../computer/files.ts";
 import { computersFor, localSheet, SHEET_DESCRIPTION, SHEET_FILE_NOTE, sheetSchema } from "../computer/index.ts";
-import { sheetActsForOwner, sheetOptions, type SheetArgs } from "../computer/media.ts";
+import { parseTime, sheetActsForOwner, sheetOptions, type SheetArgs } from "../computer/media.ts";
 import { actingFor, authorisation } from "../../agent/acting.ts";
 import { defineCapability, policyDelegates, policyEnables } from "../types.ts";
 import { AUTOREAD_HOLD_MS, AUTOREAD_READ_MS, autoread, autoreadHolds, autoreadParts, notesWithout, WHY_NOT, type Autoread, type AutoreadConfig } from "./autoread.ts";
 import { FETCH_JOB_KIND, fetchJobKind, startFetch } from "./fetch.ts";
 import { JOIN_WAIT_MS, joinedProbe, preparedLines, pruneResults, startPrewarms } from "./prewarm.ts";
 import { readTools, SAVE_NOTE } from "./read.ts";
-import { probeText, subsText } from "./text.ts";
+import { probeText, songText, subsText } from "./text.ts";
 
 /**
  * Media: links and videos, through porchkit (src/porchkit/client.ts), the platform's relay on the owner's
@@ -32,9 +39,18 @@ import { probeText, subsText } from "./text.ts";
  *             porchkit for a link (images fetched here with the token, never shown as URLs), or on the
  *             chat's computer for a file (computer's `localSheet`, as before); video_fetch(url, quality?):
  *             the file into ~/inbox/ on the computer, as a background job (fetch.ts).
+ *             video_song(url | message | path, at?): the song it plays, recognised by Shazam through porchkit's
+ *             `/media/song` (text.ts `songText`, read_link's song line too): exactly one of a video's `url`
+ *             (anyone, as video_probe), the file message #seq carries (`message`: a voice message, audio, a video,
+ *             a video note or a document; anyone may ask, as for browser_upload, and only the owner's and a group's
+ *             operators' files are kept at all; fetched from Telegram by the server, up to 20 MB, through the
+ *             shared fetcher on media's own prefix, src/capabilities/attachments.ts; a photo or a GIF is refused),
+ *             or a file on the chat's computer (`path`: read with the computer's `readFromComputer`, a file holding
+ *             a secret's value refused, up to porchkit's 50 MB, checked before anything is read; owner-only by
+ *             `ownerOnlyWhen`, delegable as a file's sheet is, and offered only where the chat has the computer).
  *             Anyone may LOOK (probe, subs, sheet of a link) in a chat whose policy enables this capability;
  *             `video_fetch` is owner-only (it fills the computer and spends the home connection's budget),
- *             and so is a sheet of a file (`ownerOnlyWhen`). Their refusals say why and what to offer instead
+ *             and so are a sheet of a file and the song of a file on the computer (`ownerOnlyWhen`). Their refusals say why and what to offer instead
  *             (`ownerOnlyNote`). video_fetch and a file's sheet are offered only where the chat has the
  *             computer capability too; a chat without media keeps the computer's own video_sheet (files).
  *   prewarm   `inbound`: a message that STARTS A TURN, from anyone (the waker's `isTrigger` with the chat's
@@ -60,7 +76,10 @@ import { probeText, subsText } from "./text.ts";
  *             and why not (autoread.ts `WHY_NOT`); where the chat's policy leaves media out, `unprepared` says so.
  *   section   reading links, then videos; with auto-read on, one sentence says a link may arrive already read.
  *   jobs      `video_fetch`: porchkit's download, then a resumable copy onto the computer (fetch.ts).
- *   loops     `media-prune`: drop prewarm answers older than an hour (the accounting stays).
+ *   loops     `media-prune`: drop prewarm answers older than an hour (the accounting stays). `song-attachments`:
+ *             fetch the file of a message video_song asked for (`song_attach:<seq>` in kv, into
+ *             `<data dir>/song-uploads/`; a runner child never holds the bot token), as the browser's loop does for
+ *             browser_upload on its own prefix, so neither depends on the other being enabled.
  *   secrets   the porchkit token is redacted from turn transcripts (`[REDACTED:porchkit]`), and never logged.
  *
  * Fetched content goes into a turn's input only through auto-read, as read_link's own answer, marked as the
@@ -76,6 +95,8 @@ import { probeText, subsText } from "./text.ts";
  *                               read_link's join wait)
  *   SHUVI_AUTOREAD_READ_SEC     the longest the framework's read of one link may take before the turn goes on
  *                               without it (default 10)
+ *   SHUVI_MEDIA_ATTACH_WAIT_SEC how long video_song waits for the server to fetch a sent file (default 30, as
+ *                               browser_upload's)
  */
 
 export interface MediaConfig {
@@ -87,11 +108,34 @@ export interface MediaConfig {
   joinWaitMs: number;
   /** Auto-read (autoread.ts); null: off. */
   autoread: AutoreadConfig | null;
+  /** The data dir: a sent file video_song asked for waits in its song-uploads/. */
+  dataDir: string;
+  /** How long video_song waits for the server to fetch a sent file (SHUVI_MEDIA_ATTACH_WAIT_SEC). */
+  attachWaitMs: number;
 }
 
 /** What a refusal of video_fetch adds (the boundary's, agent/turn.ts): why only the owner, and what instead. */
 export const FETCH_NOTE =
   "Tell them plainly that you can't download a video for them without the owner's say-so: it puts the whole file on the owner's computer and uses the home connection's download budget. Offer what you can do instead: look at it (video_probe, video_subs, video_sheet with the link) and tell them what is in it.";
+
+/** What a refusal of video_song with a `path` adds (the boundary's): why only the owner, and what instead. */
+export const SONG_FILE_NOTE =
+  "A file on the computer is the owner's to have listened to. With the video's link (url), or a file someone sent in this chat (message), video_song works for anyone; otherwise tell them only the owner can have that file's song recognised.";
+
+/**
+ * video_song acts for the owner unless the call is a link alone (`url`) or a sent file alone (`message`): a `path` (a
+ * file on his computer), or anything unclear, is his.
+ */
+export const songActsForOwner = (a: Record<string, unknown>): boolean => {
+  // Fail closed, as `sheetActsForOwner`: anyone's only when the call is clearly a link alone or a message alone.
+  const urlOnly = typeof a.url === "string" && a.message === undefined && a.path === undefined;
+  const messageOnly = typeof a.message === "number" && a.url === undefined && a.path === undefined;
+  return !(urlOnly || messageOnly);
+};
+
+/** The sentence the video section adds about songs; `computer`: a file there too. */
+export const songSentence = (computer: boolean) =>
+  `A short video's song comes with read_link; \`video_song\` recognises the song a video's link, a file sent here (a voice message, audio, a video)${computer ? " or a file on your computer" : ""} plays.`;
 
 /** The sentence the reading section adds where auto-read is on. */
 export const AUTOREAD_SENTENCE =
@@ -118,7 +162,7 @@ function videoSection(computer: boolean, delegated = false): string {
   if (computer && delegated) return videoSectionDelegated();
   return `## Videos
 
-Anyone here may ask you to look at a video, and you can, from its link. \`video_probe\` says what it is (title, length, chapters, which subtitles exist); \`video_subs\` gives what is said, with times; \`video_sheet\` with the \`url\` shows you frames from it, tiled in order with each one's time under it. Start with video_probe.
+Anyone here may ask you to look at a video, and you can, from its link. \`video_probe\` says what it is (title, length, chapters, which subtitles exist); \`video_subs\` gives what is said, with times; \`video_sheet\` with the \`url\` shows you frames from it, tiled in order with each one's time under it. Start with video_probe. ${songSentence(computer)}
 
 Looking never needs a download: what a sheet needs is fetched by itself. ${
     computer
@@ -167,7 +211,85 @@ export function mediaConfig(env: Record<string, string | undefined>): MediaConfi
           holdMs: positive(env.SHUVI_AUTOREAD_WAIT_SEC, AUTOREAD_HOLD_MS / 1000) * 1000,
           readMs: positive(env.SHUVI_AUTOREAD_READ_SEC, AUTOREAD_READ_MS / 1000) * 1000,
         };
-  return { porchkit, computer: computerConfig(env), sheetWaitMs: positive(env.SHUVI_MEDIA_SHEET_WAIT_SEC, 60) * 1000, joinWaitMs: positive(env.SHUVI_MEDIA_JOIN_WAIT_SEC, JOIN_WAIT_MS / 1000) * 1000, autoread };
+  return {
+    porchkit,
+    computer: computerConfig(env),
+    sheetWaitMs: positive(env.SHUVI_MEDIA_SHEET_WAIT_SEC, 60) * 1000,
+    joinWaitMs: positive(env.SHUVI_MEDIA_JOIN_WAIT_SEC, JOIN_WAIT_MS / 1000) * 1000,
+    autoread,
+    dataDir: dataDirFrom(env),
+    attachWaitMs: positive(env.SHUVI_MEDIA_ATTACH_WAIT_SEC, 30) * 1000,
+  };
+}
+
+// ---- video_song ---------------------------------------------------------------------------------------
+
+/** A sent file video_song asked for, fetched by the server on media's own prefix (src/capabilities/attachments.ts). */
+export const SONG_ATTACH_PREFIX = "song_attach:";
+export const songAttachments = attachmentFetcher({ prefix: SONG_ATTACH_PREFIX, dir: "song-uploads", tool: "video_song", limit: TELEGRAM_DOWNLOAD_LIMIT });
+
+/**
+ * A file's size over `limit`, in the limit's own unit (`unit` bytes to the MB: 1024² for Telegram's 20 MB, 10⁶ for
+ * porchkit's 50 MB), with as many decimals as it takes to read as more than the limit; else in bytes.
+ */
+export function sizeOver(bytes: number, limit: number, unit: number): string {
+  for (let d = 1; d <= 6; d++) {
+    const s = (bytes / unit).toFixed(d);
+    if (Number(s) > limit / unit) return `${s} MB`;
+  }
+  return `${bytes.toLocaleString("en-US")} bytes`;
+}
+const MIB = 1024 * 1024;
+/** Telegram's limit, as Telegram states it (20 MB, binary), and porchkit's, as porchkit states it (50 MB, decimal). */
+const SENT_FILE_LIMIT = `${TELEGRAM_DOWNLOAD_LIMIT / MIB} MB`;
+const SONG_FILE_LIMIT = `${SONG_UPLOAD_MAX_BYTES / 1e6} MB`;
+
+/** The file message #seq of `chat` carries for video_song, or why there is none (a photo, nothing kept, too large). */
+export function songFileIn(db: Db, chat: Chat, seq: number): { attachment: MessageAttachment } | { error: string } {
+  const e = getEvent(db, seq);
+  if (!e || e.chatId !== chat.id || e.kind !== "message") return { error: `There is no message #${seq} in this chat.` };
+  const a = attachmentOfEvent(e);
+  if (a) {
+    if (a.kind === "photo") return { error: `#${seq} is a photo: there is no sound in it to recognise a song from.` };
+    if (a.kind === "animation") return { error: `#${seq} is a GIF, which has no sound to recognise a song from.` };
+    if (a.size && a.size > TELEGRAM_DOWNLOAD_LIMIT)
+      return { error: `#${seq}'s file is ${sizeOver(a.size, TELEGRAM_DOWNLOAD_LIMIT, MIB)}; a file sent in the chat can be fetched up to ${SENT_FILE_LIMIT} (a bot's download limit), so its song cannot be recognised from here.` };
+    return { attachment: a };
+  }
+  const m = mediaOfEvent(e);
+  if (m?.kind === "photo") return { error: `#${seq} is a photo: there is no sound in it to recognise a song from.` };
+  if (fileNotKept(e)) return { error: `#${seq}'s file was not kept: only the owner's files (and in a group its operators') are, so its song cannot be recognised.` };
+  return { error: `#${seq} carries no voice message, audio, video or file to listen to.` };
+}
+
+const AUDIO_TYPES: Record<string, string> = {
+  mp3: "audio/mpeg",
+  m4a: "audio/mp4",
+  aac: "audio/aac",
+  ogg: "audio/ogg",
+  oga: "audio/ogg",
+  opus: "audio/ogg",
+  flac: "audio/flac",
+  wav: "audio/wav",
+  mp4: "video/mp4",
+  m4v: "video/mp4",
+  mov: "video/quicktime",
+  webm: "video/webm",
+  mkv: "video/x-matroska",
+  flv: "video/x-flv",
+  ts: "video/mp2t",
+};
+
+/** The Content-Type a file is sent to `/media/song` with: its own when audio or video, else by its extension. */
+export function songContentType(name: string, mimeType?: string): string {
+  if (mimeType && /^(audio|video)\//i.test(mimeType)) return mimeType;
+  return AUDIO_TYPES[name.toLowerCase().match(/\.([a-z0-9]+)$/)?.[1] ?? ""] ?? "application/octet-stream";
+}
+
+/** video_song's answer: the song line, then where to hear it when porchkit says. */
+export function songResult(s: SongAnswer): string {
+  const links = s.found ? [s.shazam_url, s.apple_music_url].filter((u): u is string => !!u && /^https:\/\//.test(u)) : [];
+  return `${songText(s)}${links.length ? `\nLinks: ${links.join(" ")}` : ""}`;
 }
 
 const mb = (n: number) => `${(n / 1e6).toFixed(1)} MB`;
@@ -237,12 +359,12 @@ type SheetInput = SheetArgs & { url?: string; path?: string; source?: "auto" | "
 export const media = defineCapability<MediaConfig>({
   id: "media",
   label: "reading links and videos",
-  gives: "reading any link through the home relay (posts with their pictures and videos, pages, raw text) and looking at videos (what it is, its subtitles, contact sheets); saving a page or downloading a video onto the computer for the owner only.",
+  gives: "reading any link through the home relay (posts with their pictures and videos, pages, raw text) and looking at videos (what it is, its subtitles, contact sheets); recognising the song a video or clip plays (Shazam, through porchkit, the home relay), for which a file sent in the chat (the owner's, and in a group that delegates its computer, its operators') may be sent to the home porchkit; saving a page or downloading a video onto the computer, or recognising a song from a file on it, for the owner only.",
   enable: mediaConfig,
   ownerOnly: ["video_fetch", "save_link"],
-  ownerOnlyWhen: { video_sheet: sheetActsForOwner },
-  delegable: ["video_fetch", "video_sheet", "save_link"],
-  ownerOnlyNote: { video_fetch: FETCH_NOTE, video_sheet: SHEET_FILE_NOTE, save_link: SAVE_NOTE },
+  ownerOnlyWhen: { video_sheet: sheetActsForOwner, video_song: songActsForOwner },
+  delegable: ["video_fetch", "video_sheet", "save_link", "video_song"],
+  ownerOnlyNote: { video_fetch: FETCH_NOTE, video_sheet: SHEET_FILE_NOTE, save_link: SAVE_NOTE, video_song: SONG_FILE_NOTE },
   tools({ db, chat, turnId, state: s, chatPolicy }, cfg) {
     const porch = porchkitOf(cfg);
     const computer = cfg.computer && policyEnables(chatPolicy, "computer") ? cfg.computer : null;
@@ -335,8 +457,67 @@ export const media = defineCapability<MediaConfig>({
       },
     };
 
+    const song: ToolDef<{ url?: string; message?: number; path?: string; at?: number | string }> = {
+      name: "video_song",
+      description:
+        "Recognise the song a video or a clip plays (Shazam, through the media service): its title and artist in the song's own language with English beside them, album and year, and where in the song it was heard. A short video's song already comes with read_link. " +
+        `Give exactly one: \`url\`, a video's link (anyone may ask); \`message\`, the #number of a message carrying a voice message, audio, a video, a video note or a file (up to ${SENT_FILE_LIMIT})` +
+        (computer ? `; or \`path\`, a file on your computer (up to ${SONG_FILE_LIMIT}; only for the owner)` : "") +
+        ". `at`: where in it to listen (default: the middle).",
+      inputSchema: {
+        url: link("A video's link").optional(),
+        message: z.number().int().positive().optional().describe("Or: the #number of a message with a voice message, audio, video or file"),
+        ...(computer ? { path: z.string().min(1).optional().describe("Or: a sound or video file on the computer, e.g. ~/inbox/123-clip.mp4") } : {}),
+        at: z.union([z.number().nonnegative(), z.string()]).optional().describe('Where to listen: seconds, or "mm:ss" (default: the middle)'),
+      },
+      async handler(a): Promise<ToolResult> {
+        const given = [a.url, a.message, a.path].filter((x) => x !== undefined).length;
+        if (given !== 1) return err(computer ? "Give exactly one of url (a video's link), message (a #number) or path (a file on your computer)." : "Give exactly one of url (a video's link) or message (a #number).");
+        let at: number | undefined;
+        if (a.at !== undefined) {
+          at = parseTime(a.at);
+          if (at === undefined) return err(`at is not a time: ${JSON.stringify(a.at)}. Use seconds or mm:ss.`);
+        }
+        if (a.url !== undefined) {
+          try {
+            return ok(songResult(await porch.song({ url: a.url }, at)));
+          } catch (e) {
+            return err(describeSong(e));
+          }
+        }
+        if (a.path !== undefined) {
+          if (!computer) return err("There is no computer in this chat to read a file from; give a video's link (url) or a message's #number instead.");
+          const path = a.path;
+          let bytes: Uint8Array;
+          try {
+            bytes = await readFromComputer({ db, chat, computers: computersFor(db, computer), cfg: computer }, computer, path, SONG_UPLOAD_MAX_BYTES, (_, n) => `${path} is ${sizeOver(n, SONG_UPLOAD_MAX_BYTES, 1e6)}; a song can be recognised from a file up to ${SONG_FILE_LIMIT}. Cut the part to listen to (e.g. ffmpeg -ss 60 -t 30 -vn) and give that. Nothing was sent.`, "sent");
+          } catch (e) {
+            return err(e instanceof ComputerError ? e.message : `Reading it failed: ${e instanceof Error ? e.message : String(e)}`);
+          }
+          try {
+            return ok(songResult(await porch.songUpload(bytes, songContentType(path), at)));
+          } catch (e) {
+            return err(describeSong(e));
+          }
+        }
+        const seq = a.message!;
+        const f = songFileIn(db, chat, seq);
+        if ("error" in f) return err(f.error);
+        songAttachments.request(db, seq);
+        const got = await songAttachments.await(db, cfg.dataDir, seq, cfg.attachWaitMs);
+        if ("error" in got) return err(got.error);
+        try {
+          const ans = await porch.songUpload(got.bytes, songContentType(f.attachment.name, f.attachment.mimeType), at);
+          songAttachments.done(db, cfg.dataDir, seq);
+          return ok(songResult(ans));
+        } catch (e) {
+          return err(describeSong(e));
+        }
+      },
+    };
+
     const reading = readTools({ db, chat, turnId, porch, computer, joinWaitMs: cfg.joinWaitMs });
-    return [{ serverName: "shuvi", tools: [...reading, probe, subs, sheet, ...(computer ? [fetchTool] : [])] as ToolDef[] }];
+    return [{ serverName: "shuvi", tools: [...reading, probe, subs, sheet, ...(computer ? [fetchTool] : []), song] as ToolDef[] }];
   },
   section: (ctx, cfg) => mediaSection(!!cfg.computer && policyEnables(ctx.chatPolicy, "computer"), policyDelegates(ctx.chatPolicy, "media"), !!cfg.autoread),
   jobKinds: (cfg) => [fetchJobKind(porchkitOf(cfg), cfg.computer)],
@@ -360,7 +541,10 @@ export const media = defineCapability<MediaConfig>({
     const lines = preparedLines(db, event, Date.now(), new Set(read?.keys() ?? []));
     return [...(lines.length ? [{ type: "text" as const, text: lines.join("\n") }] : []), ...(read?.size ? autoreadParts(event, read, language) : [])];
   },
-  loops: ({ db }) => [{ name: "media-prune", everyMs: 10 * 60_000, run: async () => void pruneResults(db) }],
+  loops: ({ db, files }, cfg) => [
+    { name: "media-prune", everyMs: 10 * 60_000, run: async () => void pruneResults(db) },
+    { name: "song-attachments", everyMs: 500, run: async () => void (await songAttachments.pass(db, files, cfg.dataDir)) },
+  ],
   secrets: (cfg) => ({ porchkit: cfg.porchkit.token }),
 });
 

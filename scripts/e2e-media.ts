@@ -14,6 +14,10 @@
  *      called read_link), and the porchkit token is nowhere in the store
  *   2. the owner asks for the file: video_fetch starts porchkit's download and a job; the job copies the file
  *      into ~/inbox on the computer, and its job_done turn answers with the path
+ *   2b. songs: the owner asks which song a video link plays: video_song asks porchkit's `/media/song` with the link;
+ *      then he sends a voice clip with "what song is this?": video_song with the message's #number, the server's
+ *      `song-attachments` loop fetches the file from (fake) Telegram, the tool sends it to `/media/song` as
+ *      audio/ogg, and the model gets the song line; the request and the copy are gone after
  *
  *   bun scripts/e2e-media.ts
  */
@@ -72,7 +76,11 @@ let toolsOffered: string[] = [];
 let readsWhenFirstTool = -1;
 
 /** [what the newest user message contains, what the model does]: the first match wins (matched as JSON). */
+const seqOf = (text: string) => (db.$client.query("select max(seq) as s from chat_events where payload like ?").get(`%${text}%`) as { s: number }).s;
 const SCRIPT: Array<[RegExp, (text: string) => Response]> = [
+  [/Song \(Shazam\): 夕暮れの練習曲 — サンプル楽団 \(English: Yugure no Renshukyoku/, (t) => say(t.includes("heard at 00:04") ? "Your clip is Yugure no Renshukyoku." : "That video plays Yugure no Renshukyoku.")],
+  [/which song plays in/, () => use("video_song", { url: LINK })],
+  [/\[voice, 9s\] what song is this\?/, () => use("video_song", { message: seqOf("what song is this?"), at: 4 })],
   [/Title: Example talk/, () => use("video_sheet", { url: LINK, count: 8 })],
   [/2 sheet\(s\), in order:/, (t) => say(`It is a talk with two chapters; I looked at ${t.split('"type":"image"').length - 1} sheet(s).`)],
   [/what is in this video/, () => ((readsWhenFirstTool = porch.of("/read").length), use("video_probe", { url: LINK }))],
@@ -199,6 +207,26 @@ check(job.state === "done" && path, `the job is done: ${job.result}`);
 const copied = new Uint8Array(readFileSync(join(hangar.home("shuvi-1001"), path!)));
 check(copied.length === porch.fileBytes.length && Buffer.from(copied).equals(Buffer.from(porch.fileBytes)), "the whole file is on the computer, byte for byte");
 check(porch.of("/files/").every((c) => c.authed && c.range), "it came in ranges, with the token");
+await until("the turn to close", turnsIdle);
+
+// ---- 2b. songs: a link, then a voice clip sent in the chat --------------------------------------------------
+tg.updates.push(dmUpdate(3, `which song plays in ${LINK} ?`));
+await replied("That video plays Yugure no Renshukyoku.", "video_song recognised the link's song");
+check(toolsOffered.includes("mcp__shuvi__video_song"), "video_song is offered");
+const songCalls = porch.of("/media/song");
+check(songCalls.length === 1 && JSON.stringify(songCalls[0]!.body) === JSON.stringify({ url: LINK }) && songCalls[0]!.authed, `it asked /media/song with the link, with the token (${JSON.stringify(songCalls.map((c) => c.body))})`);
+await until("the turn to close", turnsIdle);
+
+const VOICE = new TextEncoder().encode("OggS a made-up voice clip for the e2e");
+tg.files.set("voice-e2e", VOICE);
+tg.updates.push(dmUpdate(4, "what song is this?", OWNER, { voice: { file_id: "voice-e2e", file_unique_id: "u-voice-e2e", duration: 9, mime_type: "audio/ogg", file_size: VOICE.length } }));
+await replied("Your clip is Yugure no Renshukyoku.", "video_song recognised the song of the voice clip");
+const up = porch.songUploads;
+check(up.length === 1 && up[0]!.type === "audio/ogg" && up[0]!.at === "4" && Buffer.from(up[0]!.bytes).equals(Buffer.from(VOICE)), `the clip went to /media/song as audio/ogg, byte for byte, with at (${JSON.stringify(up.map((u) => ({ type: u.type, at: u.at, bytes: u.bytes.length })))})`);
+const voiceSeq = seqOf("what song is this?");
+check(!db.$client.query("select 1 from kv where key = ?").get(`song_attach:${voiceSeq}`), "the fetch request is gone");
+const songDir = join(dataDir, "song-uploads");
+check(readdirSync(songDir).length === 0, "the server's copy is gone");
 await until("the turn to close", turnsIdle);
 
 // ---- 3. the token: nowhere on disk under the data dir (store, transcripts, media), nor in the server's log --
