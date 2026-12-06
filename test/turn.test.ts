@@ -3,14 +3,14 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildSystemPrompt } from "../src/agent/prompt.ts";
-import { LostSessionError, type AdapterRunOptions, type AdapterRunResult, type ToolBoundary } from "agent-runtime";
-import { RETRY_NOTE } from "../src/agent/render.ts";
+import { LostSessionError, withTurnUsage, type AdapterRunOptions, type AdapterRunResult, type ToolBoundary } from "agent-runtime";
+import { PASS_END_NOTE, RETRY_NOTE } from "../src/agent/render.ts";
 import { GAP_NOTE_MINUTES, isLostSession, isRetryAfterDrain, runTurn } from "../src/agent/turn.ts";
 import { controlMessagesOf } from "../src/store/control.ts";
 import { enabledCapabilities } from "../src/capabilities/index.ts";
 import type { Db } from "../src/store/db.ts";
 import { enqueueOutbound, forgetConversations, getChat, pendingOutbound, type BotMessagePayload, type BotReactionPayload } from "../src/store/events.ts";
-import { claimTurn, DRAIN_STOP, finishTurn, getTurn, markDrainStop, markStop, saveSession } from "../src/store/turns.ts";
+import { claimTurn, DRAIN_STOP, finishTurn, getTurn, markDrainStop, markStop, PASS_END, saveSession } from "../src/store/turns.ts";
 import { modelSwitches } from "../src/store/schema.ts";
 import { startClean } from "../src/agent/switch.ts";
 import { addModel, addProvider } from "../src/store/models.ts";
@@ -83,6 +83,133 @@ describe("runTurn: how output becomes messages", () => {
     const reactions = pendingOutbound(db).filter((e) => e.kind === "bot_reaction");
     expect(reactions.map((e) => (e.payload as unknown as BotReactionPayload).emoji)).toEqual(["🥰"]);
     expect(adapter.toolResults[1]!.result.isError).toBeFalsy();
+  });
+
+  test("a second pass ends the run: the turn closes as done, its cursor at what it answered, and it is not answered again", async () => {
+    const db = memDb();
+    const seq = ownerSays(db, "play me the song");
+    const { outcome, adapter, turn } = await turnWith(db, [
+      { tool: "say", args: { text: "Here it is" } },
+      { tool: "pass", args: { reaction: "🥰" } },
+      { tool: "pass" },
+      // The driver would go on (another pass, a re-prompt): only the run's signal ends it.
+      { waitForAbort: true },
+    ]);
+    expect(outcome).toBe("done");
+    expect(turn.status).toBe("done");
+    expect(turn.error).toBe(PASS_END);
+    expect(messages(db)).toEqual(["Here it is"]);
+    expect(pendingOutbound(db).filter((e) => e.kind === "bot_reaction").map((e) => (e.payload as unknown as BotReactionPayload).emoji)).toEqual(["🥰"]);
+    expect(getChat(db, ownerChatId(db))!.cursorSeq).toBe(seq);
+    expect(claimTurn(db, ownerChatId(db))).toBeNull();
+    const text = (i: number) => adapter.toolResults[i]!.result.content.map((c) => (c.type === "text" ? c.text : "")).join("\n");
+    expect(text(1)).toContain('a single "."');
+    expect(text(2)).toContain('a single "."');
+    const notes = db.$client.query("select text from turn_steps where turn_id = ? and kind = 'note'").all(turn.id) as { text: string }[];
+    expect(notes.some((n) => n.text.includes("the framework ended the run"))).toBe(true);
+    // N2 and S1: why the driver ended is kept, and a run cut off with no usage says so.
+    expect(notes.some((n) => n.text.startsWith("The run ended after pass (aborted)"))).toBe(true);
+    expect(notes.some((n) => n.text === "Usage unknown: the run was cut off after pass.")).toBe(true);
+    expect(turn.inputTokens).toBeNull();
+  });
+
+  test("any tool call refused after pass ends the run too, as done", async () => {
+    const db = memDb();
+    const seq = ownerSays(db, "thanks!");
+    const { outcome, adapter, turn } = await turnWith(db, [{ tool: "pass" }, { tool: "say", args: { text: "must not be sent" } }, { waitForAbort: true }]);
+    expect(outcome).toBe("done");
+    expect(turn.error).toBe(PASS_END);
+    expect(adapter.toolResults[1]!.result.isError).toBe(true);
+    expect(messages(db)).toEqual([]);
+    expect(getChat(db, ownerChatId(db))!.cursorSeq).toBe(seq);
+    const notes = db.$client.query("select text from turn_steps where turn_id = ? and kind = 'note'").all(turn.id) as { text: string }[];
+    expect(notes.some((n) => n.text.startsWith("`say` was called after the turn had passed"))).toBe(true);
+  });
+
+  test('a body of exactly "." is never sent, before pass or without it', async () => {
+    const db = memDb();
+    ownerSays(db, "ok");
+    await turnWith(db, [{ token: " . " }, { tool: "pass" }, { token: "." }]);
+    expect(messages(db)).toEqual([]);
+    ownerSays(db, "ok again");
+    await turnWith(db, [{ token: "." }]);
+    expect(messages(db)).toEqual([]);
+    ownerSays(db, "and?");
+    await turnWith(db, [{ token: ".." }]);
+    expect(messages(db)).toEqual([".."]);
+  });
+
+  test("a driver that fails after pass (an API error) closes the turn as done: not retried", async () => {
+    const db = memDb();
+    const seq = ownerSays(db, "(sticker)");
+    const { outcome, turn } = await turnWith(db, [{ tool: "say", args: { text: "Cute!" } }, { tool: "pass" }, { fail: "API error: 500" }]);
+    expect(outcome).toBe("done");
+    expect(turn.status).toBe("done");
+    expect(turn.error).toBeNull();
+    expect(messages(db)).toEqual(["Cute!"]);
+    expect(getChat(db, ownerChatId(db))!.cursorSeq).toBe(seq);
+    expect(claimTurn(db, ownerChatId(db))).toBeNull();
+    const notes = db.$client.query("select text from turn_steps where turn_id = ? and kind = 'note'").all(turn.id) as { text: string }[];
+    expect(notes.some((n) => n.text.includes("failed after the turn had passed (API error: 500)"))).toBe(true);
+  });
+
+  test("the turn after one the framework ended after pass is told so, in the same conversation, once", async () => {
+    const db = memDb();
+    ownerSays(db, "play it");
+    await turnWith(db, [{ tool: "pass" }, { tool: "pass" }, { waitForAbort: true }]);
+    ownerSays(db, "what was that song?");
+    const { adapter: next } = await turnWith(db, [{ token: "Bohemian Rhapsody." }]);
+    expect(JSON.stringify(next.calls[0]!.prompt)).toContain(PASS_END_NOTE);
+    ownerSays(db, "and the band?");
+    const { adapter: after } = await turnWith(db, [{ token: "Queen." }]);
+    expect(JSON.stringify(after.calls[0]!.prompt)).not.toContain(PASS_END_NOTE);
+    // A turn that passed and ended on its own (no framework end) leaves no note.
+    ownerSays(db, "thanks");
+    await turnWith(db, [{ tool: "pass" }, { token: "." }]);
+    ownerSays(db, "one more");
+    const { adapter: plain } = await turnWith(db, [{ token: "Sure." }]);
+    expect(JSON.stringify(plain.calls[0]!.prompt)).not.toContain(PASS_END_NOTE);
+  });
+
+  test("a run ended after pass keeps the usage the driver reported on its error", async () => {
+    const db = memDb();
+    ownerSays(db, "thanks");
+    const usage = { model: "fake", costUsd: 0.002, inputTokens: 42, outputTokens: 7, cacheReadTokens: 0, cacheCreationTokens: 0 };
+    const { outcome, turn } = await turnWith(db, [
+      { tool: "pass" },
+      { tool: "pass" },
+      {
+        run: () => {
+          throw withTurnUsage(new Error("aborted"), usage);
+        },
+      },
+    ]);
+    expect(outcome).toBe("done");
+    const row = db.$client.query("select status, input_tokens as i, output_tokens as o, cost_micro_usd as c from turns where id = ?").get(turn.id) as { status: string; i: number; o: number; c: number };
+    expect(row).toEqual({ status: "done", i: 42, o: 7, c: 2000 });
+  });
+
+  test("one pass alone does not end the run, and a stop of a passed turn is still a stop", async () => {
+    const db = memDb();
+    ownerSays(db, "ok");
+    const ac = new AbortController();
+    const pending = turnWith(db, [{ tool: "pass" }, { waitForAbort: true }], { signal: ac.signal });
+    let settled = false;
+    void pending.then(() => (settled = true));
+    await Bun.sleep(30);
+    expect(settled).toBe(false);
+    ac.abort();
+    const { outcome, turn } = await pending;
+    expect(outcome).toBe("stopped");
+    expect(turn.status).toBe("stopped");
+  });
+
+  test("a stop that comes with the second pass stays a stop", async () => {
+    const db = memDb();
+    ownerSays(db, "ok");
+    const ac = new AbortController();
+    const { outcome } = await turnWith(db, [{ tool: "pass" }, { run: () => ac.abort() }, { tool: "pass" }, { waitForAbort: true }], { signal: ac.signal });
+    expect(outcome).toBe("stopped");
   });
 
   test("a message that arrives during `pass` is not taken by the passing turn; the next turn answers it", async () => {

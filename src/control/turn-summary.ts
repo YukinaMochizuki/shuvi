@@ -28,7 +28,7 @@ export function turnSummary(db: Db, turnId: number, timeZone: string): string {
   const parts = [
     `Turn ${t.id} in ${where}, started ${formatTime(t.startedAt, timeZone)}: ${t.status}${wallS !== null ? ` after ${wallS.toFixed(1)}s` : t.status === "running" ? " (still running)" : ""}.`,
   ];
-  if (t.error) parts.push(`Error: ${t.error.length > 300 ? `${t.error.slice(0, 299)}…` : t.error}.`);
+  if (t.error) parts.push(`${t.status === "done" ? "Note" : "Error"}: ${t.error.length > 300 ? `${t.error.slice(0, 299)}…` : t.error}.`);
   if (steps.length) {
     parts.push(
       tools.length

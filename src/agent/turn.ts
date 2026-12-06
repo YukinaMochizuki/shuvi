@@ -1,6 +1,6 @@
 import { dirname } from "node:path";
 import type { Acting } from "./acting.ts";
-import { LostSessionError, runAtBoundary, type BackendAdapter, type Prompt, type ToolBoundary, type TurnUsage } from "agent-runtime";
+import { LostSessionError, runAtBoundary, usageOfFailedTurn, type BackendAdapter, type Prompt, type ToolBoundary, type TurnUsage } from "agent-runtime";
 import {
   capabilityDelegated,
   capabilityHolds,
@@ -40,7 +40,7 @@ import {
 import { getJob } from "../store/jobs.ts";
 import { getSchedule } from "../store/schedules.ts";
 import type { ResolvedEffort } from "../store/models.ts";
-import { chatLabel, DRAIN_STOP, extendTurn, finishTurn, getTurn, hadEarlierTurn, markTurn, saveSession, setTurnConversation, type Turn } from "../store/turns.ts";
+import { chatLabel, DRAIN_STOP, extendTurn, finishTurn, getTurn, hadEarlierTurn, markTurn, PASS_END, saveSession, setTurnConversation, type Turn } from "../store/turns.ts";
 import { HomeLayers } from "../capabilities/memory/layers.ts";
 import { turns } from "../store/schema.ts";
 import { eq } from "drizzle-orm";
@@ -64,6 +64,19 @@ export function isRetryAfterDrain(db: Db, turn: Turn, session: string | null): b
     .query("select status, error, from_seq as fromSeq, backend_session_id as session from turns where chat_id = ? and id < ? order by id desc limit 1")
     .get(turn.chatId, turn.id) as { status: string; error: string | null; fromSeq: number; session: string | null } | null;
   return !!prev && prev.status === "stopped" && prev.error === DRAIN_STOP && prev.fromSeq === turn.fromSeq && (prev.session === null || prev.session === session);
+}
+
+/**
+ * Whether turn `turn` follows, in the conversation resumed now, a turn the framework ended after `pass`
+ * (store/turns.ts `PASS_END`): its input then opens with render.ts `PASS_END_NOTE`, since Claude Code may show that
+ * turn as interrupted by the user. A fresh conversation never held it: no note.
+ */
+export function isAfterPassEnd(db: Db, turn: Turn, session: string | null): boolean {
+  if (!session) return false;
+  const prev = db.$client
+    .query("select status, error, backend_session_id as session from turns where chat_id = ? and id < ? order by id desc limit 1")
+    .get(turn.chatId, turn.id) as { status: string; error: string | null; session: string | null } | null;
+  return !!prev && prev.status === "done" && prev.error === PASS_END && prev.session === session;
 }
 
 /** How many earlier events a fresh conversation opens with (docs/design.md §13, `/new`). */
@@ -119,7 +132,21 @@ export function isLostSession(e: unknown): boolean {
  *     text replies to. The `say`, `reply_to`, `react` and `pass` tools live in src/capabilities/speech/;
  *     the rules they rely on (queueMessage, the boundary) stay here.
  *   - `pass` ends the turn's speech: nothing written after it is sent, and every later tool call is
- *     refused with a note to stop.
+ *     refused with a note to stop. Its result asks the model to end its response with a single "." (discarded
+ *     like any text after it), so the response is not silent and Claude Code does not ask for visible output.
+ *     A body that is exactly "." is never sent, before `pass` or without it.
+ *   - ANY CALL AFTER `pass` ENDS THE RUN (`TurnState.endRun`): a second `pass`, or any tool call the boundary
+ *     refuses because the turn has passed. A model that keeps passing would otherwise loop, each pass answered and
+ *     each answer prompting another. The driver runs on the turn's own signal, which a stop (`deps.signal`) or
+ *     `endRun` aborts; never the runner's stop, which retires a warm runner. Such a turn closes as `done`, marked
+ *     `PASS_END` (store/turns.ts), with whatever usage the driver reported (a transcript note when there was none),
+ *     never `stopped` or `failed`: it has said everything it meant to, and it is not answered again. On a warm
+ *     runner the abort is an interrupt of the turn (agent-runtime claude/live.ts), so the CLI stays for the next
+ *     one, whose conversation shows the turn as interrupted by the user: the next turn's input says it was the
+ *     framework (`isAfterPassEnd`). On a cold runner the SDK closes the CLI's input and kills it 2 s later; the
+ *     CLI may call the model meanwhile, its tool calls reaching nothing (an agent-runtime follow-up).
+ *   - A DRIVER THAT FAILS AFTER `pass` (an API error, say) closes the turn as `done` too: everything it meant to say
+ *     is queued, and failing it would answer the same messages again. A stop is still a stop.
  *   - PROGRESS REMINDERS (agent/progress.ts): when the turn has sent nothing for a while (from its 2nd tool call
  *     with nothing sent, then every `SHUVI_PROGRESS_NUDGE_EVERY` calls without a message), the boundary adds a
  *     framework line to the call's result asking for a short `say` in the chat's language; never on speech
@@ -252,6 +279,11 @@ export interface TurnState {
    * authorised lasting work reads it. Absent (a tool called outside a turn, in a test): the owner.
    */
   acting?: (tool: string) => Acting | null;
+  /**
+   * End the turn's run from the framework, as a second `pass` does (the header). Set by `runTurn`; absent (a tool
+   * called outside a turn, in a test): nothing to end.
+   */
+  endRun?: (why: string) => void;
 }
 
 /** Has anyone said something in the chat after event `seq`? */
@@ -270,7 +302,8 @@ function spokeAfter(db: Db, chatId: number, seq: number): boolean {
  */
 export function queueMessage(db: Db, s: TurnState, text: string, replyTo?: number): number | null {
   const body = text.trim();
-  if (!body || s.passed) return null;
+  // "." is what a response ends with after `pass` (capabilities/speech): never a message, before `pass` either.
+  if (!body || body === "." || s.passed) return null;
   const first = !s.spoke;
   s.spoke = true;
   const named = replyTo ?? s.replyTo;
@@ -441,7 +474,7 @@ export type TurnSpan = { chat: Pick<Chat, "id">; fromSeq: number; toSeq: number;
  * waker's hold (`HoldContext.mayCall`) all ask it.
  */
 export function callRefusal(db: Db, s: TurnSpan, authority: TurnAuthority, tool: string, args: Record<string, unknown>): string | null {
-  if (s.passed && tool !== "pass") return "This turn has already passed. End it now; call no more tools.";
+  if (s.passed && tool !== "pass") return 'This turn has already passed. Call no more tools: end your response with a single "." and nothing else.';
   if (authority.ownerOnly.has(tool) || authority.ownerOnlyWhen?.get(tool)?.(args)) {
     const r = callAuthority(db, s, authority, tool);
     const delegated = !!authority.operators && !!authority.delegated?.has(tool);
@@ -473,7 +506,10 @@ export function turnBoundary(
   };
   return {
     refuse(call) {
-      return callRefusal(db, s, authority, call.name, (call.args ?? {}) as Record<string, unknown>);
+      const refused = callRefusal(db, s, authority, call.name, (call.args ?? {}) as Record<string, unknown>);
+      // A call after `pass` ends the run (agent/turn.ts header), as a second `pass` does.
+      if (refused && s.passed) s.endRun?.(`\`${call.name}\` was called after the turn had passed`);
+      return refused;
     },
     around(call, fn) {
       return call.callId ? withCall({ turnId: s.turnId, chatId: s.chat.id, callId: call.callId, tool: call.name, ...(call.signal ? { signal: call.signal } : {}) }, fn) : fn();
@@ -598,6 +634,18 @@ export async function runTurn(deps: TurnDeps): Promise<TurnOutcome> {
   db.update(turns).set({ profile: layers.name, ...(deps.effort ? { effort: deps.effort.level, effortSource: deps.effort.source } : {}) }).where(eq(turns.id, turnId)).run();
 
   const rec = new TurnRecorder(db, turnId, deps.record ?? { dataDir: dirname(deps.home) });
+  // The run's own signal (the header, "a second `pass` ends the run"): a stop, or the framework ending it after pass.
+  const run = new AbortController();
+  if (deps.signal?.aborted) run.abort();
+  else deps.signal?.addEventListener("abort", () => run.abort(), { once: true });
+  let passEnded = false;
+  s.endRun = (why) => {
+    if (passEnded || run.signal.aborted) return;
+    passEnded = true;
+    rec.note(`${why}; the framework ended the run.`);
+    // After the call's result is on its way back to the driver, so the conversation keeps the call and its result.
+    setTimeout(() => run.abort(), 0);
+  };
   for (const s of switches) rec.note(switchNote(s));
   for (const n of deps.effort?.notes ?? []) rec.note(n);
   const effort = deps.effort?.level ? { effort: deps.effort.level } : {};
@@ -657,7 +705,11 @@ export async function runTurn(deps: TurnDeps): Promise<TurnOutcome> {
     // The capabilities this chat's policy leaves out say only why they did nothing (media: no auto-read here).
     capabilityUnprepared(deps.capabilities, capabilities, input.slice(context), (t) => rec.note(t));
   }
-  const opening: InputOptions = { ...withNote(!chat.backendSessionId), ...(isRetryAfterDrain(db, turn, chat.backendSessionId) ? { retry: true } : {}) };
+  const opening: InputOptions = {
+    ...withNote(!chat.backendSessionId),
+    ...(isRetryAfterDrain(db, turn, chat.backendSessionId) ? { retry: true } : {}),
+    ...(isAfterPassEnd(db, turn, chat.backendSessionId) ? { afterPassEnd: true } : {}),
+  };
   const prompt = history.length ? renderWithHistory(history, input, deps.timeZone, perceive, opening) : renderTurnInput(input, deps.timeZone, perceive, opening);
   let lastThinking = false;
   let output = false;
@@ -702,7 +754,7 @@ export async function runTurn(deps: TurnDeps): Promise<TurnOutcome> {
     // The driver compacted the conversation (agent-runtime's `onCompaction`, from its claude-compaction-event
     // change on): a step in the transcript. Typed here, so this compiles against a runtime without it too.
     onCompaction: (e: CompactionSeen) => rec.compaction(e),
-    ...(deps.signal ? { signal: deps.signal } : {}),
+    signal: run.signal,
   };
 
   // Built fresh every turn and sent on a resume too, so an edit to home/ reaches the model from the next
@@ -758,6 +810,25 @@ export async function runTurn(deps: TurnDeps): Promise<TurnOutcome> {
   } catch (e) {
     const why = rec.redactText(e instanceof Error ? e.message : String(e));
     const done = concluded as { usage: TurnUsage } | null;
+    if ((passEnded || s.passed) && !deps.signal?.aborted) {
+      // The run ended after `pass`, by the framework (the header) or by a failure: the turn said what it meant to,
+      // so it is done, not stopped (which would keep the cursor short of what it answered) nor failed (which would
+      // answer it again).
+      const u = usageOfFailedTurn(e) ?? done?.usage;
+      rec.note(
+        passEnded
+          ? `The run ended after pass (${why}); the turn closed as done.`
+          : `The driver failed after the turn had passed (${why}); everything it meant to say was queued, so the turn closed as done.`,
+      );
+      if (!u) rec.note("Usage unknown: the run was cut off after pass.");
+      rec.end(u?.model);
+      finishTurn(db, turnId, {
+        status: "done",
+        ...(passEnded ? { error: PASS_END } : {}),
+        ...(u ? { usage: u, contextTokens: u.inputTokens + u.cacheReadTokens + u.cacheCreationTokens + u.outputTokens } : {}),
+      });
+      return "done";
+    }
     if (done && !deps.signal?.aborted) {
       // The driver failed AFTER its result (the CLI exiting badly, say): the reply is queued already, so the turn
       // is done, as it would be had the driver returned. Failing it would answer the same messages again.

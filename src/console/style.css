@@ -566,6 +566,11 @@ details.group .more-link {
   font-size: var(--t-small);
   max-width: var(--measure);
 }
+/* A done turn's note on how it ended (the framework ended it after pass): a normal end, not a failure. */
+.banner.ended {
+  background: rgb(53 198 74 / 0.08);
+  color: var(--done);
+}
 .banner .mono {
   display: block;
   margin-top: var(--s1);

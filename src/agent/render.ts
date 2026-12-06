@@ -298,6 +298,8 @@ export interface InputOptions extends RenderOptions {
   timeNote?: string;
   /** The input repeats a turn a restart cut off, in the same conversation: `RETRY_NOTE` before it. */
   retry?: boolean;
+  /** The previous turn, in the same conversation, was ended by the framework after `pass`: `PASS_END_NOTE` before it. */
+  afterPassEnd?: boolean;
   /** How many older unread messages are not shown. */
   unread?: number;
   /** The turn has no read_chat to read those with: the note does not offer it. */
@@ -316,6 +318,12 @@ export const CONTEXT_HEADING = "(Earlier, before you were called; context only:)
  */
 export const RETRY_NOTE =
   "(Your previous turn on the messages below was cut off by a restart before it finished. They are shown again so you can finish answering them: what you already sent was delivered, or will be, so do not repeat it.)";
+/**
+ * Before the input of a turn that follows one the framework ended after `pass` (agent/turn.ts), in the same
+ * conversation: Claude Code may show that turn as "[Request interrupted by user]", which was not the owner.
+ */
+export const PASS_END_NOTE =
+  "(Your previous turn had already passed when the framework ended it. If it shows as interrupted, that was the framework, not the person: nothing needs answering about it.)";
 export const CALLED_PREFIX = "(You were called by";
 /** The heading before the messages that called her: which ones did (the owner's carry `⚙ owner`). */
 export function calledHeading(seqs: number[]): string {
@@ -341,7 +349,11 @@ export function renderTurnInput(events: ChatEvent[], timeZone: string, perceive:
   return joinParts([...timeLine(opts), ...inputParts(events, timeZone, perceive, opts)]);
 }
 
-const timeLine = (opts: InputOptions): PromptPart[] => [...(opts.timeNote ? [text(opts.timeNote)] : []), ...(opts.retry ? [text(RETRY_NOTE)] : [])];
+const timeLine = (opts: InputOptions): PromptPart[] => [
+  ...(opts.timeNote ? [text(opts.timeNote)] : []),
+  ...(opts.retry ? [text(RETRY_NOTE)] : []),
+  ...(opts.afterPassEnd ? [text(PASS_END_NOTE)] : []),
+];
 
 /** The opening of a fresh conversation: the recent exchange for context, then what to answer now. */
 export function renderWithHistory(history: ChatEvent[], input: ChatEvent[], timeZone: string, perceive: Perceive = blind, opts: InputOptions = {}): Prompt {
