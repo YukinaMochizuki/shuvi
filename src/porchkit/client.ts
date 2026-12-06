@@ -32,6 +32,10 @@
  *   POST /media/song?at= (bytes, audio/* | video/* | application/octet-stream)
  *                                                    the same for a file sent as the body (≤ 50 MB); answered with its
  *                                                    `key` in the file cache too
+ *   POST /media/song/preview {track_key}             a recognised song's Apple 30 s preview (`track_key`: digits),
+ *                                                    fetched once into the file cache: {key, title, artist,
+ *                                                    duration?, bytes, cached} (an m4a at GET /files/<key>,
+ *                                                    audio/mp4); 404 `no_preview` when it has none
  *   GET  /files/<key>                                the file, with Range
  *   GET  /browse/status                              the desktop: available, takeover, signed in, the live view's link
  *   POST /browse/sessions/<session>/act {action, …, approved?}
@@ -173,6 +177,17 @@ export interface SongAnswer {
   cached?: boolean;
   /** An upload's key in the file cache. */
   key?: string;
+}
+
+/** `POST /media/song/preview`: the preview's file key (an m4a) and the song's names in its own language. */
+export interface SongPreview {
+  key: string;
+  title: string | null;
+  artist: string | null;
+  /** The preview's length in seconds, when porchkit says. */
+  duration?: number | null;
+  bytes: number;
+  cached?: boolean;
 }
 
 // ---- POST /read (the fields shuvi reads; porchkit may add more) ---------------------------------------
@@ -573,6 +588,34 @@ export function describeSong(e: unknown): string {
 }
 
 /**
+ * `describe` for `POST /media/song/preview` (song_preview): a key porchkit does not take (400), Apple has no preview of
+ * the song (404 `no_preview`), no such track (404 `not_found`), the preview over porchkit's byte cap (413) or not audio
+ * (415), Apple or Shazam failing (502 `upstream_failed`), the budget (429: Shazam's or Apple's).
+ */
+export function describeSongPreview(e: unknown): string {
+  if (!(e instanceof PorchkitError)) return describe(e);
+  const detail = e.detail.trim().replace(/\.?$/, ".");
+  switch (e.code) {
+    case "bad_request":
+      return `The media service refused that track key: ${detail} A track key is the number a song line ends with ("track 123456789"). Nothing was sent.`;
+    case "upstream_failed":
+      return `Apple or Shazam failed while the preview was being fetched: ${detail} Trying again later may work. Nothing was sent.`;
+    case "no_preview":
+      return "Apple has no preview of this song, so there is nothing to play. Nothing was sent; say so plainly (its links, if you have them, still work).";
+    case "not_found":
+      return `The media service knows no song with that track key: ${detail} Use the track key a song line gave (read_link's or video_song's). Nothing was sent.`;
+    case "too_large":
+      return `The preview is larger than the media service takes: ${detail} Nothing was sent.`;
+    case "unsupported_type":
+      return `What Apple answered for the preview is not audio: ${detail} Nothing was sent.`;
+    case "rate_limited":
+      return describe(e).replace("videos are fetched through the owner's home connection", "song previews are fetched through the owner's home connection (Shazam, and Apple)");
+    default:
+      return describe(e);
+  }
+}
+
+/**
  * `describe` for `POST /read` (read_link, save_link, the prewarm's log): the same sentences, said of a link
  * rather than a video where they differ (a login wall, the budget, a type it does not read).
  */
@@ -688,6 +731,11 @@ export class Porchkit {
   async songUpload(bytes: Uint8Array, contentType: string, at?: number): Promise<SongAnswer> {
     const type = /^(audio|video)\/[\w.+-]+$/i.test(contentType) ? contentType.toLowerCase() : "application/octet-stream";
     return (await (await this.call("POST", `/media/song${at !== undefined ? `?at=${encodeURIComponent(String(at))}` : ""}`, bytes, { "content-type": type })).json()) as SongAnswer;
+  }
+
+  /** A recognised song's Apple preview (`track_key`, Shazam's, from a `SongAnswer`): its file key and names. */
+  songPreview(trackKey: string, signal?: AbortSignal): Promise<SongPreview> {
+    return this.json("POST", "/media/song/preview", { track_key: trackKey }, signal);
   }
 
   browseStatus(): Promise<BrowseStatus> {

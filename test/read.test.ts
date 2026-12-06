@@ -79,7 +79,7 @@ describe("a post", () => {
         "  Transcript (subtitles, en):",
         "    [00:01] Hello from the example clip.",
         "    [00:05] This is the second line.",
-        "  Song (Shazam): 夕暮れの練習曲 — サンプル楽団 (English: Yugure no Renshukyoku — Sample Gakudan) · Example Album, 2026 · heard at 01:23 of the song",
+        "  Song (Shazam): 夕暮れの練習曲 — サンプル楽団 (English: Yugure no Renshukyoku — Sample Gakudan) · Example Album, 2026 · heard at 01:23 of the song · track 900000001 (song_preview plays it)",
         "  Contact sheet: image 4, frames tiled in order with each one's time under it",
         "    video: a short clip · 00:42 (42.5s) · 1280x720",
         "    9 frame(s), spread evenly, on 1 sheet(s) of 3x3",
@@ -156,8 +156,8 @@ describe("a post", () => {
     const video = (song: PostVideo["song"]): Post => ({ kind: "post", source: "x", author: { name: "Example" }, text: "a clip", media: [{ type: "video", duration: 30, media_url: "https://x.com/e/status/1/video/1", song }] });
     const line = (song: PostVideo["song"]) => renderRead(video(song), { saveable: false }).text.split("\n").find((l) => l.includes("Song"));
     expect(line({ found: true, title: "Example Song", artist: "Example Band", lang: "en-US", title_en: "Example Song", artist_en: "Example Band", album: null, released: "2025", song_offset: null })).toBe("  Song (Shazam): Example Song — Example Band · 2025");
-    expect(line({ found: true, title: "예시 노래", artist: "예시 밴드", lang: "ko-KR", title_en: "Example Song", artist_en: "Example Band", title_ja: "例の歌", artist_ja: "例のバンド", album: "Example Album", released: "2024", song_offset: 5 })).toBe(
-      "  Song (Shazam): 예시 노래 — 예시 밴드 (English: Example Song — Example Band; Japanese: 例の歌 — 例のバンド) · Example Album, 2024 · heard at 00:05 of the song",
+    expect(line({ found: true, title: "예시 노래", artist: "예시 밴드", lang: "ko-KR", title_en: "Example Song", artist_en: "Example Band", title_ja: "例の歌", artist_ja: "例のバンド", album: "Example Album", released: "2024", song_offset: 5, track_key: "900000077" })).toBe(
+      "  Song (Shazam): 예시 노래 — 예시 밴드 (English: Example Song — Example Band; Japanese: 例の歌 — 例のバンド) · Example Album, 2024 · heard at 00:05 of the song · track 900000077 (song_preview plays it)",
     );
     expect(line({ found: false })).toBe("  Song: Shazam does not recognise it");
     expect(line(null)).toBeUndefined();

@@ -125,17 +125,22 @@ export interface BotReactionPayload {
 }
 
 /**
- * A file the assistant sends (computer/files.ts `send_file`, `send_photo`). The bytes wait in the data dir
+ * A file, photo or audio the assistant sends, queued by `queueBotFile` (store/outbox.ts): the computer's `send_file` /
+ * `send_photo`, the browser's `browser_send`, media's `song_preview`. The bytes wait in the data dir
  * at `file` (`<data dir>/outbox/…`, absolute) until the sender has delivered them, and are deleted then.
  */
 export interface BotFilePayload {
-  as: "document" | "photo";
+  as: "document" | "photo" | "audio";
   /** The bytes to send, an absolute path under `<data dir>/outbox/`. */
   file: string;
   /** The file name Telegram shows. */
   name: string;
   caption?: string;
-  /** Where it came from in the computer, for the record. */
+  /** `audio` only: the name and performer Telegram's music card shows, and its length in seconds. */
+  title?: string;
+  performer?: string;
+  duration?: number;
+  /** Where it came from, for the record (a path on the computer, `browser: <what>`, `song_preview: track <key>`). */
   source: string;
   bytes: number;
 }

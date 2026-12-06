@@ -278,7 +278,7 @@ function goneLine(e: TurnDeletionEvent, tz: string, me: number | undefined): Raw
     case "bot_file":
       side = "her";
       who = "shuvi";
-      what = `a file: ${(p as unknown as BotFilePayload).name}`;
+      what = `${(p as unknown as BotFilePayload).as === "audio" ? "audio" : "a file"}: ${(p as unknown as BotFilePayload).name}`;
       break;
     case "bot_reaction":
       side = "her";
@@ -486,7 +486,7 @@ function outgoingBody(e: ChatEvent, tz: string, opts: { via?: string; lookup?: (
     }
     case "bot_file": {
       const p = e.payload as unknown as BotFilePayload;
-      return html`<div class="pill" id="e${e.seq}">${p.as === "photo" ? "photo" : "file"} <span class="mono">${p.name}</span>${p.caption ? ` · ${excerpt(p.caption, 60)}` : ""} <span class="meta">${deliveryStatus(e)}</span></div>`;
+      return html`<div class="pill" id="e${e.seq}">${p.as === "photo" ? "photo" : p.as === "audio" ? "audio" : "file"} <span class="mono">${p.name}</span>${p.caption ? ` · ${excerpt(p.caption, 60)}` : ""} <span class="meta">${deliveryStatus(e)}</span></div>`;
     }
     default:
       return html`<p class="note">${e.kind} #${e.seq}</p>`;

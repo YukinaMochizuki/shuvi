@@ -18,6 +18,9 @@
  *      then he sends a voice clip with "what song is this?": video_song with the message's #number, the server's
  *      `song-attachments` loop fetches the file from (fake) Telegram, the tool sends it to `/media/song` as
  *      audio/ogg, and the model gets the song line; the request and the copy are gone after
+ *   2c. a preview: the song line carries the track key; the owner asks to hear it, song_preview asks porchkit's
+ *      `/media/song/preview`, fetches the m4a from `/files/<key>`, and queues one audio message, which the sender
+ *      sends through (fake) Telegram's sendAudio with the song's title, performer and duration; the outbox is empty after
  *
  *   bun scripts/e2e-media.ts
  */
@@ -26,7 +29,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb } from "../src/store/db.ts";
 import { FakeHangar } from "../test/fake-hangar.ts";
-import { FakePorchkit } from "../test/fake-porchkit.ts";
+import { FakePorchkit, PREVIEW_M4A, PREVIEW_SECONDS, SONG } from "../test/fake-porchkit.ts";
 import { dmUpdate, FakeTelegram, OWNER } from "../test/helpers.ts";
 
 const t0 = Date.now();
@@ -78,6 +81,8 @@ let readsWhenFirstTool = -1;
 /** [what the newest user message contains, what the model does]: the first match wins (matched as JSON). */
 const seqOf = (text: string) => (db.$client.query("select max(seq) as s from chat_events where payload like ?").get(`%${text}%`) as { s: number }).s;
 const SCRIPT: Array<[RegExp, (text: string) => Response]> = [
+  [/Sent the 30-second preview of/, () => say("Here is a bit of it.")],
+  [/play me a bit of that song/, () => use("song_preview", { track_key: SONG.track_key })],
   [/Song \(Shazam\): 夕暮れの練習曲 — サンプル楽団 \(English: Yugure no Renshukyoku/, (t) => say(t.includes("heard at 00:04") ? "Your clip is Yugure no Renshukyoku." : "That video plays Yugure no Renshukyoku.")],
   [/which song plays in/, () => use("video_song", { url: LINK })],
   [/\[voice, 9s\] what song is this\?/, () => use("video_song", { message: seqOf("what song is this?"), at: 4 })],
@@ -227,6 +232,26 @@ const voiceSeq = seqOf("what song is this?");
 check(!db.$client.query("select 1 from kv where key = ?").get(`song_attach:${voiceSeq}`), "the fetch request is gone");
 const songDir = join(dataDir, "song-uploads");
 check(readdirSync(songDir).length === 0, "the server's copy is gone");
+await until("the turn to close", turnsIdle);
+
+// ---- 2c. the song's preview, as Telegram audio ---------------------------------------------------------------
+check(seen.some((s) => s.includes(`track ${SONG.track_key} (song_preview plays it)`)), "the song line the model got carries the track key");
+tg.updates.push(dmUpdate(5, "play me a bit of that song"));
+await replied("Here is a bit of it.", "song_preview sent the preview and the turn answered");
+check(toolsOffered.includes("mcp__shuvi__song_preview"), "song_preview is offered");
+const previews = porch.of("/media/song/preview");
+check(previews.length === 1 && previews[0]!.body.track_key === SONG.track_key && previews[0]!.authed, `it asked /media/song/preview with the track key, with the token (${JSON.stringify(previews.map((c) => c.body))})`);
+await until("the audio to reach Telegram", () => tg.sent("sendAudio").length >= 1);
+await Bun.sleep(800); // room for a duplicate to show up
+const audio = tg.sent("sendAudio");
+check(audio.length === 1, `exactly one audio message reached Telegram (${audio.length})`);
+check(audio[0]!.title === SONG.title && audio[0]!.performer === SONG.artist && audio[0]!.duration === String(PREVIEW_SECONDS), `it carries the song's title, performer and duration (${audio[0]!.title} / ${audio[0]!.performer} / ${audio[0]!.duration}s)`);
+const audioPart = audio[0]![String(audio[0]!.audio).replace("attach://", "")] as { file: string; bytes: Uint8Array } | undefined;
+check(audioPart?.file === `${SONG.artist} - ${SONG.title}.m4a` && Buffer.from(audioPart.bytes).equals(Buffer.from(PREVIEW_M4A)), `it is the preview, byte for byte, named "<artist> - <title>.m4a" (${audioPart?.file})`);
+check(tg.sent("sendDocument").length === 0, "nothing went out as a document");
+const audioRow = db.$client.query("select status from chat_events where kind = 'bot_file'").all() as { status: string }[];
+check(audioRow.length === 1 && audioRow[0]!.status === "sent", `its row is sent (${JSON.stringify(audioRow)})`);
+check(readdirSync(join(dataDir, "outbox")).length === 0, "the outbox is empty after");
 await until("the turn to close", turnsIdle);
 
 // ---- 3. the token: nowhere on disk under the data dir (store, transcripts, media), nor in the server's log --

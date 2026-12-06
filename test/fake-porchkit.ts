@@ -16,6 +16,12 @@ import { createHash } from "node:crypto";
  *                       recorded in `songUploads`, over 50 MB 413 too_large, an empty body 400, any other type 415
  *                       unsupported_type, bytes starting "silent" 422 no_audio, "unknown" `{found: false}`, else
  *                       `SONG` with the file's `key`
+ *   POST /media/song/preview  JSON `{track_key}`: `SONG`'s track (`SONG.track_key`) answers `{key, title, artist,
+ *                       duration, bytes, cached}` (`cached` from the second ask on), its m4a (`PREVIEW_M4A`, made-up
+ *                       bytes) served as audio/mp4 by GET /files/<key>; a key that is not digits (or none) 400
+ *                       bad_request, as porchkit; `PREVIEW_TRACKS`: none 404 no_preview, busy 429 rate_limited,
+ *                       failed 502 upstream_failed, huge an answer claiming 60 MB, empty an empty file, lost a key
+ *                       GET /files does not have; any other key 404 not_found
  *   POST /read          as porchkit's docs/decisions/read.md: an X post (`X_POST`: text, 2 images, a short
  *                       video with poster, probe, transcript and sheet, a quoted post), a Reddit post with
  *                       replies (`REDDIT_POST`), a long page cut at `pageMaxChars` with `full` and
@@ -233,6 +239,15 @@ export const SONG = {
   cached: false,
 } as const;
 
+/** The bytes of `SONG`'s made-up preview (not a real m4a: nothing here plays it). */
+export const PREVIEW_M4A = new Uint8Array(4096).map((_, i) => (i * 7 + 3) & 0xff);
+/** Made-up tracks whose preview goes wrong, each its own way (see the header). */
+export const PREVIEW_TRACKS = { none: "900000002", busy: "900000429", failed: "900000502", huge: "900000060", empty: "900000000", lost: "900000404" } as const;
+export const NO_PREVIEW_TRACK = PREVIEW_TRACKS.none;
+export const BUSY_TRACK = PREVIEW_TRACKS.busy;
+/** The length the fake says `SONG`'s preview has, in seconds. */
+export const PREVIEW_SECONDS = 30;
+
 /** What porchkit takes as the body of /media/song (PORCHKIT_SONG_UPLOAD_MAX_BYTES). */
 export const SONG_UPLOAD_MAX = 50_000_000;
 
@@ -275,6 +290,8 @@ export class FakePorchkit {
   readDelayMs = 0;
   /** Files sent as the body of /media/song: their bytes, Content-Type and `at`. */
   readonly songUploads: { bytes: Uint8Array; type: string; at: string | null }[] = [];
+  /** Track keys whose preview was fetched (the first ask of each). */
+  readonly previewsFetched = new Set<string>();
   /** `/read`'s files, by key: images, posters, a page's whole text and original. */
   readonly readFiles = new Map<string, { bytes: Uint8Array; type: string }>();
   private readonly fetches = new Map<string, { url: string; reads: number; state: string }>();
@@ -444,6 +461,23 @@ export class FakePorchkit {
       if (url.includes("unknown-song")) return Response.json({ found: false, cached: false });
       if (!url || !(this.video(url) || url.startsWith(`${X_POST}/video/`))) return Response.json({ error: "not_found", detail: "no video at that URL" }, { status: 404 });
       return Response.json({ ...SONG, ...(typeof body.at === "number" ? { song_offset: body.at } : {}) });
+    }
+    if (req.method === "POST" && u.pathname === "/media/song/preview") {
+      const track = typeof body.track_key === "string" ? body.track_key : "";
+      if (!/^\d+$/.test(track)) return Response.json({ error: "bad_request", detail: "track_key must be a Shazam track key (digits)" }, { status: 400 });
+      const T = PREVIEW_TRACKS;
+      if (track === T.busy) return Response.json({ error: "rate_limited", reason: "budget", site: "apple", retry_after: 120, detail: "apple: budget, retry in 120s" }, { status: 429, headers: { "retry-after": "120" } });
+      if (track === T.none) return Response.json({ error: "no_preview", detail: "the track has no preview" }, { status: 404 });
+      if (track === T.failed) return Response.json({ error: "upstream_failed", detail: "the preview host answered 503." }, { status: 502 });
+      const names = { title: SONG.title, artist: SONG.artist, duration: PREVIEW_SECONDS, cached: false };
+      if (track === T.huge) return Response.json({ key: hex("preview-huge"), ...names, bytes: 60 * 1024 * 1024 });
+      if (track === T.empty) return Response.json({ key: this.keep("preview-empty", new Uint8Array(0), "audio/mp4"), ...names, bytes: 0 });
+      if (track === T.lost) return Response.json({ key: hex("preview-lost"), ...names, bytes: PREVIEW_M4A.length });
+      if (track !== SONG.track_key) return Response.json({ error: "not_found", detail: "no track with that key" }, { status: 404 });
+      const cached = this.previewsFetched.has(track);
+      this.previewsFetched.add(track);
+      const key = this.keep(`preview-${track}`, PREVIEW_M4A, "audio/mp4");
+      return Response.json({ key, ...names, bytes: PREVIEW_M4A.length, cached });
     }
     if (req.method === "POST" && u.pathname === "/media/subs") {
       const found = this.video(url);

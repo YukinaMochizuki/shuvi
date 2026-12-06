@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Api } from "grammy";
 import { CONTROL_COMMANDS } from "../src/control/bot.ts";
 import { DM_DEFAULT, GROUP_DEFAULTS, type Policy } from "../src/policy/policy.ts";
@@ -7,7 +10,8 @@ import { classify } from "../src/telegram/inbound.ts";
 import { currentOffset, pollOnce, recordBatch } from "../src/server/poller.ts";
 import { sendPass } from "../src/server/sender.ts";
 import { SPAWN_GRACE_MS, wakerPass } from "../src/server/waker.ts";
-import { enqueueOutbound, getChat, getEvent, pendingOutbound, type BotMessagePayload } from "../src/store/events.ts";
+import { enqueueOutbound, getChat, getEvent, pendingOutbound, type BotFilePayload, type BotMessagePayload } from "../src/store/events.ts";
+import { queueBotFile } from "../src/store/outbox.ts";
 import { claimTurn, finishTurn, getTurn, MAX_ATTEMPTS, RETRY_BASE_MS, runningTurns, saveSession, setTurnPid } from "../src/store/turns.ts";
 import { controlMessagesOf } from "../src/store/control.ts";
 import { addModel, addProvider } from "../src/store/models.ts";
@@ -367,5 +371,69 @@ describe("sender", () => {
     const call = tg!.sent("setMessageReaction")[0]!;
     expect(call.message_id).toBe(getEvent(db, seq)!.tgMessageId);
     expect(call.reaction).toEqual([{ type: "emoji", emoji: "❤" }]);
+  });
+
+  /** The uploaded part a call names in `field` (grammY sends `attach://<part>`). */
+  const partOf = (call: Record<string, unknown>, field: string) => call[String(call[field]).replace("attach://", "")] as { file: string; bytes: Uint8Array };
+  const bytes = (s: string) => new TextEncoder().encode(s);
+
+  test("files: a document with sendDocument, a photo with sendPhoto, audio with sendAudio and its title and performer", async () => {
+    const db = memDb();
+    const api = fakeApi();
+    const chatId = ownerChatId(db);
+    const dataDir = mkdtempSync(join(tmpdir(), "shuvi-outbox-"));
+    const base = { dataDir, chatId, turnId: 1, source: "test" };
+    queueBotFile(db, { ...base, n: 0, as: "document", name: "report.txt", bytes: bytes("report"), caption: "the report" });
+    queueBotFile(db, { ...base, n: 1, as: "photo", name: "shot.png", bytes: bytes("png") });
+    queueBotFile(db, { ...base, n: 2, as: "audio", name: "Example Band - Example Song.m4a", bytes: bytes("m4a"), title: "Example Song", performer: "Example Band", duration: 29.7 });
+    // No names: sendAudio without them (Telegram reads the file's own tags); a title on a document is not kept.
+    queueBotFile(db, { ...base, n: 3, as: "audio", name: "clip.m4a", bytes: bytes("m4a2") });
+    queueBotFile(db, { ...base, n: 4, as: "document", name: "notes.txt", bytes: bytes("notes"), title: "ignored" });
+    expect((await sendPass(db, api)).sent).toBe(5);
+
+    const docs = tg!.sent("sendDocument");
+    expect(docs).toHaveLength(2);
+    expect(docs[0]!.caption).toBe("the report");
+    expect(partOf(docs[0]!, "document").file).toBe("report.txt");
+    expect(docs[1]!.title).toBeUndefined();
+    const photos = tg!.sent("sendPhoto");
+    expect(photos).toHaveLength(1);
+    expect(partOf(photos[0]!, "photo").file).toBe("shot.png");
+    expect(photos[0]!.title).toBeUndefined();
+
+    const audio = tg!.sent("sendAudio");
+    expect(audio).toHaveLength(2);
+    // A form field: the duration, rounded to whole seconds as the Bot API takes it.
+    expect(audio[0]).toMatchObject({ title: "Example Song", performer: "Example Band", duration: "30" });
+    expect(audio[0]!.caption).toBeUndefined();
+    const part = partOf(audio[0]!, "audio");
+    expect(part.file).toBe("Example Band - Example Song.m4a");
+    expect(new TextDecoder().decode(part.bytes)).toBe("m4a");
+    expect(audio[1]!.title).toBeUndefined();
+    expect(audio[1]!.performer).toBeUndefined();
+    expect(audio[1]!.duration).toBeUndefined();
+
+    const rows = (db.$client.query("select status, payload from chat_events where kind = 'bot_file' order by seq").all() as { status: string; payload: string }[]).map((r) => ({ status: r.status, p: JSON.parse(r.payload) as BotFilePayload }));
+    expect(rows.map((r) => r.status)).toEqual(["sent", "sent", "sent", "sent", "sent"]);
+    expect(rows[2]!.p).toMatchObject({ as: "audio", title: "Example Song", performer: "Example Band" });
+    expect(rows[4]!.p.title).toBeUndefined();
+    for (const r of rows) expect(existsSync(r.p.file)).toBe(false);
+  });
+
+  test("audio Telegram refuses fails the row and its bytes are dropped; a 429 keeps it for the next pass", async () => {
+    const db = memDb();
+    const api = fakeApi();
+    const chatId = ownerChatId(db);
+    const dataDir = mkdtempSync(join(tmpdir(), "shuvi-outbox-"));
+    queueBotFile(db, { dataDir, chatId, turnId: 1, n: 0, as: "audio", name: "a.m4a", bytes: bytes("a"), title: "A", source: "test" });
+    queueBotFile(db, { dataDir, chatId, turnId: 1, n: 1, as: "audio", name: "b.m4a", bytes: bytes("b"), title: "B", source: "test" });
+    tg!.fail("sendAudio", { code: 429, description: "Too Many Requests: retry after 1", retry_after: 1 }, { code: 400, description: "Bad Request: wrong file" });
+    expect((await sendPass(db, api)).backoffMs).toBe(1500);
+    expect(pendingOutbound(db)).toHaveLength(2);
+    expect(await sendPass(db, api)).toMatchObject({ sent: 1, failed: 1 });
+    const rows = (db.$client.query("select status, note, payload from chat_events where kind = 'bot_file' order by seq").all() as { status: string; note: string | null; payload: string }[]).map((r) => ({ ...r, p: JSON.parse(r.payload) as BotFilePayload }));
+    expect(rows.map((r) => [r.status, r.note])).toEqual([["failed", "400 Bad Request: wrong file"], ["sent", null]]);
+    expect(existsSync(rows[0]!.p.file)).toBe(false);
+    expect(tg!.sent("sendAudio").at(-1)!.title).toBe("B");
   });
 });

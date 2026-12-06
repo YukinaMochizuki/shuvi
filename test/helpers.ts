@@ -179,7 +179,7 @@ export class FakeTelegram {
         const method = url.pathname.split("/").at(-1)!;
         let body: Record<string, unknown>;
         if ((req.headers.get("content-type") ?? "").includes("multipart/form-data")) {
-          // An upload (sendDocument, sendPhoto): fields as strings, a file as its name and size.
+          // An upload (sendDocument, sendPhoto, sendAudio): fields as strings, a file as its name and size.
           body = {};
           for (const [k, v] of (await req.formData()).entries()) body[k] = typeof v === "string" ? v : { file: v.name, size: v.size, bytes: new Uint8Array(await v.arrayBuffer()) };
         } else {
@@ -218,6 +218,7 @@ export class FakeTelegram {
           }
           case "sendDocument":
           case "sendPhoto":
+          case "sendAudio":
             return Response.json({ ok: true, result: { message_id: this.nextMessageId++, date: 0, chat: { id: Number(body.chat_id), type: "private" } } });
           default:
             return Response.json({ ok: true, result: true });
