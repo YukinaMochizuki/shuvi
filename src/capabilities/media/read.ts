@@ -13,7 +13,7 @@ import { COPY_SLICE_MS, copyInto, homeRun } from "./fetch.ts";
 import { urlKey } from "./links.ts";
 import { currentCall } from "../../agent/call-context.ts";
 import { joinedRead } from "./prewarm.ts";
-import { probeText } from "./text.ts";
+import { probeText, songText } from "./text.ts";
 
 /**
  * READING A LINK (docs: media/index.ts): `read_link` asks porchkit's `POST /read` (its decision
@@ -22,8 +22,10 @@ import { probeText } from "./text.ts";
  *   post   who, when, the whole text, metrics, the post it quotes, replies when asked, links, `via` when it
  *          came through a mirror, porchkit's notes. Each image comes as an IMAGE BLOCK, fetched here from
  *          `GET /files/<key>` with the token (never shown as a URL or a key); each video as its probe lines
- *          (`probeText`), its transcript, its poster and contact sheet as images, and a line saying that
- *          video_subs / video_sheet with its `media_url` give more. At most `MAX_READ_IMAGES` images per call,
+ *          (`probeText`), its transcript, its song when porchkit recognised one (`songText`: a short video's, with
+ *          `video: "auto"`; "does not recognise" is an answer too, and no line when there is none), its poster and
+ *          contact sheet as images, and a line saying that video_subs / video_sheet / video_song with its
+ *          `media_url` give more. At most `MAX_READ_IMAGES` images per call,
  *          the rest counted and said so; a reply's images are counted, not fetched.
  *   page   title, byline, date, the markdown; when cut, how to read on (`offset`, free: from porchkit's
  *          cache) and, where the chat has a computer, that save_link puts the whole text there.
@@ -136,13 +138,14 @@ function videoLines(v: PostVideo, i: number, imgs: Images): string[] {
     out.push(`  Transcript (${kind}, ${t.lang}):`, indent(t.text.trim(), "    "));
     if (t.truncated) out.push("    …(cut here; video_subs reads the rest)");
   }
+  if (v.song) out.push(`  ${songText(v.song)}`);
   const sheets = v.sheet?.sheets ?? [];
   if (sheets.length) {
     const shown = sheets.map((s, k) => imgs.add(`video ${i}'s contact sheet${sheets.length > 1 ? ` ${k + 1} of ${sheets.length}` : ""}${s.labels?.length ? `, frames at ${s.labels.join(" ")}` : ""}`, { sheet: s.url })).filter((x): x is string => !!x);
     out.push(`  Contact sheet: ${shown.length ? `${shown.join(", ")}, frames tiled in order with each one's time under it` : "not shown (image limit)"}${shown.length && shown.length < sheets.length ? ` (${sheets.length - shown.length} more not shown)` : ""}`);
     if (v.sheet?.index?.trim()) out.push(indent(v.sheet.index.trim(), "    "));
   }
-  if (v.media_url) out.push(`  More from this video: video_subs (all it says, with times) and video_sheet (more frames) with url: ${v.media_url}`);
+  if (v.media_url) out.push(`  More from this video: video_subs (all it says, with times), video_sheet (more frames) and video_song (the song it plays${v.song ? ", heard at another point with at" : ""}) with url: ${v.media_url}`);
   return out;
 }
 

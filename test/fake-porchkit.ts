@@ -10,12 +10,19 @@ import { createHash } from "node:crypto";
  *                       file is not fetched yet, 409 needs_file, starting its fetch
  *   POST /media/fetch   a download that advances one state per status read (queued → downloading → done)
  *   GET  /media/fetch/<key>, GET /files/<key> (with Range)
+ *   POST /media/song    JSON `{url | key, at?}`: a known video's song (`SONG`, made up; `song_offset` is `at` when
+ *                       given), a URL containing `silent` 422 no_audio, `unknown-song` `{found: false}`, any other
+ *                       URL 404; or the file as the body (audio/*, video/*, application/octet-stream, `?at=`):
+ *                       recorded in `songUploads`, over 50 MB 413 too_large, an empty body 400, any other type 415
+ *                       unsupported_type, bytes starting "silent" 422 no_audio, "unknown" `{found: false}`, else
+ *                       `SONG` with the file's `key`
  *   POST /read          as porchkit's docs/decisions/read.md: an X post (`X_POST`: text, 2 images, a short
  *                       video with poster, probe, transcript and sheet, a quoted post), a Reddit post with
  *                       replies (`REDDIT_POST`), a long page cut at `pageMaxChars` with `full` and
  *                       `original` (`LONG_PAGE`), a short page read whole (`SHORT_PAGE`), raw JSON
  *                       (`RAW_JSON`), a known video's link (`videos`) as a `youtube` post whose video carries
- *                       its probe and poster; a `.pdf` is 415 unsupported_type; anything else 404. A speculative read
+ *                       its probe and poster; the X post's video (not on a speculative read) carries `song`
+ *                       (`SONG`, as /media/song answers it); a `.pdf` is 415 unsupported_type; anything else 404. A speculative read
  *                       leaves a video's transcript and sheet out, as porchkit does. Its files (images,
  *                       posters, the page's whole text and original) are served by GET /files/<key>.
  *
@@ -205,6 +212,30 @@ export const RAW_JSON = "https://api.example.com/data.json";
 export const LONG_MARKDOWN = `# An example article\n\n${Array.from({ length: 400 }, (_, i) => `Paragraph ${i + 1} of the example article, made up for tests and saying nothing at all.`).join("\n\n")}\n`;
 export const LONG_HTML = `<!doctype html><html><head><title>An example article</title></head><body><nav>menu</nav><article>${LONG_MARKDOWN.replace(/\n/g, "<br>")}</article></body></html>`;
 
+/** A made-up song, as porchkit's /media/song answers one (names in the song's own language, English beside). */
+export const SONG = {
+  found: true,
+  title: "夕暮れの練習曲",
+  artist: "サンプル楽団",
+  lang: "ja-JP",
+  title_en: "Yugure no Renshukyoku",
+  artist_en: "Sample Gakudan",
+  album: "Example Album",
+  label: "Example Records",
+  released: "2026",
+  genre: "J-Pop",
+  isrc: "JPZZ02600001",
+  shazam_url: "https://www.shazam.com/track/900000001/example",
+  apple_music_url: "https://music.apple.com/jp/album/example/1?i=2",
+  cover_url: "https://is1-ssl.mzstatic.com/image/example.jpg",
+  song_offset: 83.2,
+  track_key: "900000001",
+  cached: false,
+} as const;
+
+/** What porchkit takes as the body of /media/song (PORCHKIT_SONG_UPLOAD_MAX_BYTES). */
+export const SONG_UPLOAD_MAX = 50_000_000;
+
 export interface FakeVideo {
   title: string;
   /** The site's own text (a tweet's full text, a caption, a description); porchkit answers null without. */
@@ -242,6 +273,8 @@ export class FakePorchkit {
   pageMaxChars = 20_000;
   /** `/read`: how long each read takes. */
   readDelayMs = 0;
+  /** Files sent as the body of /media/song: their bytes, Content-Type and `at`. */
+  readonly songUploads: { bytes: Uint8Array; type: string; at: string | null }[] = [];
   /** `/read`'s files, by key: images, posters, a page's whole text and original. */
   readonly readFiles = new Map<string, { bytes: Uint8Array; type: string }>();
   private readonly fetches = new Map<string, { url: string; reads: number; state: string }>();
@@ -311,6 +344,25 @@ export class FakePorchkit {
       list.push(held);
       this.browse.uploads.set(up[1]!, list);
       return Response.json({ id: held.id, name: held.name, bytes: bytes.length });
+    }
+    const ctype = (req.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
+    if (req.method === "POST" && u.pathname === "/media/song" && ctype !== "application/json") {
+      const bytes = new Uint8Array(await req.arrayBuffer());
+      const at = u.searchParams.get("at");
+      this.calls.push({ method: req.method, path: u.pathname, body: { type: ctype, bytes: bytes.length, ...(at !== null ? { at } : {}) }, authed, range: null });
+      if (!authed) return Response.json({ error: "unauthorized", detail: "no valid bearer token" }, { status: 401 });
+      if (!/^(audio\/|video\/|application\/octet-stream$)/.test(ctype))
+        return Response.json({ error: "unsupported_type", content_type: ctype || null, detail: "send JSON {url} or {key}, or the file itself as audio/*, video/* or application/octet-stream" }, { status: 415 });
+      if (bytes.length > SONG_UPLOAD_MAX) return Response.json({ error: "too_large", detail: `the upload is larger than porchkit takes (${SONG_UPLOAD_MAX} bytes; PORCHKIT_SONG_UPLOAD_MAX_BYTES)` }, { status: 413 });
+      if (!bytes.length) return Response.json({ error: "bad_request", detail: "the body is empty" }, { status: 400 });
+      this.songUploads.push({ bytes, type: ctype, at });
+      const q = this.queued.get(u.pathname)?.shift();
+      if (q) return Response.json(q.body, { status: q.status, ...(q.headers ? { headers: q.headers } : {}) });
+      const head = new TextDecoder().decode(bytes.subarray(0, 8));
+      const key = createHash("sha256").update(bytes).digest("hex").slice(0, 32);
+      if (head.startsWith("silent")) return Response.json({ error: "no_audio", detail: "the file has no sound (a `low` fetch is video only)" }, { status: 422 });
+      if (head.startsWith("unknown")) return Response.json({ found: false, cached: false, key });
+      return Response.json({ ...SONG, ...(at !== null ? { song_offset: Number(at) } : {}), key });
     }
     if (req.method === "POST") {
       try {
@@ -386,6 +438,12 @@ export class FakePorchkit {
         formats: { count: 57, video_heights: [144, 360, 480, 1080], h264_heights: [144, 360, 480, 1080], audio: true },
         cached: false,
       });
+    }
+    if (req.method === "POST" && u.pathname === "/media/song") {
+      if (url.includes("silent")) return Response.json({ error: "no_audio", detail: "the file has no sound (a `low` fetch is video only)" }, { status: 422 });
+      if (url.includes("unknown-song")) return Response.json({ found: false, cached: false });
+      if (!url || !(this.video(url) || url.startsWith(`${X_POST}/video/`))) return Response.json({ error: "not_found", detail: "no video at that URL" }, { status: 404 });
+      return Response.json({ ...SONG, ...(typeof body.at === "number" ? { song_offset: body.at } : {}) });
     }
     if (req.method === "POST" && u.pathname === "/media/subs") {
       const found = this.video(url);
@@ -772,6 +830,7 @@ export class FakePorchkit {
           v.transcript = { lang: "en", kind: "manual", text: "[00:01] Hello from the example clip.\n[00:05] This is the second line.\n", truncated: false };
           const id = hex("x-sheet");
           v.sheet = { id, index: "video: a short clip · 00:42 (42.5s) · 1280x720\n9 frame(s), spread evenly, on 1 sheet(s) of 3x3", sheets: [{ url: `/media/sheets/${id}/1.jpg`, labels: ["00:03", "00:08", "00:13"] }] };
+          v.song = { ...SONG };
         }
       }
       const media = [

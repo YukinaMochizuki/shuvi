@@ -132,7 +132,11 @@ With `SHUVI_PORCHKIT_URL` (e.g. `https://porchkit.example.ts.net`) and `SHUVI_PO
 service on a home connection that probes, subtitles, sheets and downloads videos, always anonymously and
 within a request budget per site. In a chat whose policy enables `media`, anyone may have the assistant
 look at a video from its link (`video_probe`, `video_subs`, `video_sheet`); `video_fetch`, which puts the
-file in the computer's `~/inbox/`, is the owner's alone. Every link in a message that starts a turn (from
+file in the computer's `~/inbox/`, is the owner's alone. `video_song` recognises the song a video or a clip
+plays (Shazam, through porchkit's `/media/song`): from a video's link, or from a file sent in the chat (a voice
+message, audio, a video; up to 20 MB, and only the owner's files, and in a group that delegates its computer its
+operators', are kept to be sent), for anyone; from a file on the computer (up to 50 MB) for the owner alone. `read_link` shows a short
+video's song by itself. Every link in a message that starts a turn (from
 anyone; and in the message it replies to), up to 3, is read as soon as it arrives (a prewarm), and the
 console's turn view says whether the turn then used it. The token is never logged and is redacted from turn transcripts.
 

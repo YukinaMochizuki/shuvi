@@ -9,7 +9,7 @@
  *      whatever its length, so the switch is how the path without it is reached): the owner sends an X post's
  *      link in a long message: the server reads it at once (`/read`, speculative) while the turn starts; the
  *      turn's input says it is prepared; the turn calls read_link, which joins the prewarm and reads it again
- *      normally; what the model receives is text and FOUR images (2 pictures, the video's poster and its
+ *      normally; what the model receives is text (with the video's song) and FOUR images (2 pictures, the video's poster and its
  *      contact sheet), never a file key, a porchkit path or the token; web_fetch is not offered (porchkit is
  *      configured), read_link and save_link are; the transcript says auto-read is off. Then the server is
  *      stopped (SIGTERM) and started again on the same data dir with auto-read on, for everything after.
@@ -237,6 +237,7 @@ check(toolsOffered.includes("mcp__shuvi__read_link") && toolsOffered.includes("m
 check(!toolsOffered.some((t) => t.endsWith("web_fetch")), `web_fetch is not offered (${toolsOffered.filter((t) => t.includes("web")).join(", ") || "no web tools"})`);
 check(postResult.includes("Example Person (@example)") && postResult.includes("The full text of the post") && postResult.includes("Transcript (subtitles, en)") && postResult.includes("with url: https://x.com/example/status/1234567890/video/1"), "the model got the post's text, its video's transcript and where to go on");
 check(postResult.split('"type":"image"').length - 1 === 4, "the model got 4 images in the tool result");
+check(/Song \(Shazam\): .*English: Yugure no Renshukyoku.*Example Album, 2026 .*heard at 01:23 of the song/.test(postResult) && postResult.includes("video_song (the song it plays"), "the model got the video's song (its names, English beside them) and video_song for more");
 check(porch.of("/files/").length === 3 && porch.of("/media/sheets/").length === 1 && [...porch.of("/files/"), ...porch.of("/media/sheets/")].every((c) => c.authed), "3 files and 1 sheet were fetched, with the token");
 check(!bodies.some((b) => /\/files\/[0-9a-f]{32}|\/media\/sheets\//.test(b)), "no file or sheet path reached the model");
 check(!bodies.some((b) => b.includes('\\"kind\\":\\"post\\"') || b.includes('"kind":"post"')), "porchkit's JSON did not reach the model");
@@ -268,6 +269,7 @@ const autoToPost = postSeenAt.at(-1)! - modelDelayMs - eventAt(SHORT_ASK);
 check(autoRequests === 1, `one model request in the turn (${autoRequests}), against ${longRequests} for the long message`);
 check(/\[⚙ #\d+'s link, read by the framework before you, as read_link answers it/.test(firstRequestOfAutoread) && /\[⚙ end of #\d+'s link\]/.test(firstRequestOfAutoread), "the content came as the framework's part");
 check(!firstRequestOfAutoread.includes("(Prepared:"), "no Prepared line for a link read ahead");
+check(/Song \(Shazam\): .*English: Yugure no Renshukyoku.*heard at 01:23 of the song/.test(firstRequestOfAutoread), "auto-read's part carries the video's song too (read_link's own rendering)");
 const autoReads = porch.of("/read").slice(-2).map((c) => c.body);
 check(JSON.stringify(autoReads) === JSON.stringify([{ url: X_POST, speculative: true }, { url: X_POST }]), `the prewarm, then read_link's own read (${JSON.stringify(autoReads)})`);
 const autoSteps = db.$client.query("select name, status, made_by as by from turn_steps where turn_id = ? and kind = 'tool'").all(autoTurn) as { name: string; status: string; by: string | null }[];

@@ -137,16 +137,16 @@ export function inboxNote(e: ChatEvent): string | null {
 
 /**
  * Read `path` from the computer for something that leaves it (a message, a web page): its size checked against
- * `limit` first (`tooLarge` says why not), then its bytes, refused if they hold a known secret value (`verb`: what
+ * `limit` first (`tooLarge` says why not, given the size as a label and in bytes), then its bytes, refused if they hold a known secret value (`verb`: what
  * was not done, "sent" / "uploaded"). Throws ComputerError.
  */
-export async function readFromComputer(x: ExecContext, cfg: ComputerConfig, path: string, limit: number, tooLarge: (size: string) => string, verb: string): Promise<Uint8Array> {
+export async function readFromComputer(x: ExecContext, cfg: ComputerConfig, path: string, limit: number, tooLarge: (size: string, bytes: number) => string, verb: string): Promise<Uint8Array> {
   const statScript = `p=${shq(path)}; ${resolvePath("p")}; [ -f "$p" ] || { echo "no such file: $p" >&2; exit 2; }; stat -L -c %s -- "$p"`;
   const run = (script: string, max?: number) => x.computers.withLease(x.chat, 120_000, async () => (await awaitInbox(x.db, x.chat.id, cfg.inboxWaitMs), x.computers.hangar.run(getComputer(x.db, x.chat.id)!.container, { command: ["bash", "-c", script], workingDir: HOME_DIR }, max)));
   const st = (await run(statScript)).value;
   if (st.code !== 0) throw new ComputerError(st.stderr.trim() || `cannot read ${path} (exit ${st.code})`);
   const size = Number(Buffer.from(st.stdout).toString("utf8").trim());
-  if (size > limit) throw new ComputerError(tooLarge(mb(size)));
+  if (size > limit) throw new ComputerError(tooLarge(mb(size), size));
   const read = (await run(`p=${shq(path)}; ${resolvePath("p")}; cat -- "$p"`, limit + 1)).value;
   if (read.code !== 0) throw new ComputerError(read.stderr.trim() || `cannot read ${path} (exit ${read.code})`);
   const red = redactionFor(x.db, cfg.secrets);

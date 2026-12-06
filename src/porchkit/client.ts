@@ -4,7 +4,7 @@
  * what it fetched.
  *
  * WHO USES IT: the media capability (src/capabilities/media/) makes the media and reading calls here: reading a link
- * (`read_link`, `save_link`), probe, subtitles, sheets of a link, fetches, the prewarm. The browser capability
+ * (`read_link`, `save_link`), probe, subtitles, sheets of a link, fetches, songs (`video_song`), the prewarm. The browser capability
  * (src/capabilities/browser/) makes the `/browse` calls: shuvi's own desktop, driven one action at a time. The computer capability reads only `porchkitConfig`, to know
  * whether media is on (`ComputerConfig.mediaOn`: then media's video_sheet stands in for its own). The
  * dependency between the two capabilities runs the other way: media imports from computer what a file's
@@ -26,6 +26,12 @@
  *                                                    and a text index
  *   POST /media/fetch {url, quality?}                start a download: {key, state, bytes, total}
  *   GET  /media/fetch/<key>                          its progress
+ *   POST /media/song {url | key, at?}                the song a video plays (Shazam): its names in its own language and
+ *                                                    in English, album, year, where in the song; `{found: false}` when
+ *                                                    Shazam does not know it
+ *   POST /media/song?at= (bytes, audio/* | video/* | application/octet-stream)
+ *                                                    the same for a file sent as the body (≤ 50 MB); answered with its
+ *                                                    `key` in the file cache too
  *   GET  /files/<key>                                the file, with Range
  *   GET  /browse/status                              the desktop: available, takeover, signed in, the live view's link
  *   POST /browse/sessions/<session>/act {action, …, approved?}
@@ -134,6 +140,41 @@ export interface FetchStatus {
   error?: { error: string; detail?: string; retry_after?: number; reason?: string };
 }
 
+// ---- POST /media/song (porchkit's README, "Media"; its docs/decisions/song.md) --------------------------
+
+/** The largest file porchkit takes as the body of `/media/song` (its PORCHKIT_SONG_UPLOAD_MAX_BYTES). */
+export const SONG_UPLOAD_MAX_BYTES = 50_000_000;
+
+/**
+ * A recognition. `title` / `artist` are in the song's own language (`lang`, from its ISRC's country), `title_en` /
+ * `artist_en` in English, `title_ja` / `artist_ja` only when Japanese differs from the song's own. Every field but
+ * `found` is null when Shazam does not say; `{found: false}` alone when it does not know the song.
+ */
+export interface SongAnswer {
+  found: boolean;
+  title?: string | null;
+  artist?: string | null;
+  lang?: string | null;
+  title_en?: string | null;
+  artist_en?: string | null;
+  title_ja?: string | null;
+  artist_ja?: string | null;
+  album?: string | null;
+  label?: string | null;
+  released?: string | null;
+  genre?: string | null;
+  isrc?: string | null;
+  shazam_url?: string | null;
+  apple_music_url?: string | null;
+  cover_url?: string | null;
+  /** Where in the song the clip was heard, in seconds. */
+  song_offset?: number | null;
+  track_key?: string | null;
+  cached?: boolean;
+  /** An upload's key in the file cache. */
+  key?: string;
+}
+
 // ---- POST /read (the fields shuvi reads; porchkit may add more) ---------------------------------------
 
 export interface ReadRequest {
@@ -180,6 +221,8 @@ export interface PostVideo {
   probe?: Probe | null;
   transcript?: { lang: string; kind: string; text: string; truncated?: boolean } | null;
   sheet?: { id: string; index?: string; sheets: { url: string; labels?: string[] }[] } | null;
+  /** The song it plays, as `/media/song` answers it (a short video only); null when not asked for, too long, or failed. */
+  song?: SongAnswer | null;
 }
 
 export type PostMedia = PostImage | PostVideo;
@@ -506,6 +549,30 @@ export function describe(e: unknown): string {
 }
 
 /**
+ * `describe` for `POST /media/song` (video_song): what the recognition could not do, said of a song: a video or
+ * file with no sound (422 `no_audio`), sound that could not be read (422 `audio_failed`), a file too large (413) or
+ * not audio or video (415), the budget (429: the video's site, or Shazam's).
+ */
+export function describeSong(e: unknown): string {
+  if (!(e instanceof PorchkitError)) return describe(e);
+  const detail = e.detail.trim().replace(/\.?$/, ".");
+  switch (e.code) {
+    case "no_audio":
+      return `There is no sound in it, so no song can be recognised (${detail.replace(/\.$/, "")}). Say so plainly.`;
+    case "audio_failed":
+      return `Its sound could not be read, so no song was recognised: ${detail} Say so; a different file of it may work.`;
+    case "too_large":
+      return `It is too large to listen to: ${detail} Nothing was recognised.`;
+    case "unsupported_type":
+      return `That is not a sound or video file the media service can listen to: ${detail} Nothing was recognised.`;
+    case "rate_limited":
+      return describe(e).replace("videos are fetched through the owner's home connection", "songs are recognised through the owner's home connection (the video's site, and Shazam)");
+    default:
+      return describe(e);
+  }
+}
+
+/**
  * `describe` for `POST /read` (read_link, save_link, the prewarm's log): the same sentences, said of a link
  * rather than a video where they differ (a login wall, the budget, a type it does not read).
  */
@@ -607,6 +674,20 @@ export class Porchkit {
 
   fetchStatus(key: string, signal?: AbortSignal): Promise<FetchStatus> {
     return this.json("GET", `/media/fetch/${encodeURIComponent(key)}`, undefined, signal);
+  }
+
+  /** The song a video link (`url`) or a cached file (`key`) plays; `at`: where to listen, in seconds (default the middle). */
+  song(source: { url: string } | { key: string }, at?: number, signal?: AbortSignal): Promise<SongAnswer> {
+    return this.json("POST", "/media/song", { ...source, ...(at !== undefined ? { at } : {}) }, signal);
+  }
+
+  /**
+   * The song a file plays, the file sent as the body (`contentType`: audio/*, video/* or application/octet-stream;
+   * anything else is sent as application/octet-stream). The answer carries the file's `key`.
+   */
+  async songUpload(bytes: Uint8Array, contentType: string, at?: number): Promise<SongAnswer> {
+    const type = /^(audio|video)\/[\w.+-]+$/i.test(contentType) ? contentType.toLowerCase() : "application/octet-stream";
+    return (await (await this.call("POST", `/media/song${at !== undefined ? `?at=${encodeURIComponent(String(at))}` : ""}`, bytes, { "content-type": type })).json()) as SongAnswer;
   }
 
   browseStatus(): Promise<BrowseStatus> {

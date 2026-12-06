@@ -1,11 +1,12 @@
-import type { Probe, Subs } from "../../porchkit/client.ts";
+import type { Probe, SongAnswer, Subs } from "../../porchkit/client.ts";
 import { parseTime, timeLabel } from "../computer/media.ts";
 
 /**
  * What video_probe and video_subs return: compact text, never porchkit's JSON. A probe is a few lines; a
  * subtitle track is cut at `SUBS_MAX_CHARS`, saying where and how to read on (`from` / `to`, applied here to
  * the `[mm:ss]` lines porchkit sends: its subtitles endpoint has no window, and its answer is cached, so a
- * second page costs nothing upstream).
+ * second page costs nothing upstream). A song (`songText`) is one line, the same in read_link's video lines and in
+ * video_song's answer: its names in its own language first, English (and Japanese) beside them when they differ.
  */
 
 export const MAX_CHAPTERS = 40;
@@ -48,6 +49,29 @@ export function probeText(p: Probe): string {
   const desc = p.description?.trim();
   if (desc) lines.push(`Text:\n${desc.length > DESCRIPTION_MAX_CHARS ? `${desc.slice(0, DESCRIPTION_MAX_CHARS)}…(cut, ${desc.length} characters in all)` : desc}`);
   return lines.join("\n");
+}
+
+/** "title — artist", either alone when the other is missing. */
+const names = (title?: string | null, artist?: string | null) => [title?.trim(), artist?.trim()].filter(Boolean).join(" — ");
+
+/**
+ * A song as the model reads it, one line: `Song (Shazam): 夜に駆ける — YOASOBI (English: Yoru ni kakeru — YOASOBI) ·
+ * THE BOOK, 2021 · heard at 01:23 of the song`; `Song: Shazam does not recognise it` when it does not know it.
+ */
+export function songText(s: SongAnswer): string {
+  if (!s.found) return "Song: Shazam does not recognise it";
+  const own = names(s.title, s.artist) || "(no name given)";
+  const beside = [
+    ["English", names(s.title_en, s.artist_en)],
+    ["Japanese", names(s.title_ja, s.artist_ja)],
+  ]
+    .filter(([, n]) => n && n !== own)
+    .map(([k, n]) => `${k}: ${n}`);
+  const parts = [`${own}${beside.length ? ` (${beside.join("; ")})` : ""}`];
+  const album = [s.album?.trim(), s.released?.trim()].filter(Boolean).join(", ");
+  if (album) parts.push(album);
+  if (typeof s.song_offset === "number") parts.push(`heard at ${timeLabel(s.song_offset)} of the song`);
+  return `Song (Shazam): ${parts.join(" · ")}`;
 }
 
 export type SubsPage = { ok: true; text: string } | { ok: false; error: string };

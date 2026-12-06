@@ -1,35 +1,25 @@
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { eq, like } from "drizzle-orm";
 import type { Db } from "../../store/db.ts";
-import { getEvent, kvGet, kvSet, type Chat, type MessageAttachment, type MessagePayload } from "../../store/events.ts";
+import { getEvent, type Chat, type MessageAttachment } from "../../store/events.ts";
 import { attachmentOfEvent, mediaOfEvent } from "../../store/media.ts";
-import { kv } from "../../store/schema.ts";
 import type { TelegramFiles } from "../../telegram/files.ts";
-import { safeName } from "../computer/files.ts";
+import { attachmentFetcher, fileNotKept } from "../attachments.ts";
 import { UPLOAD_LIMIT } from "./upload.ts";
 
 /**
  * A file someone sent in the chat (a message's `attachment`: a photo, a document, …), fetched for browser_upload.
  *
- * A turn runs in a runner child, which never holds the bot token, so it cannot download from Telegram itself. It
- * asks the server instead: `requestAttachment` records `browser_attach:<seq>` in kv; the server's loop
- * (`attachmentPass`, the browser capability's `browser-attachments`, with the read-only file downloader every loop
- * gets) downloads it into `<data dir>/browser-uploads/` under a temporary name and renames it, and marks it ready;
- * the tool waits for that (`awaitAttachment`), reads it, and removes the file and the row once porchkit has it.
- * What nobody collects is removed after an hour. At most 20 MB, a bot's download limit and porchkit's upload limit.
+ * The fetching is the shared fetcher's (src/capabilities/attachments.ts: a kv request the server's loop answers, a
+ * runner child never holding the bot token), on the browser's own prefix and directory: `browser_attach:<seq>`, in
+ * `<data dir>/browser-uploads/`, collected by the browser capability's `browser-attachments` loop (`attachmentPass`).
+ * Media's video_song has its own (`song_attach:`), so neither depends on the other being enabled. At most 20 MB, a
+ * bot's download limit and porchkit's upload limit. What is the browser's alone is `attachmentIn`: which file a
+ * message gives a page (a photo anyone sent is vision's copy, read in place).
  */
 
 export const ATTACH_PREFIX = "browser_attach:";
-const keyOf = (seq: number) => `${ATTACH_PREFIX}${seq}`;
-export const ATTACH_KEEP_MS = 3600_000;
+export { ATTACH_KEEP_MS } from "../attachments.ts";
 
-interface Req {
-  state: "requested" | "ready" | "failed";
-  at: number;
-  path?: string;
-  error?: string;
-}
+const fetcher = attachmentFetcher({ prefix: ATTACH_PREFIX, dir: "browser-uploads", tool: "browser_upload", limit: UPLOAD_LIMIT });
 
 /**
  * The file message #seq of `chat` carries, or why there is none:
@@ -54,80 +44,26 @@ export function attachmentIn(
     if (m.state === "pending") return { error: `#${seq}'s photo is still downloading; call browser_upload again in a moment.` };
     return { error: `#${seq}'s photo could not be downloaded, so it cannot be uploaded.` };
   }
-  const p = e.payload as unknown as MessagePayload;
-  if (p.placeholder && /\[(?:file|video|audio|GIF|round video|voice)\b/.test(p.text ?? ""))
-    return { error: `#${seq}'s file was not kept: only the owner's files (and in a group its operators') are, so it cannot be uploaded.` };
+  if (fileNotKept(e)) return { error: `#${seq}'s file was not kept: only the owner's files (and in a group its operators') are, so it cannot be uploaded.` };
   return { error: `#${seq} carries no photo or file to upload.` };
 }
 
 /** Ask the server for message #seq's file (again, if an earlier try failed). */
 export function requestAttachment(db: Db, seq: number, now = Date.now()): void {
-  const r = read(db, seq);
-  if (r?.state === "requested" || r?.state === "ready") return;
-  kvSet(db, keyOf(seq), JSON.stringify({ state: "requested", at: now } satisfies Req));
+  fetcher.request(db, seq, now);
 }
 
-const read = (db: Db, seq: number): Req | undefined => {
-  const v = kvGet(db, keyOf(seq));
-  return v ? (JSON.parse(v) as Req) : undefined;
-};
-
 /** Wait (up to `ms`) for the server: the file's bytes, or why not (`pending`: not there yet). */
-export async function awaitAttachment(db: Db, dataDir: string, seq: number, ms: number): Promise<{ bytes: Uint8Array } | { error: string; pending?: true }> {
-  const end = Date.now() + ms;
-  for (;;) {
-    const r = read(db, seq);
-    if (r?.state === "ready" && r.path) {
-      try {
-        return { bytes: new Uint8Array(readFileSync(join(dataDir, r.path))) };
-      } catch {
-        kvSet(db, keyOf(seq), JSON.stringify({ state: "requested", at: Date.now() } satisfies Req)); // gone: fetch again
-      }
-    }
-    if (r?.state === "failed") return { error: `#${seq}'s file could not be fetched: ${r.error ?? "unknown error"}.` };
-    if (Date.now() >= end) return { error: `#${seq}'s file is still being fetched; call browser_upload again in a moment.`, pending: true };
-    await Bun.sleep(200);
-  }
+export function awaitAttachment(db: Db, dataDir: string, seq: number, ms: number): Promise<{ bytes: Uint8Array } | { error: string; pending?: true }> {
+  return fetcher.await(db, dataDir, seq, ms);
 }
 
 /** The file is with porchkit: drop the copy and the request. */
 export function doneWithAttachment(db: Db, dataDir: string, seq: number): void {
-  const r = read(db, seq);
-  if (r?.path) rmSync(join(dataDir, r.path), { force: true });
-  db.delete(kv).where(eq(kv.key, keyOf(seq))).run();
+  fetcher.done(db, dataDir, seq);
 }
 
 /** The server's pass: download every requested file; drop what nobody collected within an hour. */
-export async function attachmentPass(db: Db, files: TelegramFiles, dataDir: string, now = Date.now()): Promise<number> {
-  let done = 0;
-  for (const row of db.select().from(kv).where(like(kv.key, `${ATTACH_PREFIX}%`)).all()) {
-    const seq = Number(row.key.slice(ATTACH_PREFIX.length));
-    const r = JSON.parse(row.value) as Req;
-    if (now - r.at > ATTACH_KEEP_MS) {
-      if (r.path) rmSync(join(dataDir, r.path), { force: true });
-      db.delete(kv).where(eq(kv.key, row.key)).run();
-      continue;
-    }
-    if (r.state !== "requested") continue;
-    const e = getEvent(db, seq);
-    const a = e ? attachmentOfEvent(e) : undefined;
-    if (!a) {
-      kvSet(db, row.key, JSON.stringify({ ...r, state: "failed", error: "the message is gone" } satisfies Req));
-      continue;
-    }
-    try {
-      if (a.size && a.size > UPLOAD_LIMIT) throw new Error("it is over 20 MB");
-      const bytes = await files.download(a.fileId, UPLOAD_LIMIT);
-      const rel = join("browser-uploads", `${seq}-${safeName(a.name)}`);
-      mkdirSync(join(dataDir, "browser-uploads"), { recursive: true });
-      const tmp = `${join(dataDir, rel)}.${process.pid}.tmp`;
-      writeFileSync(tmp, bytes);
-      renameSync(tmp, join(dataDir, rel));
-      kvSet(db, row.key, JSON.stringify({ state: "ready", at: r.at, path: rel } satisfies Req));
-      done++;
-    } catch (err) {
-      kvSet(db, row.key, JSON.stringify({ ...r, state: "failed", error: err instanceof Error ? err.message : String(err) } satisfies Req));
-    }
-  }
-  return done;
+export function attachmentPass(db: Db, files: TelegramFiles, dataDir: string, now = Date.now()): Promise<number> {
+  return fetcher.pass(db, files, dataDir, now);
 }
