@@ -91,7 +91,8 @@ async function sendSticker(db: Db, api: Api, row: ChatEvent, tgChatId: number): 
 }
 
 /**
- * A file or photo from the chat's computer (capabilities/computer/). Its bytes wait in the outbox until
+ * A file, a photo or audio a capability queued (store/outbox.ts): a document with sendDocument, a photo with
+ * sendPhoto, audio with sendAudio (its title, performer and duration when given). Its bytes wait in the outbox until
  * delivered, and are deleted once the row is marked sent. A file that is gone (a crash after it was
  * deleted, before the row was marked) fails the row rather than sending nothing.
  */
@@ -103,7 +104,12 @@ async function sendFile(db: Db, api: Api, row: ChatEvent, tgChatId: number): Pro
   }
   const input = new InputFile(p.file, p.name);
   const caption = p.caption ? { caption: p.caption } : {};
-  const msg = p.as === "photo" ? await api.sendPhoto(tgChatId, input, caption) : await api.sendDocument(tgChatId, input, caption);
+  const msg =
+    p.as === "photo"
+      ? await api.sendPhoto(tgChatId, input, caption)
+      : p.as === "audio"
+        ? await api.sendAudio(tgChatId, input, { ...caption, ...(p.title ? { title: p.title } : {}), ...(p.performer ? { performer: p.performer } : {}), ...(p.duration ? { duration: p.duration } : {}) })
+        : await api.sendDocument(tgChatId, input, caption);
   markSent(db, row.seq, msg.message_id);
   rmSync(p.file, { force: true });
 }

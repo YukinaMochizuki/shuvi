@@ -6,7 +6,8 @@ import { parseTime, timeLabel } from "../computer/media.ts";
  * subtitle track is cut at `SUBS_MAX_CHARS`, saying where and how to read on (`from` / `to`, applied here to
  * the `[mm:ss]` lines porchkit sends: its subtitles endpoint has no window, and its answer is cached, so a
  * second page costs nothing upstream). A song (`songText`) is one line, the same in read_link's video lines and in
- * video_song's answer: its names in its own language first, English (and Japanese) beside them when they differ.
+ * video_song's answer: its names in its own language first, English (and Japanese) beside them when they differ, and
+ * its Shazam track key (when it is one: digits), which song_preview takes to send the song's Apple preview into the chat.
  */
 
 export const MAX_CHAPTERS = 40;
@@ -56,7 +57,8 @@ const names = (title?: string | null, artist?: string | null) => [title?.trim(),
 
 /**
  * A song as the model reads it, one line: `Song (Shazam): 夜に駆ける — YOASOBI (English: Yoru ni kakeru — YOASOBI) ·
- * THE BOOK, 2021 · heard at 01:23 of the song`; `Song: Shazam does not recognise it` when it does not know it.
+ * THE BOOK, 2021 · heard at 01:23 of the song · track 900000001 (song_preview plays it)`; `Song: Shazam does not
+ * recognise it` when it does not know it.
  */
 export function songText(s: SongAnswer): string {
   if (!s.found) return "Song: Shazam does not recognise it";
@@ -71,6 +73,9 @@ export function songText(s: SongAnswer): string {
   const album = [s.album?.trim(), s.released?.trim()].filter(Boolean).join(", ");
   if (album) parts.push(album);
   if (typeof s.song_offset === "number") parts.push(`heard at ${timeLabel(s.song_offset)} of the song`);
+  const track = s.track_key?.trim();
+  // Digits only: porchkit writes "None" for a track Shazam gave no key.
+  if (track && /^\d+$/.test(track)) parts.push(`track ${track} (song_preview plays it)`);
   return `Song (Shazam): ${parts.join(" · ")}`;
 }
 

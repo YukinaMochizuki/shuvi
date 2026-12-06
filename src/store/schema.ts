@@ -256,7 +256,7 @@ export const EVENT_KINDS = [
   "bot_message",
   /** The assistant (or the server, acknowledging a command) reacted to a message. Outbound. */
   "bot_reaction",
-  /** The assistant sent a file or a photo from its computer (capabilities/computer/). Outbound. */
+  /** The assistant sent a file, a photo or audio a capability queued (store/outbox.ts: the computer's send_file, the browser's browser_send, media's song_preview). Outbound. */
   "bot_file",
   /** The owner answered an approval card in the control bot (src/control/approvals.ts) that asked to wake this chat. */
   "approval",

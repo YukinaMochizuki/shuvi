@@ -7,17 +7,18 @@ import { runTurn } from "../src/agent/turn.ts";
 import { attachmentPass } from "../src/capabilities/browser/attachments.ts";
 import { computerNames } from "../src/capabilities/computer/config.ts";
 import { enabledCapabilities } from "../src/capabilities/index.ts";
-import { sizeOver, SONG_FILE_NOTE, songActsForOwner, songAttachments, songContentType, songFileIn, songSentence } from "../src/capabilities/media/index.ts";
+import { previewName, sendPreview, sizeOver, SONG_FILE_NOTE, songActsForOwner, songAttachments, songContentType, songFileIn, songSentence } from "../src/capabilities/media/index.ts";
 import { songText } from "../src/capabilities/media/text.ts";
-import { describeSong, Porchkit, porchkitConfig, PorchkitError } from "../src/porchkit/client.ts";
+import { describeSong, describeSongPreview, Porchkit, porchkitConfig, PorchkitError } from "../src/porchkit/client.ts";
 import { parsePolicy, type Policy } from "../src/policy/policy.ts";
 import { recordBatch } from "../src/server/poller.ts";
 import type { Db } from "../src/store/db.ts";
-import { allChats, kvGet, type Chat, type MessageAttachment } from "../src/store/events.ts";
+import { allChats, getChat, kvGet, type BotFilePayload, type Chat, type MessageAttachment } from "../src/store/events.ts";
+import type { TurnState } from "../src/agent/turn.ts";
 import { claimTurn } from "../src/store/turns.ts";
 import type { TelegramFiles } from "../src/telegram/files.ts";
 import { FakeHangar } from "./fake-hangar.ts";
-import { FakePorchkit, SONG } from "./fake-porchkit.ts";
+import { BUSY_TRACK, FakePorchkit, NO_PREVIEW_TRACK, PREVIEW_M4A, PREVIEW_SECONDS, PREVIEW_TRACKS, SONG } from "./fake-porchkit.ts";
 import { groupUpdate, memDb, OWNER, ownerChatId, ownerSays, ScriptedAdapter, type Step } from "./helpers.ts";
 
 /** video_song (media/index.ts): a link, a sent file (the shared attachment fetcher on media's own prefix), a file on the computer. */
@@ -26,7 +27,7 @@ const GROUP = -100555;
 const ALICE = 2005;
 const MB = 1024 * 1024;
 const LINK = "https://www.youtube.com/watch?v=abc123def45";
-const SONG_LINE = "Song (Shazam): 夕暮れの練習曲 — サンプル楽団 (English: Yugure no Renshukyoku — Sample Gakudan) · Example Album, 2026 · heard at 01:23 of the song";
+const SONG_LINE = "Song (Shazam): 夕暮れの練習曲 — サンプル楽団 (English: Yugure no Renshukyoku — Sample Gakudan) · Example Album, 2026 · heard at 01:23 of the song · track 900000001 (song_preview plays it)";
 const LINKS = `Links: ${SONG.shazam_url} ${SONG.apple_music_url}`;
 
 const fakes: { stop(): void }[] = [];
@@ -395,5 +396,138 @@ ${policyExtra}    tools:
     const { p, a } = await groupTurn(`    operators: [${ALICE}]\n    delegate: [media]\n`, () => [{ tool: "video_song", args: { path: "~/inbox/clip.mp3" } }, { tool: "pass" }]);
     expect(text(results(a)[0]!)).toStartWith(SONG_LINE);
     expect(p.songUploads.map((u) => [u.type, Buffer.from(u.bytes).toString()])).toEqual([["audio/mpeg", "made-up mp3"]]);
+  });
+
+  test("a member may have a song's preview sent (song_preview is anyone's)", async () => {
+    const { a, db } = await groupTurn("", () => [{ tool: "song_preview", args: { track_key: SONG.track_key } }, { tool: "pass" }]);
+    expect(results(a)[0]!.isError).toBeFalsy();
+    const rows = db.$client.query("select payload from chat_events where kind = 'bot_file'").all() as { payload: string }[];
+    expect(rows.map((r) => (JSON.parse(r.payload) as BotFilePayload).as)).toEqual(["audio"]);
+  });
+});
+
+describe("song_preview", () => {
+  const filesOf = (db: Db) => (db.$client.query("select idem_key, payload from chat_events where kind = 'bot_file' order by seq").all() as { idem_key: string; payload: string }[]).map((r) => ({ key: r.idem_key, p: JSON.parse(r.payload) as BotFilePayload }));
+
+  test("queues one audio message with the song's names, on the turn's next message number; errors read as sentences and send nothing", async () => {
+    const { p, env } = world(false);
+    const db = memDb();
+    ownerSays(db, "play me a bit of it");
+    const a = await dmTurn(db, env, [
+      { tool: "say", args: { text: "here it is" } },
+      { tool: "song_preview", args: { track_key: SONG.track_key } },
+      { tool: "song_preview", args: { track_key: NO_PREVIEW_TRACK } },
+      { tool: "song_preview", args: { track_key: BUSY_TRACK } },
+      { tool: "song_preview", args: { track_key: "123" } },
+      { tool: "song_preview", args: { track_key: "../x" } },
+      // A number works as well, and a second ask is porchkit's cache.
+      { tool: "song_preview", args: { track_key: Number(SONG.track_key) } },
+      { tool: "pass" },
+    ]);
+    const r = results(a);
+    expect(a.calls[0]!.tools).toContain("song_preview");
+    expect(text(r[1]!)).toBe("Sent the 30-second preview of 夕暮れの練習曲 — サンプル楽団 (4 KB) to this chat as audio.");
+    expect(r[2]!.isError).toBe(true);
+    expect(text(r[2]!)).toStartWith("Apple has no preview of this song");
+    expect(r[3]!.isError).toBe(true);
+    expect(text(r[3]!)).toStartWith("Not now: song previews are fetched through the owner's home connection");
+    expect(text(r[3]!)).toContain("about 2 minutes");
+    expect(text(r[4]!)).toStartWith("The media service knows no song with that track key");
+    expect(text(r[5]!)).toBe('"../x" is not a track key. Give the one a song line ends with ("track 123456789").');
+    expect(r[6]!.isError).toBeFalsy();
+    expect(p.of("/media/song/preview").map((c) => c.body.track_key)).toEqual([SONG.track_key, NO_PREVIEW_TRACK, BUSY_TRACK, "123", SONG.track_key]);
+
+    const files = filesOf(db);
+    expect(files).toHaveLength(2);
+    expect(files[0]!.p).toMatchObject({ as: "audio", name: "サンプル楽団 - 夕暮れの練習曲.m4a", title: SONG.title, performer: SONG.artist, duration: PREVIEW_SECONDS, bytes: PREVIEW_M4A.length, source: `song_preview: track ${SONG.track_key}` });
+    expect(new Uint8Array(await Bun.file(files[0]!.p.file).arrayBuffer())).toEqual(PREVIEW_M4A);
+    // Exactly once: each its own message number, after the `say` (n 0).
+    const turnKey = files[0]!.key.split(":").slice(0, 2).join(":");
+    expect(files.map((f) => f.key)).toEqual([`${turnKey}:1`, `${turnKey}:2`]);
+  });
+
+  test("the file name: artist - title, made safe; neither: a plain name", () => {
+    expect(previewName("Example Song", "Example Band")).toBe("Example Band - Example Song.m4a");
+    expect(previewName("A/B: C?", "D\\E")).toBe("D-E - A-B_ C_.m4a");
+    expect(previewName("Only Title", null)).toBe("Only Title.m4a");
+    expect(previewName(null, null)).toBe("song preview.m4a");
+    expect(previewName("...", "")).toBe("song preview.m4a");
+  });
+
+  /** sendPreview on its own: an owner's DM turn state at message number 0, porchkit the fake's. */
+  function direct() {
+    const { p } = world(false);
+    const db = memDb();
+    const chat = getChat(db, ownerChatId(db))!;
+    const s = { chat, turnId: 7, passed: false, stopping: false, n: 0, fromSeq: 0, toSeq: 0 } as TurnState;
+    const porch = new Porchkit(porchkitConfig(p.env())!);
+    const dataDir = mkdtempSync(join(tmpdir(), "shuvi-preview-"));
+    return { p, db, s, porch, x: { db, chat, s, porch, dataDir } };
+  }
+
+  test("each failure after the tool's own check sends nothing and leaves the message number alone", async () => {
+    const { p, db, s, x } = direct();
+    const T = PREVIEW_TRACKS;
+    const failed = await sendPreview(x, T.failed);
+    expect(failed.isError).toBe(true);
+    expect(text(failed)).toBe("Apple or Shazam failed while the preview was being fetched: the preview host answered 503. Trying again later may work. Nothing was sent.");
+    const huge = await sendPreview(x, T.huge);
+    expect(text(huge)).toBe("The preview is 60.0 MB; Telegram takes audio from a bot up to 50.0 MB. Nothing was sent.");
+    const empty = await sendPreview(x, T.empty);
+    expect(text(empty)).toBe("The preview came back empty; nothing was sent.");
+    const lost = await sendPreview(x, T.lost);
+    expect(text(lost)).toStartWith("The preview was found but could not be read back: Not found:");
+    // A key that is not digits never reaches porchkit.
+    for (const k of ["abc", "9000-1", "1e9", ""]) expect(text(await sendPreview(x, k))).toBe(`${JSON.stringify(k)} is not a track key. Give the one a song line ends with ("track 123456789").`);
+    for (const r of [failed, huge, empty, lost]) expect(r.isError).toBe(true);
+    expect(p.of("/media/song/preview").map((c) => c.body.track_key)).toEqual([T.failed, T.huge, T.empty, T.lost]);
+    // The huge one was refused on porchkit's answer, before its file was asked for.
+    expect(p.of("/files/")).toHaveLength(2);
+    expect(filesOf(db)).toEqual([]);
+    expect(s.n).toBe(0);
+  });
+
+  test("porchkit refuses a key that is not digits with 400, read as a sentence", async () => {
+    const { porch } = direct();
+    let e: unknown;
+    try {
+      await porch.songPreview("abc");
+    } catch (x) {
+      e = x;
+    }
+    expect(e).toBeInstanceOf(PorchkitError);
+    expect((e as PorchkitError).status).toBe(400);
+    expect(describeSongPreview(e)).toBe('The media service refused that track key: track_key must be a Shazam track key (digits). A track key is the number a song line ends with ("track 123456789"). Nothing was sent.');
+  });
+
+  test("a turn that passed while the preview was fetched sends nothing", async () => {
+    const { db, s, porch, x } = direct();
+    const file = porch.file.bind(porch);
+    porch.file = async (key, signal) => {
+      const f = await file(key, signal);
+      s.passed = true; // the turn passed while this call waited
+      return f;
+    };
+    const r = await sendPreview(x, SONG.track_key);
+    expect(r.isError).toBe(true);
+    expect(text(r)).toBe("This turn has already passed; nothing was sent.");
+    expect(filesOf(db)).toEqual([]);
+    expect(s.n).toBe(0);
+    // Already passed: refused before porchkit is asked.
+    expect(text(await sendPreview(x, SONG.track_key))).toBe("This turn has already passed; nothing was sent.");
+  });
+
+  test("songText shows a track key only when it is digits", () => {
+    expect(songText({ ...SONG })).toContain("track 900000001 (song_preview plays it)");
+    expect(songText({ ...SONG, track_key: "None" })).not.toContain("track ");
+    expect(songText({ ...SONG, track_key: null })).not.toContain("song_preview");
+  });
+
+  test("describeSongPreview: what each failure says", () => {
+    expect(describeSongPreview(new PorchkitError(404, "no_preview", "the track has no preview", {}))).toStartWith("Apple has no preview of this song");
+    expect(describeSongPreview(new PorchkitError(413, "too_large", "the preview is over 5000000 bytes", {}))).toBe("The preview is larger than the media service takes: the preview is over 5000000 bytes. Nothing was sent.");
+    expect(describeSongPreview(new PorchkitError(415, "unsupported_type", "text/html is not audio", {}))).toBe("What Apple answered for the preview is not audio: text/html is not audio. Nothing was sent.");
+    expect(describeSongPreview(new PorchkitError(404, "not_found", "no track with that key", {}))).toContain("no song with that track key: no track with that key.");
+    expect(describeSongPreview(new PorchkitError(0, "unreachable", "a TypeError on the way there", {}))).toStartWith("The media service could not be reached");
   });
 });
