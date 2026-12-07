@@ -15,7 +15,7 @@ import type {
 } from "../store/events.ts";
 import { OUTBOUND_KINDS, TRIGGER_KINDS, type TranscriptPart } from "../store/schema.ts";
 import { getPromptText, getTranscript, previousPrompt, stepsOf, transcriptAbsence, type PromptText, type Step, type Transcript } from "../store/transcripts.ts";
-import type { Turn } from "../store/turns.ts";
+import { PASS_END, type Turn } from "../store/turns.ts";
 import { DELETABLE_KINDS, DELETE_UNDO_MS, turnDeletionPlan, turnMessageCount, type TurnDeletionEvent, type TurnDeletionPlan } from "../store/deletions.ts";
 import { listModels } from "../store/models.ts";
 import { diffLines, hunks } from "./diff.ts";
@@ -767,6 +767,24 @@ function compactionDivider(s: Step): Raw {
   }</div><div class="cs">From here on she sees only a summary of what came before.</div></div>`;
 }
 
+/**
+ * How a closed turn's `error` reads: a failure, a stop, or, on a DONE turn, a note on a normal end (store/turns.ts
+ * `PASS_END`: the framework ended the run after `pass`), in the done colour. `detail` is what to show under the label.
+ */
+export function turnEndWhy(turn: Pick<Turn, "status" | "error">): { tone: "failed" | "stopped" | "done"; label: string; detail: string | null } | null {
+  if (!turn.error) return null;
+  if (turn.status === "done") return turn.error === PASS_END ? { tone: "done", label: "Ended by the framework after pass", detail: null } : { tone: "done", label: "Note", detail: turn.error };
+  return turn.status === "failed" ? { tone: "failed", label: "Failed", detail: turn.error } : { tone: "stopped", label: "Stopped", detail: turn.error };
+}
+
+/** The head's banner on how a closed turn ended, when its row says why: a done turn's in the done colour, not as a failure. */
+function endBanner(turn: Pick<Turn, "status" | "error">): Raw | "" {
+  const why = turnEndWhy(turn);
+  if (!why) return "";
+  if (why.tone === "done") return html`<div class="banner ended">${why.label}${why.detail ? html`<span class="mono">${why.detail}</span>` : ""}</div>`;
+  return html`<div class="banner">${turn.status === "stopped" ? "Stopped" : "Why it ended that way"}<span class="mono">${turn.error}</span></div>`;
+}
+
 /** How a turn's rows are drawn inside a session (`turnTrace`). */
 interface InSession {
   /** The incoming events already shown by an earlier turn of the session (a retry shows them again). */
@@ -878,7 +896,8 @@ function turnTrace(ctx: PageContext, turn: Turn, transcript: Transcript | undefi
   if (turn.status === "running") rows.push(tr("", html`<p class="marker c-running">still running</p>`));
   else if (inSession) {
     // The divider already says how it ended; what went wrong is said here, where it happened.
-    if (turn.error) rows.push(tr(end, html`<p class="why c-${turn.status === "failed" ? "failed" : "stopped"}">${turn.status === "failed" ? "Failed" : "Stopped"}: ${excerpt(turn.error, 240)}</p>`));
+    const why = turnEndWhy(turn);
+    if (why) rows.push(tr(end, html`<p class="why c-${why.tone}">${why.label}${why.detail ? html`: ${excerpt(why.detail, 240)}` : ""}</p>`));
   } else rows.push(tr(end, html`<p class="marker"><span class="c-${turn.status}">ended ${turn.status}</span>${w !== null ? html`<span class="sep"></span>${secs(w)}` : ""}</p>`));
   return rows;
 }
@@ -998,7 +1017,7 @@ ${trigger ? html`<p class="trigger">Triggered by ${eventPreview(trigger.kind, tr
 ${place ? html`<p class="trigger context">In <a href="${href(`/segments/${place.id}`, f)}">the segment of ${when(turnById(ctx.db, place.id)?.startedAt, ctx.timeZone)}</a> (turn ${place.turnIds.indexOf(turn.id) + 1} of ${place.turnIds.length}), of <a href="${href(`/conversations/${place.conversation.id}`, f)}">${inSentence(conversationLabel(place.conversation))}</a></p>` : ""}
 <p class="facts">${facts.map((x, i) => html`${i ? html`<span class="sep"></span><wbr>` : ""}<span class="fact">${x}</span>`)}</p>
 ${waterfall ?? ""}
-${turn.error ? html`<div class="banner">${turn.status === "stopped" ? "Stopped" : "Why it ended that way"}<span class="mono">${turn.error}</span></div>` : ""}
+${endBanner(turn)}
 </div>`;
   const head = livePart("head", headRaw, true);
   const trace = tab === "conversation" ? turnPart(ctx, turn, transcript, steps, chat.kind === "group") : null;

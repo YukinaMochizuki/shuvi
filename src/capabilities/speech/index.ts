@@ -25,11 +25,11 @@ Whatever text you write is the message: each stretch of it goes out as one messa
 
 Anything you send with a tool is a message too: a reaction, a sticker, a file. They see it as it is, so don't describe it in words afterwards ("I sent you a sticker", "I reacted with ❤"). When it says all you meant, your reply is complete: write nothing after it.
 
-When nothing needs saying, or you've said it all, call \`pass\` once, with its reaction if you'd like to react too. It ends the turn: anything you write after it is not sent. To react to a particular message, use \`react\` with the #number shown before it.
+When nothing needs saying, or you've said it all, call \`pass\` once, with its reaction if you'd like to react too. It ends the turn: anything you write after it is not sent. Once its result comes back, end your response with a single "." and nothing else (only then, never before calling it). To react to a particular message, use \`react\` with the #number shown before it.
 
 To answer a particular message, send yours as a reply to it: \`say\` with \`reply_to\` set to its #number. When several messages each need their own answer, send one \`say\` per answer, each replying to the message it answers, then call \`pass\`. Prefer that. Only when your final answer, the text you just write, happens to answer one particular message, call \`reply_to\` with its #number first, then write it: calling a tool sends whatever you wrote before it, so call \`reply_to\` before writing, never after.
 
-When you stop after sending something with a tool, you may be told "[Your previous response had no visible output. Please continue and produce a user-visible response.]". It counts only text, not what your tools sent, so when you have already said what you meant it is wrong: call \`pass\` and add nothing.
+When you stop after sending something with a tool, you may be told "[Your previous response had no visible output. Please continue and produce a user-visible response.]". It counts only text, not what your tools sent, so when you have already said what you meant it is wrong: call \`pass\` if you haven't yet, and once you have, answer with a single "." and nothing else (it is not sent). Never call \`pass\` twice.
 
 Write the way a person chats on Telegram, not like a document. No headings or tables, and a list only when the thing really is a list. Keep paragraphs short; how to space them is up to your rules. A line break is a real line break, never a literal \`\\n\`. Light markdown (bold, inline code, links) is fine and gets converted for Telegram; don't write HTML.
 
@@ -100,8 +100,12 @@ export const speech = defineCapability<true>({
       description: "End this turn without saying anything more: when nothing needs saying, or what you sent already said it. Call it once; to react to the latest message as well, give `reaction`. Nothing you write after this is sent.",
       inputSchema: { reaction: z.string().optional().describe("An emoji to react with (optional)") },
       async handler({ reaction }) {
-        // A second pass (the turn already ended) changes nothing: no second reaction.
-        if (s.passed) return ok("This turn has already ended; write nothing more.");
+        // A second pass (the turn already ended) changes nothing, no second reaction, and ends the run from the framework
+        // (agent/turn.ts `endRun`): a model that keeps passing would otherwise loop.
+        if (s.passed) {
+          s.endRun?.("`pass` was called again after the turn had passed");
+          return ok('This turn has already ended. End your response with a single "." and nothing else.');
+        }
         if (reaction) {
           const e = normalizeReaction(reaction);
           if (!e) return err(`Telegram does not accept "${reaction}" as a reaction. Allowed: ${emojiList}`);
@@ -109,7 +113,7 @@ export const speech = defineCapability<true>({
           if (last) queueReaction(db, s, last.seq, e);
         }
         s.passed = true;
-        return ok("OK. This turn ends here; write nothing more.");
+        return ok('OK. This turn ends here: end your response now with a single "." and nothing else (it is not sent). Call no more tools.');
       },
     };
     return [{ serverName: "shuvi", tools: [say, replyTo, react, pass] as ToolDef[] }];

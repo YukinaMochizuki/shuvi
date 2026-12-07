@@ -89,6 +89,25 @@ let afterTurnDelete = "";
 /** Section 10: each request of the progress turns, by turn, as the messages JSON; and any sign of Claude Code's own reminder. */
 const progressRequests: Record<string, string[]> = { silent: [], sayFirst: [] };
 let cliReminder = "";
+/**
+ * Section 11: the pass scenario running now (the test sets it before the message), the requests it made, and whether
+ * Claude Code's "no visible output" re-prompt reached the model in it.
+ */
+type PassScenario = "twice" | "silent" | "dot";
+let passScenario = null as PassScenario | null;
+const passRequests: Record<PassScenario, number> = { twice: 0, silent: 0, dot: 0 };
+const passNudged: Record<PassScenario, boolean> = { twice: false, silent: false, dot: false };
+/** When each of its requests came, and the conversation its first request carried (what the turn resumed). */
+const passTimes: Record<PassScenario, number[]> = { twice: [], silent: [], dot: [] };
+const passOpening: Partial<Record<PassScenario, string>> = {};
+/**
+ * From the request after the first pass on, the fake answers in MODEL_MS, as a model takes at least that long. On a
+ * cold runner the SDK kills the CLI GRACE_MS after the abort (its close: stdin ended, SIGTERM 2 s later), and the CLI
+ * keeps calling the model until then, so at most GRACE_MS / MODEL_MS + 1 requests can start after the second pass.
+ */
+const MODEL_MS = 500;
+const GRACE_MS = 2000;
+const MAX_AFTER_BACKSTOP = GRACE_MS / MODEL_MS + 1;
 /** The text of the turn's input: the last user message with a text block of its own (not inside a tool_result). */
 function turnInput(messages: Msg[] | undefined): string {
   const m = [...(messages ?? [])].reverse().find((x) => x.role === "user" && (typeof x.content === "string" || x.content.some((b) => b.type === "text")));
@@ -109,6 +128,26 @@ const anthropic = Bun.serve({
     // Claude Code's silent-turn reminder, in any request of the run: its default words, or a `system` message.
     const all = JSON.stringify(body.messages ?? []);
     if (!cliReminder && (all.includes("hasn't heard from you") || (body.messages ?? []).some((m) => m.role === "system"))) cliReminder = all.slice(-600);
+    // Section 11: say, pass (with a reaction), then (a) pass again and again, (b) end with nothing, (c) write ".".
+    if (passScenario) {
+      const sc = passScenario;
+      const n = ++passRequests[sc];
+      passTimes[sc].push(Date.now());
+      if (n === 1) passOpening[sc] = all;
+      if (n >= 3) await Bun.sleep(MODEL_MS);
+      const lastUser = JSON.stringify(body.messages?.at(-1) ?? "");
+      const tool = (name: string, input: unknown) => stream(`msg_${modelRequests}`, [{ type: "tool_use", id: `toolu_pass_${sc}_${n}`, name, input }], "tool_use");
+      if (lastUser.includes("no visible output")) {
+        passNudged[sc] = true;
+        // What the old prompt asked for: pass again. The framework's backstop must end that.
+        return tool("mcp__shuvi__pass", {});
+      }
+      if (n === 1) return tool("mcp__shuvi__say", { text: `Sending it now (${sc})` });
+      if (n === 2) return tool("mcp__shuvi__pass", { reaction: "👍" });
+      if (sc === "twice") return tool("mcp__shuvi__pass", {}); // a model that keeps passing
+      if (sc === "silent") return stream(`msg_${modelRequests}`, [], "end_turn");
+      return stream(`msg_${modelRequests}`, [{ type: "text", text: "." }], "end_turn");
+    }
     // Section 10: a silent turn of 7 calls; a turn that says first, then 6 calls.
     const input = turnInput(body.messages);
     const progressTurn = input.includes("progress check: silent") ? "silent" : input.includes("progress check: say first") ? "sayFirst" : null;
@@ -475,6 +514,77 @@ check(texts().includes("Looking now."), "its say went out");
 const sayAt = remindedCalls(progressRequests.sayFirst!);
 check(JSON.stringify(sayAt) === "[6]", `a turn that says first is reminded only 5 calls later, at its 6th (${JSON.stringify(sayAt)})`);
 check(!cliReminder, `no request of the run carries Claude Code's own silent-turn reminder, though forced on in the server's environment${cliReminder ? `: ${cliReminder}` : ""}`);
+
+// ---- 11. a turn that passes ends there: pass twice, pass then silence, pass then "." ---------------------------------
+const passCases: Array<[PassScenario, string]> = [
+  ["twice", "(a) the model passes, then passes again (and would go on)"],
+  ["silent", "(b) the model passes, then ends with no text"],
+  ["dot", '(c) the model passes, then writes "."'],
+];
+let update = 20;
+for (const [sc, what] of passCases) {
+  await until("the previous turn to close", lastTurnClosed, 30_000);
+  log(`    ${what}`);
+  const turnsBefore = (db.$client.query("select count(*) as n from turns").get() as { n: number }).n;
+  const textsBefore = texts().length;
+  const reactionsBefore = tg.sent("setMessageReaction").length;
+  passScenario = sc;
+  tg.updates.push(dmUpdate(update++, `pass check: ${sc}`));
+  await until(`the ${sc} turn to start`, () => (db.$client.query("select count(*) as n from turns").get() as { n: number }).n > turnsBefore);
+  await until(`the ${sc} turn to close`, lastTurnClosed, 30_000);
+  const requestsAtClose = passRequests[sc];
+  await Bun.sleep(2500); // room for a retry, a late message or another request to show up
+  passScenario = null;
+  const turnRows = db.$client.query("select id, status, error, to_seq as toSeq from turns where id > (select max(id) from turns) - 5 order by id").all() as { id: number; status: string; error: string | null; toSeq: number }[];
+  const after = (db.$client.query("select count(*) as n from turns").get() as { n: number }).n;
+  const row = turnRows.at(-1)!;
+  // Ended by the framework (twice, silent): marked so on the row; ended by the model (dot): no mark.
+  const mark = sc === "dot" ? null : "done: the framework ended the run after pass";
+  check(after === turnsBefore + 1 && row.status === "done" && row.error === mark, `${sc}: one turn, done, not retried (${row.status}${row.error ? `: ${row.error}` : ""}, ${after - turnsBefore} turn(s))`);
+  const cursor = (db.$client.query("select cursor_seq as c from chats").get() as { c: number }).c;
+  check(cursor === row.toSeq, `${sc}: the cursor reached the turn's to_seq (${cursor} / ${row.toSeq})`);
+  const newTexts = texts().slice(textsBefore);
+  check(newTexts.join("|") === `Sending it now (${sc})`, `${sc}: only the say before pass went out (${newTexts.join("|")})`);
+  const newReactions = tg.sent("setMessageReaction").slice(reactionsBefore);
+  check(newReactions.length === 1 && JSON.stringify(newReactions[0]!.reaction) === JSON.stringify([{ type: "emoji", emoji: "👍" }]), `${sc}: and pass's one reaction (${newReactions.length})`);
+  check(passRequests[sc] === requestsAtClose, `${sc}: the model was not called again after the turn closed (${passRequests[sc]} request(s))`);
+  log(`    ${sc}: ${passRequests[sc]} model request(s); Claude Code's "no visible output" re-prompt ${passNudged[sc] ? "DID" : "did not"} reach the model`);
+  // The framework's end, after the second pass (its note). e2e-fake runs cold (no warm runners): the SDK closes the
+  // CLI's input at the abort and kills it GRACE_MS later, and the CLI keeps calling the model meanwhile; none of
+  // those calls' tools reaches shuvi (MCP is closed), so only the two passes are recorded. Accepted for now: closing
+  // that window is an agent-runtime follow-up (interrupt the cold CLI before aborting it).
+  const ended = db.$client.query("select ended_at as e from turns where id = ?").get(row.id) as { e: string };
+  const endNote = db.$client.query("select at from turn_steps where turn_id = ? and kind = 'note' and text like '%framework ended the run%'").get(row.id) as { at: string } | null;
+  const passCalls = (db.$client.query("select count(*) as n from turn_steps where turn_id = ? and kind = 'tool' and name = 'pass'").get(row.id) as { n: number }).n;
+  if (sc === "dot") {
+    // (c) The model's own stop: say, pass, ".": three requests, no re-prompt, no framework end.
+    check(!passNudged[sc] && !endNote && passRequests[sc] === 3, `dot: a "." after pass ends the turn on the model's own stop, with no re-prompt (${passRequests[sc]} requests)`);
+  } else {
+    // (b) A silent end after pass DOES draw Claude Code's "no visible output" re-prompt (its thinking-only nudge);
+    // the fake answers it with pass, as the old prompt asked, and that second pass is the backstop.
+    if (sc === "silent") check(passNudged[sc], "silent: Claude Code re-prompted the silent end, and the model's answer to it (pass) reached the backstop");
+    const at = Date.parse(endNote?.at ?? "");
+    const later = passTimes[sc].filter((t) => t > at);
+    const lastAfter = later.length ? later.at(-1)! - at : 0;
+    log(`    ${sc}: the run ended ${Date.parse(ended.e) - at} ms after the second pass; ${later.length} request(s) started after it (the last ${lastAfter} ms after), ${passCalls} pass call(s) reached shuvi`);
+    check(!!endNote && passCalls === 2, `${sc}: the second pass ended the run from the framework (${passCalls} pass calls reached shuvi)`);
+    check(Date.parse(ended.e) - at < GRACE_MS + 1000, `${sc}: the turn closed within the SDK's ${GRACE_MS} ms grace (+1 s) of the second pass`);
+    check(later.length <= MAX_AFTER_BACKSTOP && lastAfter < GRACE_MS + 1000, `${sc}: at most ${MAX_AFTER_BACKSTOP} requests started after it, all within the grace (${later.length}), no loop`);
+  }
+  // What the next turn resumed after a cold backstop: the conversation keeps the CLI's calls from the grace window.
+  const prev = passCases[passCases.findIndex(([c]) => c === sc) - 1]?.[0];
+  if (prev && prev !== "dot") {
+    const opening = passOpening[sc] ?? "";
+    const since = opening.slice(opening.lastIndexOf(`Sending it now (${prev})`));
+    const passes = since.split('"name":"mcp__shuvi__pass"').length - 1;
+    log(`    ${sc} resumed after ${prev}'s backstop: ${passes} pass call(s) of ${prev} in its conversation; ${/interrupted/i.test(since) ? "an interrupt marker" : "no interrupt marker"}`);
+    // 2 of ours, plus at most what the grace allowed (agent-runtime follow-up: interrupt the cold CLI first).
+    check(passes >= 2 && passes <= 2 + MAX_AFTER_BACKSTOP, `${sc}: the conversation it resumed holds ${prev}'s passes, at most ${2 + MAX_AFTER_BACKSTOP} (${passes})`);
+    check(since.includes("the framework ended it"), `${sc}: and its input says the framework ended the previous turn`);
+  }
+  const pendingRows = (db.$client.query("select count(*) as n from chat_events where turn_id = ? and status = 'pending'").get(row.id) as { n: number }).n;
+  check(pendingRows === 0, `${sc}: nothing of the turn is left waiting to be sent`);
+}
 
 log("PASS");
 cleanup();

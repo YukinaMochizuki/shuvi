@@ -12,6 +12,9 @@
  *      the first on a CLI that resumed the conversation.
  *   2b. A warm turn whose model call fails (the fake API answers 400 once) closes as `failed`, says nothing, raises
  *      the owner's alert, and is retried on the same input after the backoff, as a cold turn is.
+ *   2c. A warm turn that passes, then passes again (a model that would go on passing): the second pass ends the run
+ *      from the framework, an interrupt of the CLI's turn; the turn closes as `done`, not retried, with only what
+ *      it sent before pass; the runner stays warm on the same CLI, and its next turn runs on it.
  *   3. `/stop` mid-turn: the turn closes as stopped, and its runner exits instead of staying warm.
  *   4. SIGKILL of the server while a runner is idle: the next server (same code) adopts it, and the next turn is
  *      handed to it.
@@ -61,6 +64,19 @@ function reply(id: string, text: string): Response {
   out += ev("message_stop", {});
   return new Response(out, { headers: { "content-type": "text/event-stream" } });
 }
+function toolUse(id: string, name: string, input: unknown): Response {
+  let out = ev("message_start", { message: { id, type: "message", role: "assistant", model: "claude-fake", content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 30, output_tokens: 1 } } });
+  out += ev("content_block_start", { index: 0, content_block: { type: "tool_use", id: `toolu_${id}`, name, input: {} } });
+  out += ev("content_block_delta", { index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify(input) } });
+  out += ev("content_block_stop", { index: 0 });
+  out += ev("message_delta", { delta: { stop_reason: "tool_use", stop_sequence: null }, usage: { output_tokens: 9 } });
+  out += ev("message_stop", {});
+  return new Response(out, { headers: { "content-type": "text/event-stream" } });
+}
+/** Section 2c: the requests of the passing turn, and the whole conversation of the request after it. */
+let passRequests = 0;
+let passing = false;
+let afterPass = "";
 /** Every model request of a turn (it offers `say`): its system prompt and its last message. */
 const requests: { system: string; latest: string }[] = [];
 let slowStarted = false;
@@ -81,6 +97,14 @@ const anthropic = Bun.serve({
     const latest = JSON.stringify(body.messages?.at(-1) ?? "").split("(New messages:)").at(-1)!;
     requests.push({ system: JSON.stringify(body.system ?? ""), latest });
     const n = requests.length;
+    // Section 2c: say, pass with a reaction, then pass for as long as it is asked.
+    if (passing) {
+      passRequests++;
+      if (passRequests === 1) return toolUse(`p${n}`, "mcp__shuvi__say", { text: "Sending it now." });
+      if (passRequests === 2) return toolUse(`p${n}`, "mcp__shuvi__pass", { reaction: "👍" });
+      return toolUse(`p${n}`, "mcp__shuvi__pass", {});
+    }
+    if (latest.includes("after the pass")) afterPass = JSON.stringify(body.messages ?? []);
     if (latest.includes("a slow one, stop me")) {
       slowStarted = true;
       await Bun.sleep(30_000); // only ever cut short by /stop
@@ -249,6 +273,44 @@ const fromOf = (id: number) => q<{ f: number }>("select from_seq as f from turns
 check(retried.id > failed.id && fromOf(retried.id) === fromOf(failed.id), "the same input was answered again");
 check(JSON.stringify(texts().slice(beforeFail)) === JSON.stringify(["Recovered."]), `the failed turn said nothing (${texts().slice(beforeFail).join("|")})`);
 log(`    (${failedRequests} request(s) refused; the retry ran ${retried.pid === runner ? "in the same warm runner" : `in a new runner (${retried.pid})`})`);
+await until("a runner to wait again", () => !!warmRow(), 10_000);
+
+// ---- 2c. pass, then pass again, on the warm runner: done, and the runner stays on the same CLI -----------------
+const passRunner = warmRow()!.pid;
+const passClis = cliPids(passRunner);
+const beforePass = { texts: texts().length, reactions: tg.sent("setMessageReaction").length, turns: q<{ n: number }>("select count(*) as n from turns").n };
+passing = true;
+tg.updates.push(dmUpdate(++update, "play me the song, then pass"));
+await until("the passing turn to start", () => q<{ n: number }>("select count(*) as n from turns").n > beforePass.turns);
+await until("the passing turn to close", () => lastTurn().status !== "running", 30_000);
+const passed = lastTurn();
+const requestsAtClose = passRequests;
+await Bun.sleep(2500); // room for a retry, a late message or another request
+passing = false;
+const passRow = q<{ status: string; error: string | null; to_seq: number; ended_at: string }>("select status, error, to_seq, ended_at from turns where id = ?", passed.id);
+const endNote = q<{ at: string } | null>("select at from turn_steps where turn_id = ? and kind = 'note' and text like '%framework ended the run%'", passed.id);
+const passCalls = q<{ n: number }>("select count(*) as n from turn_steps where turn_id = ? and kind = 'tool' and name = 'pass'", passed.id).n;
+check(passed.pid === passRunner && !!marks(passed).handed, "the passing turn ran in the warm runner");
+check(passRow.status === "done" && passRow.error === "done: the framework ended the run after pass" && q<{ n: number }>("select count(*) as n from turns").n === beforePass.turns + 1, `it closed as done, marked as ended by the framework, and was not retried (${passRow.status}${passRow.error ? `: ${passRow.error}` : ""})`);
+check(q<{ c: number }>("select cursor_seq as c from chats where id = 1").c === passRow.to_seq, "the cursor reached its to_seq");
+check(!!endNote && passCalls === 2, `the second pass ended the run from the framework (${passCalls} pass calls reached shuvi)`);
+log(`    the run ended ${Date.parse(passRow.ended_at) - Date.parse(endNote!.at)} ms after the second pass; ${passRequests} model request(s) in the turn, ${passRequests - requestsAtClose} after it closed`);
+check(passRequests === requestsAtClose, "the model was not called again after it closed");
+// Warm: the abort is an interrupt of the CLI's turn, effective at once. Requests: say, pass, the second pass; at most
+// one more may already be in flight when the interrupt lands, and none after.
+check(passRequests <= 4, `no request after the second pass but at most one in flight (${passRequests} requests: say, pass, pass${passRequests > 3 ? ", +1" : ""})`);
+check(JSON.stringify(texts().slice(beforePass.texts)) === JSON.stringify(["Sending it now."]), `only the say before pass went out (${texts().slice(beforePass.texts).join("|")})`);
+const passReactions = tg.sent("setMessageReaction").slice(beforePass.reactions);
+check(passReactions.length === 1 && JSON.stringify(passReactions[0]!.reaction) === JSON.stringify([{ type: "emoji", emoji: "👍" }]), "and pass's one reaction");
+await until("the runner to wait again after the passing turn", () => warmRow()?.pid === passRunner, 10_000);
+check(JSON.stringify(cliPids(passRunner)) === JSON.stringify(passClis), "it stayed warm, on the same CLI");
+const afterPassTurn = await say("please say nine, after the pass", "Reply nine.");
+check(afterPassTurn.pid === passRunner && !!marks(afterPassTurn).handed && !marks(afterPassTurn).cli, "the next turn was handed to it and ran on that CLI");
+const tail = afterPass.slice(afterPass.lastIndexOf("Sending it now."));
+const interrupted = /\[Request interrupted by user\]/.exec(tail);
+const noteAt = tail.indexOf("the framework ended it");
+check(!!interrupted, "the next turn's conversation shows the passing turn as interrupted by the user (Claude Code's marker)");
+check(noteAt > interrupted!.index && tail.indexOf("please say nine") > noteAt, "and its input, after that marker, says first that it was the framework (PASS_END_NOTE)");
 await until("a runner to wait again", () => !!warmRow(), 10_000);
 const current = warmRow()!.pid;
 const currentClis = cliPids(current);

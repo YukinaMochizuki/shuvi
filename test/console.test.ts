@@ -13,7 +13,8 @@ import { ensureChat, recordInbound } from "../src/store/events.ts";
 import { ALICE, buildConsoleFixture, FIXTURE_GROUP, type ConsoleFixture } from "./console-fixture.ts";
 import { memDb, OWNER } from "./helpers.ts";
 import { chatGrouping } from "../src/console/sessions.ts";
-import { turnModels } from "../src/console/pages.ts";
+import { turnEndWhy, turnModels } from "../src/console/pages.ts";
+import { DRAIN_STOP, PASS_END } from "../src/store/turns.ts";
 import { addModel, addProvider } from "../src/store/models.ts";
 import { setTranscriptModel } from "../src/store/transcripts.ts";
 
@@ -359,6 +360,27 @@ describe("pages, against fixture data", () => {
     const passed = await page(`/turns/${x.turns.passed}`);
     expect(passed).toContain('class="word c-refused">refused');
     expect(passed).toContain("already passed");
+  });
+
+  test("a done turn the framework ended after pass reads as a normal end, not as stopped or failed", async () => {
+    const x = await buildConsoleFixture(); // its own: this marks a turn's row
+    x.db.$client.run("update turns set error = ? where id = ?", [PASS_END, x.turns.passed]);
+    const one = await page(`/turns/${x.turns.passed}`, x);
+    expect(one).toContain('<div class="banner ended">Ended by the framework after pass</div>');
+    expect(one).not.toContain("Why it ended that way");
+    expect(one).not.toContain("Stopped");
+    expect(one).toContain("ended done");
+    // Inside its segment: the row says how it ended, in the done colour.
+    const seg = await page(`/segments/${x.turns.done}`, x);
+    expect(seg).toContain('<p class="why c-done">Ended by the framework after pass</p>');
+    expect(seg).not.toContain("Stopped: done");
+    // Any other note on a done turn is a note, not a stop; failed and stopped keep their words.
+    expect(turnEndWhy({ status: "done", error: "something else" })).toEqual({ tone: "done", label: "Note", detail: "something else" });
+    expect(turnEndWhy({ status: "stopped", error: DRAIN_STOP })).toEqual({ tone: "stopped", label: "Stopped", detail: DRAIN_STOP });
+    expect(turnEndWhy({ status: "failed", error: "API error" })).toEqual({ tone: "failed", label: "Failed", detail: "API error" });
+    expect(turnEndWhy({ status: "done", error: null })).toBeNull();
+    // The control bot's summary of it says Note, not Error.
+    expect(turnSummary(x.db, x.turns.passed, "Asia/Taipei")).toContain(`Note: ${PASS_END}.`);
   });
 
   test("at scale: eleven tool calls, long results folded with their size, an error, a group refusal", async () => {

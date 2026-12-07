@@ -39,6 +39,12 @@ export const WALL_CLOCK_STOP = "stopped: ran past the wall-clock limit";
  * tell the model that this is a retry (agent/turn.ts `retryNote`).
  */
 export const DRAIN_STOP = "stopped: the server shut down at the drain deadline";
+/**
+ * Recorded on a DONE turn whose run the framework ended after `pass` (agent/turn.ts, "a second `pass` ends the
+ * run"): not a failure. The next turn in the same conversation reads it to tell the model that the interruption it
+ * may see there was the framework's, not the owner's (agent/turn.ts `isAfterPassEnd`).
+ */
+export const PASS_END = "done: the framework ended the run after pass";
 /** The wait before retrying after the first failure; it doubles with each further one. */
 export const RETRY_BASE_MS = 5_000;
 

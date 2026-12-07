@@ -93,7 +93,10 @@ describe("the turn transcript", () => {
     const turn = claimTurn(db, ownerChatId(db))!;
     const home = mkdtempSync(join(tmpdir(), "shuvi-home-"));
     await runTurn({ db, turnId: turn.id, home, timeZone: "UTC", capabilities: enabledCapabilities(CAPS), makeAdapter: (b) => new ScriptedAdapter(b, [{ tool: "pass" }, { tool: "say", args: { text: "no" } }, { token: "nor this" }]) });
-    const steps = stepsOf(db, turn.id);
+    // The refused call also ends the run (agent/turn.ts): a note says so, beside the calls.
+    const all = stepsOf(db, turn.id);
+    expect(all.filter((s) => s.kind === "note").map((s) => s.text)).toEqual(["`say` was called after the turn had passed; the framework ended the run."]);
+    const steps = all.filter((s) => s.kind !== "note");
     expect(steps.map((s) => [s.kind, s.name, s.status])).toEqual([
       ["tool", "pass", "ok"],
       ["tool", "say", "refused"],
