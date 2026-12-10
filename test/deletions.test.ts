@@ -65,7 +65,7 @@ function setup(dataDir = "/nonexistent") {
   markSent(db, s, 503);
   addStep(db, turn.id, 2, { kind: "tool", name: "search_notes", args: JSON.stringify({ text: "mango too, by say" }), callId: "call-search", status: "ok", result: "none" });
   finishTurn(db, turn.id, { status: "done" });
-  recordInbound(db, { chatId: chat, kind: "message", payload: { from: { id: OWNER, name: "Owner" }, text: "why pineapple?", replyTo: { tgMessageId: 502, fromName: "shuvi", fromId: 9, text: "pineapple noted, long reply" } }, tgUpdateId: 900, tgMessageId: 900 });
+  recordInbound(db, { chatId: chat, kind: "message", payload: { from: { id: OWNER, name: "Owner" }, text: "why pineapple?", replyTo: { tgMessageId: 502, fromName: "shuvi", fromId: 9, text: "pineapple noted, long reply", quote: "long reply" } }, tgUpdateId: 900, tgMessageId: 900 });
   const c = lastSeq(db);
   const d = ownerSays(db, "unrelated words");
   const turn2 = claimTurn(db, chat)!;
@@ -128,6 +128,7 @@ describe("deleting messages (store/deletions.ts)", () => {
     expect(input).not.toContain("media/photo-a");
     expect(input).not.toContain(`[#${a} `);
     expect(input).toContain("↳ replying to shuvi: a message");
+    expect(input).not.toContain("quoting");
     const step = db.$client.query("select text from turn_steps where turn_id = ? and kind = 'append'").get(turn2) as { text: string };
     expect(step.text).toContain("↳ replying to shuvi: a message");
     expect(step.text).not.toContain("long reply");
@@ -331,6 +332,20 @@ describe("deletes in a row, and undo once the chat has moved on", () => {
     expect(db.$client.query("select count(*) as n from deletions").get()).toEqual({ n: 1 });
     expect(undoDeletion(db, first.id, T0 + 4000 + DELETE_UNDO_MS - 1)).toEqual({ ok: true, count: 2, turns: 0 });
     expect(dump(db)).toEqual(before);
+  });
+
+  test("a reply whose payload changed since the delete gets its words back on undo: the text and the part it quoted", () => {
+    const { db, b, c } = setup();
+    const r = deleteMessages(db, [b], T0);
+    if (!r.ok) throw new Error(r.refused);
+    // Its record rewritten in place meanwhile (as store/media.ts does when a file arrives).
+    const now = getEvent(db, c)!.payload as Record<string, unknown>;
+    db.$client.query("update chat_events set payload = ? where seq = ?").run(JSON.stringify({ ...now, caption: "changed since" }), c);
+    expect(undoDeletion(db, r.id, T0 + 1000)).toMatchObject({ ok: true });
+    expect(getEvent(db, c)!.payload).toMatchObject({
+      caption: "changed since",
+      replyTo: { tgMessageId: 502, fromName: "shuvi", fromId: 9, text: "pineapple noted, long reply", quote: "long reply" },
+    });
   });
 
   test("B1: what is quoted, then the reply: undone, both back byte for byte; purged, the quote is nowhere", () => {

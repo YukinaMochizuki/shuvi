@@ -24,8 +24,18 @@ export interface Speaker {
 export interface MessagePayload {
   from: Speaker;
   text: string;
-  /** The message replied to, as Telegram gave it (it may predate anything recorded here). `fromId`: its sender's user id. */
-  replyTo?: { tgMessageId: number; fromName?: string; fromId?: number; text?: string };
+  /**
+   * The message replied to, IN THIS CHAT, as Telegram gave it (it may predate anything recorded here). `fromId`: its
+   * sender's user id. `text`: its words (cut short); `quote`: the part of them the sender picked to quote, when they did.
+   */
+  replyTo?: { tgMessageId: number; fromName?: string; fromId?: number; text?: string; quote?: string };
+  /**
+   * A reply to a message in ANOTHER chat: Telegram's `external_reply` (one into another topic of this same forum is
+   * a `replyTo`). Never a message of this chat, so nothing that follows `replyTo` (triggers, deletions) looks at it. `fromName`: who
+   * wrote it; `chatTitle`: where (Telegram names it only for a supergroup or a channel); `text`: the part the
+   * sender quoted (`quote`), the only words of it Telegram gives; `media`: what else it was ("photo").
+   */
+  externalReply?: { fromName?: string; chatTitle?: string; text?: string; media?: string };
   /** Who the message names: @usernames (lower case, without the @) and text mentions (user ids). */
   mentions?: { usernames: string[]; userIds: number[] };
   /** True when `text` stands in for content this slice cannot read yet (a sticker, a photo). */

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { MessagePayload } from "../../store/events.ts";
 
 /**
  * Which links of a message a prewarm reads ahead of time, and the key a link is known by.
@@ -49,8 +50,16 @@ export function linksIn(text: string): string[] {
 export type PrewarmEndpoint = "read" | "probe";
 
 /**
- * The links a prewarm reads, from `texts` in order (the message's own text, then the text it replies to): every
- * http(s) link, the first occurrence of each (by `urlKey`) kept, at most `MAX_PREWARM_LINKS` in all.
+ * The texts of a message a link is read from, in order: what the sender wrote, the part of a message they quoted,
+ * the message they reply to here, the words they quoted from another chat (`externalReply`).
+ */
+export function linkTexts(p: MessagePayload): (string | undefined)[] {
+  return [p.text, p.replyTo?.quote, p.replyTo?.text, p.externalReply?.text];
+}
+
+/**
+ * The links a prewarm reads, from `texts` in order (`linkTexts`: the message's own text, then what it quotes and
+ * replies to): every http(s) link, the first occurrence of each (by `urlKey`) kept, at most `MAX_PREWARM_LINKS` in all.
  */
 export function prewarmLinks(texts: readonly (string | null | undefined)[]): { url: string; host: string; endpoint: "read" }[] {
   const out: { url: string; host: string; endpoint: "read" }[] = [];

@@ -160,6 +160,15 @@ describe("qualification", () => {
     expect(qualifies(msg(1, "what is this?", { text: "no link here" }))).toBeNull();
   });
 
+  test("a quote's links count: the part quoted of a long message, and words quoted from another chat", () => {
+    const withQuote = msg(1, "this one?", { text: "x".repeat(200) });
+    (withQuote.payload as { replyTo: { quote?: string } }).replyTo.quote = `the part past the cut ${LONG_PAGE}`;
+    expect(qualifies(withQuote)?.map((l) => l.url)).toEqual([LONG_PAGE]);
+    const external = msg(2, "@shuvi_test_bot true?");
+    (external.payload as Record<string, unknown>).externalReply = { fromName: "Carol", chatTitle: "Elsewhere", text: `see ${X_POST}` };
+    expect(qualifies(external)?.map((l) => l.url)).toEqual([X_POST]);
+  });
+
   test("only messages", () => {
     expect(qualifies({ ...msg(1, X_POST), kind: "external" } as ChatEvent)).toBeNull();
   });
