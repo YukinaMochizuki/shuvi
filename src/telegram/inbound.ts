@@ -1,4 +1,4 @@
-import type { Message, MessageEntity, Sticker, Update } from "grammy/types";
+import type { Message, MessageEntity, MessageOrigin, Sticker, Update } from "grammy/types";
 import { defaultPolicy, filesCopiedFrom, listsGroup, type Policy } from "../policy/policy.ts";
 import { MAIN_COMMANDS } from "../server/commands.ts";
 import type { CommandPayload, MessageAttachment, MessageMedia, MessagePayload, Speaker } from "../store/events.ts";
@@ -56,8 +56,11 @@ export function mentionsOf(m: Message): { usernames: string[]; userIds: number[]
   return usernames.length || userIds.length ? { usernames: [...new Set(usernames)], userIds: [...new Set(userIds)] } : undefined;
 }
 
+/** What a stand-in reads: a message's content, or an external reply's (the same fields, `ExternalReplyInfo`). */
+type Content = Pick<Message, "sticker" | "photo" | "animation" | "video" | "video_note" | "voice" | "audio" | "document" | "location" | "contact" | "poll">;
+
 /** A one-line stand-in for content without text. */
-function placeholder(m: Message): string | null {
+function placeholder(m: Content): string | null {
   if (m.sticker) return `[sticker${m.sticker.emoji ? `: ${m.sticker.emoji}` : ""}${m.sticker.set_name ? `, ${m.sticker.set_name}` : ""}]`;
   if (m.photo) return "[photo]";
   if (m.animation) return "[GIF]";
@@ -132,19 +135,45 @@ export function attachmentOf(m: Message): MessageAttachment | undefined {
   return undefined;
 }
 
-function forwardedFrom(m: Message): string | undefined {
-  const o = m.forward_origin;
-  if (!o) return undefined;
+/** Who wrote a message Telegram describes by its origin (a forward's, an external reply's). */
+function originName(o: MessageOrigin): string {
   switch (o.type) {
     case "user":
-      return [o.sender_user.first_name, o.sender_user.last_name].filter(Boolean).join(" ");
+      return [o.sender_user.first_name, o.sender_user.last_name].filter(Boolean).join(" ") || o.sender_user.username || String(o.sender_user.id);
     case "hidden_user":
       return o.sender_user_name;
     case "chat":
       return o.sender_chat.title ?? "a group";
     case "channel":
-      return o.chat.title ?? "a channel";
+      return `${o.chat.title ?? "a channel"}${o.author_signature ? ` (${o.author_signature})` : ""}`;
   }
+}
+
+function forwardedFrom(m: Message): string | undefined {
+  return m.forward_origin ? originName(m.forward_origin) : undefined;
+}
+
+/** The most of a quote kept: Telegram's own limit on what a quote may hold. */
+export const QUOTE_MAX = 1024;
+
+/** The part of the replied-to message the sender picked to quote, if they did. */
+function quoteOf(m: Message): string | undefined {
+  return m.quote?.text ? m.quote.text.slice(0, QUOTE_MAX) : undefined;
+}
+
+/**
+ * A reply to a message in another chat (another topic of this forum is `replyTo`, see `classify`): Telegram gives who wrote it (`origin`),
+ * the chat it is in (only for a supergroup or a channel; a channel's post names it in its origin too), what it
+ * carries besides text, and its words only as far as the sender quoted them (`quote`): ExternalReplyInfo has no text.
+ */
+function externalReplyOf(m: Message): MessagePayload["externalReply"] {
+  const x = m.external_reply;
+  if (!x) return undefined;
+  const o = x.origin;
+  const chatTitle = x.chat?.title ?? (o.type === "channel" ? o.chat.title : o.type === "chat" ? o.sender_chat.title : undefined);
+  const text = quoteOf(m);
+  const media = placeholder(x);
+  return { fromName: originName(o), ...(chatTitle ? { chatTitle } : {}), ...(text ? { text } : {}), ...(media ? { media } : {}) };
 }
 
 export function classify(update: Update, ownerId: number, botUsername?: string, policy: Policy = defaultPolicy()): Classified {
@@ -193,6 +222,23 @@ export function classify(update: Update, ownerId: number, botUsername?: string, 
       ...(r.from ? { fromName: speaker(r).name, fromId: r.from.id } : {}),
       ...(r.text || r.caption ? { text: (r.text ?? r.caption ?? "").slice(0, 200) } : {}),
     };
+    const quote = quoteOf(m);
+    if (quote) payload.replyTo.quote = quote;
+  }
+  // Telegram's `external_reply` is a reply to another chat OR to another topic of this forum. The latter is a message
+  // of this chat, so it is a `replyTo` like any other (it wakes her when it is hers; a deletion scrubs its quote).
+  // Only one of the two is ever kept: the same `quote` never shows twice.
+  const x = m.external_reply;
+  if (x && !payload.replyTo && x.chat?.id === m.chat.id && x.message_id) {
+    const quote = quoteOf(m);
+    payload.replyTo = {
+      tgMessageId: x.message_id,
+      ...(x.origin.type === "user" ? { fromName: originName(x.origin), fromId: x.origin.sender_user.id } : { fromName: originName(x.origin) }),
+      ...(quote ? { quote } : {}),
+    };
+  } else if (x && !payload.replyTo) {
+    const external = externalReplyOf(m);
+    if (external) payload.externalReply = external;
   }
   return { kind: "message", chat, tgMessageId: m.message_id, payload };
 }

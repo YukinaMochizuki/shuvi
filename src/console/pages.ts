@@ -419,7 +419,13 @@ function incoming(e: ChatEvent, tz: string, o: BubbleOpts = {}): Raw {
       const owner = o.ownerId !== undefined && p.from.id === o.ownerId;
       who = html`<span class="name" style="color:${personTone(p.from.id)}">${p.from.name}</span>${owner ? html`<span class="tag owner">owner</span>` : ""}${p.from.isBot ? html`<span class="tag">bot</span>` : ""}`;
       const media = p.media?.state === "ready" && p.media.path ? img(p.media.path) : "";
-      body = html`${p.replyTo ? html`<div class="reply">↳ ${p.replyTo.fromName ? `${p.replyTo.fromName}: ` : ""}${p.replyTo.text ?? "a message"}</div>` : ""}${
+      const x = p.externalReply;
+      // As render.ts shows them: a quote says it is one, and a chat that wrote its own post is not named twice.
+      const by = x?.fromName ?? "someone";
+      const where = !x?.chatTitle ? " in another chat" : by === x.chatTitle || by.startsWith(`${x.chatTitle} (`) ? "" : ` in ${x.chatTitle}`;
+      body = html`${p.replyTo ? html`<div class="reply">↳ ${p.replyTo.fromName ? `${p.replyTo.fromName}: ` : ""}${p.replyTo.quote ? `quoting “${p.replyTo.quote}”` : (p.replyTo.text ?? "a message")}</div>` : ""}${
+        x ? html`<div class="reply">↳ quoting ${by}${where}: ${[x.text, x.media].filter(Boolean).join(" ") || "a message"}</div>` : ""
+      }${
         p.forwardedFrom ? html`<div class="reply">forwarded from ${p.forwardedFrom}</div>` : ""
       }<div class="text">${p.text}</div>${media}`;
       break;

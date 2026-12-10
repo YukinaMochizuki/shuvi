@@ -8,6 +8,10 @@ import type { ApprovalPayload, ChatEvent, ExternalPayload, JobDonePayload, Messa
  *   [#12 · Wed 11/11 21:03 · Alice (@alice)] long day today
  *     ↳ replying to Alice: "that bug from yesterday..."
  *
+ * A reply that quotes only part of the message shows that part (`↳ replying to Alice, quoting "the bug"`), and a
+ * reply to a message in ANOTHER chat says whose and where, with the words its sender quoted, the only ones
+ * Telegram gives (`↳ quoting Bob in Example Group: "…"`, `replyLine` and `externalReplyLine`).
+ *
  * After the name, their Telegram @username when they have one: how she mentions them (a display name is only
  * text). Only Telegram sets it, and only `\w` characters of it are kept, so it can carry no mark or bracket.
  *
@@ -249,17 +253,39 @@ export function renderMessage(e: ChatEvent, timeZone: string, opts: RenderOption
   const head = `[#${e.seq} · ${formatTime(e.at, timeZone)} · ${plainName(p.from.name)}${handle}${owner}${operator}${bot}]`;
   const lines = [`${head} ${p.forwardedFrom ? `(forwarded from ${plainName(p.forwardedFrom)}) ` : ""}${inline(plain(p.text))}`];
   if (p.replyTo) lines.push(replyLine(p.replyTo));
+  if (p.externalReply) lines.push(externalReplyLine(p.externalReply));
   return lines.join("\n");
 }
 
+const quoted = (s: string) => `"${plain(s).replace(/[\r\n]+/g, " ")}"`;
+
+/** How every reply line starts, whatever follows: what store/deletions.ts looks for to scrub one. */
+export function replyPrefix(fromName?: string): string {
+  return `  ↳ replying to${fromName ? ` ${plainName(fromName)}` : ""}`;
+}
+
 /**
- * The line under a reply: who it replies to, and their words quoted, or "a message" without them (a message
- * deleted from the console takes its words out of every reply's quote: store/deletions.ts).
+ * The line under a reply: who it replies to, and their words quoted (only the part the sender picked, when they
+ * picked one), or "a message" without them (a message deleted from the console takes its words out of every
+ * reply's quote: store/deletions.ts).
  */
-export function replyLine(r: { fromName?: string; text?: string }): string {
-  const who = r.fromName ? `${plainName(r.fromName)}: ` : "";
-  const quoted = r.text ? `"${plain(r.text).replace(/[\r\n]+/g, " ")}"` : "a message";
-  return `  ↳ replying to ${who}${quoted}`;
+export function replyLine(r: { fromName?: string; text?: string; quote?: string }): string {
+  const prefix = replyPrefix(r.fromName);
+  if (r.quote) return `${prefix}${r.fromName ? "," : " a message,"} quoting ${quoted(r.quote)}`;
+  return `${prefix}${r.fromName ? ":" : ""} ${r.text ? quoted(r.text) : "a message"}`;
+}
+
+/**
+ * The line under a reply to a message in another chat: who wrote it, the chat (when Telegram named it, and it is
+ * not the author itself: a channel), and the words its sender quoted, or what it carried, or "a message".
+ */
+export function externalReplyLine(x: NonNullable<MessagePayload["externalReply"]>): string {
+  const who = x.fromName ? plainName(x.fromName) : "someone";
+  const title = x.chatTitle ? plainName(x.chatTitle) : undefined;
+  // A channel's post, or a group's own anonymous one, is written by the chat itself (`News (Ed)` for a signed post).
+  const where = !title ? " in another chat" : who === title || who.startsWith(`${title} (`) ? "" : ` in ${title}`;
+  const what = [x.text ? quoted(x.text) : "", x.media ? plainName(x.media) : ""].filter(Boolean).join(" ") || "a message";
+  return `  ↳ quoting ${who}${where}: ${what}`;
 }
 
 /** Each event's line, then what it shows. */

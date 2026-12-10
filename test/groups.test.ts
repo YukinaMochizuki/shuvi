@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Update } from "grammy/types";
-import { CALLED_PREFIX, CONTEXT_HEADING, formatTime } from "../src/agent/render.ts";
+import { CALLED_PREFIX, CONTEXT_HEADING, formatTime, renderMessage } from "../src/agent/render.ts";
 import { runTurn } from "../src/agent/turn.ts";
 import { isTrigger, TriggerScan, type BotIdentity } from "../src/agent/triggers.ts";
 import { enabledCapabilities } from "../src/capabilities/index.ts";
@@ -353,6 +353,22 @@ describe("triggers, case by case", () => {
     expect(trig(db, chat)).toBe(false);
   });
 
+  /** A reply to a message in another chat, quoting it (Telegram's `external_reply` and `quote`). */
+  const quotingElsewhere = (words: string) => ({
+    external_reply: { origin: { type: "user", date: 0, sender_user: { id: 4004, is_bot: false, first_name: "Carol" } }, chat: { id: -100999, type: "supergroup", title: "Elsewhere" }, message_id: 12 },
+    quote: { text: words, position: 0 },
+  });
+
+  test("a mention that quotes another chat triggers; the quote alone does not; the turn's input shows it", () => {
+    const { db, policy, chat } = setup();
+    record(db, policy, groupUpdate("@shuvi_test_bot true? any plan?", ALICE, quotingElsewhere("rates go up next week")));
+    expect(trig(db, chat)).toBe(true);
+    const e = events(db, chat).at(-1)!;
+    expect(renderMessage(e, "UTC")).toEndWith('@shuvi_test_bot true? any plan?\n  ↳ quoting Carol in Elsewhere: "rates go up next week"');
+    record(db, policy, groupUpdate("hm", BOB, quotingElsewhere("x")));
+    expect(trig(db, chat)).toBe(false);
+  });
+
   /** A group turn woken by `trigger`, which said `texts` and ended at `endedAt`, as the store records it. */
   function turnAnswered(db: Db, chat: Chat, trigger: number, texts: { text: string; replyToSeq?: number }[], endedAt: Date): number {
     const t = claimTurn(db, chat.id, trigger)!;
@@ -376,6 +392,10 @@ describe("triggers, case by case", () => {
     record(db, policy, groupUpdate("hot or cold?", ALICE));
     at(lastSeq(db), 60_000);
     expect(trig(db, chat)).toBe(true); // Alice, a minute later
+
+    record(db, policy, groupUpdate("is this one good?", ALICE, quotingElsewhere("a sencha from Shizuoka")));
+    at(lastSeq(db), 60_000);
+    expect(trig(db, chat)).toBe(true); // quoting another chat is not talking to someone else
 
     record(db, policy, groupUpdate("I like oolong", BOB));
     at(lastSeq(db), 60_000);

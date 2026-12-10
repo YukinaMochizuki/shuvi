@@ -3,7 +3,7 @@ import { chatLanguage, frameworkPart } from "../../agent/render.ts";
 import type { ChatEvent, MessagePayload } from "../../store/events.ts";
 import { getTurn, markTurn } from "../../store/turns.ts";
 import type { HoldContext, PrepareContext } from "../types.ts";
-import { prewarmLinks, urlKey } from "./links.ts";
+import { linkTexts, prewarmLinks, urlKey } from "./links.ts";
 import { PREWARM_FRESH_MS, PREWARM_STALE_MS, prewarmsOf, type Prewarm } from "./prewarm.ts";
 
 /**
@@ -13,8 +13,8 @@ import { PREWARM_FRESH_MS, PREWARM_STALE_MS, prewarmsOf, type Prewarm } from "./
  * framework never speaks (docs/design.md §1, invariant 5).
  *
  *   WHICH MESSAGES  a `message` event that OPENS a turn (not a group's context lines, not one appended to a
- *                   running turn) with at least one link (`prewarmLinks` over its text and the text it replies
- *                   to), whatever its length: there is no rule on the rest of its text (`qualifies`). Its FIRST
+ *                   running turn) with at least one link (`prewarmLinks` over its text and what it quotes and
+ *                   replies to, links.ts `linkTexts`), whatever its length: there is no rule on the rest of its text (`qualifies`). Its FIRST
  *                   `AUTOREAD_MAX_LINKS` (2) links are read ahead; a third shows as before (its "(Prepared: …)"
  *                   line). It must have been prewarmed (prewarm.ts: the server's own "this message starts a turn,
  *                   in a chat whose policy enables media", `isTrigger`; no prewarm row, no auto-read); and its
@@ -80,7 +80,7 @@ export const AUTOREAD_MAX_LINKS = 2;
 export function qualifies(event: ChatEvent): { url: string; host: string }[] | null {
   if (event.kind !== "message") return null;
   const p = event.payload as unknown as MessagePayload;
-  const links = prewarmLinks([p.text, p.replyTo?.text]);
+  const links = prewarmLinks(linkTexts(p));
   if (links.length < 1) return null;
   return links.slice(0, AUTOREAD_MAX_LINKS).map(({ url, host }) => ({ url, host }));
 }
@@ -162,7 +162,7 @@ export function messagesWithLinks(events: readonly ChatEvent[]): { event: ChatEv
   return events.flatMap((event) => {
     if (event.kind !== "message") return [];
     const p = event.payload as unknown as MessagePayload;
-    const links = prewarmLinks([p.text, p.replyTo?.text]);
+    const links = prewarmLinks(linkTexts(p));
     return links.length ? [{ event, links }] : [];
   });
 }
@@ -281,7 +281,7 @@ export function autoreadHead(name: string, language: string = chatLanguage(true)
 export function autoreadParts(event: ChatEvent, outcomes: ReadonlyMap<string, AutoreadOutcome>, language?: string): ToolContent[] {
   if (event.kind !== "message") return [];
   const p = event.payload as unknown as MessagePayload;
-  const links = prewarmLinks([p.text, p.replyTo?.text]);
+  const links = prewarmLinks(linkTexts(p));
   const out: ToolContent[] = [];
   links.forEach((link, i) => {
     const o = outcomes.get(urlKey(link.url));

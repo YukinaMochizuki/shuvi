@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import { existsSync, realpathSync, rmSync, statSync } from "node:fs";
 import { join, sep } from "node:path";
 // The one line a reply renders as (a pure function): the scrub writes exactly what render.ts would.
-import { CALLED_PREFIX, calledHeading, replyLine, unreadNote } from "../agent/render.ts";
+import { CALLED_PREFIX, calledHeading, replyLine, replyPrefix, unreadNote } from "../agent/render.ts";
 import { TRANSCRIPT_MEDIA } from "../agent/transcript.ts";
 import type { Db } from "./db.ts";
 import type { BotMessagePayload, MessagePayload } from "./events.ts";
@@ -19,8 +19,10 @@ import { TRIGGER_KINDS, type TranscriptPart } from "./schema.ts";
  * has no delete trigger, so they are removed here, and put back on undo), and the console. Nothing marks where
  * they were. In the same transaction the VERBATIM copies elsewhere are scrubbed, and their originals stashed in
  * `deletion_scrubs`:
- *   - a reply's quote of a deleted message (`payload.replyTo.text`; the `replyTo` keeps its ids and name), and
- *     that quote in any transcript line of the reply (`↳ replying to …` reads "a message", as render.ts would);
+ *   - a reply's quote of a deleted message (`payload.replyTo.text`, and `replyTo.quote`, the part the sender
+ *     picked; the `replyTo` keeps its ids and name), and that quote in any transcript line of the reply
+ *     (`↳ replying to …` reads "a message", as render.ts would). A reply to another chat's message
+ *     (`externalReply`) quotes nothing of this chat, and is left as it is;
  *   - the deleted message's own line in a turn's input (`turn_transcripts.input`: the line, its indented lines
  *     and the images shown after it), and what in that input counts or names it: the fresh conversation's "The
  *     last N messages", the unread note's N (a group turn's unread messages it did not show), the "You were
@@ -277,12 +279,12 @@ function scrub(client: Database, id: number, chatId: number, rows: Row[]): void 
   if (tgIds.size) {
     const found = client
       .query(
-        `select seq, payload from chat_events where chat_id = ? and kind = 'message' and json_extract(payload, '$.replyTo.text') is not null and json_extract(payload, '$.replyTo.tgMessageId') in (${marks(tgIds.size)})`,
+        `select seq, payload from chat_events where chat_id = ? and kind = 'message' and (json_extract(payload, '$.replyTo.text') is not null or json_extract(payload, '$.replyTo.quote') is not null) and json_extract(payload, '$.replyTo.tgMessageId') in (${marks(tgIds.size)})`,
       )
       .all(chatId, ...tgIds) as { seq: number; payload: string }[];
     for (const f of found) {
       const p = parse<MessagePayload>(f.payload);
-      const { text: _quote, ...replyTo } = p.replyTo!;
+      const { text: _text, quote: _quote, ...replyTo } = p.replyTo!;
       const scrubbed = JSON.stringify({ ...p, replyTo });
       client.query("update chat_events set payload = ? where seq = ?").run(scrubbed, f.seq);
       stash(client, id, "event", f.seq, f.payload, scrubbed);
@@ -297,8 +299,9 @@ function scrub(client: Database, id: number, chatId: number, rows: Row[]): void 
   const fixText = (text: string) => {
     let t = dropEventLines(text, seqs).text;
     for (const r of replies) {
-      const bare = replyLine({ ...(r.payload.replyTo!.fromName ? { fromName: r.payload.replyTo!.fromName } : {}) });
-      t = replaceReplyLine(t, r.seq, bare.slice(0, -"a message".length), bare).text;
+      const fromName = r.payload.replyTo!.fromName;
+      // The line as it was (`replying to Alice: "…"` or `replying to Alice, quoting "…"`) becomes the bare one.
+      t = replaceReplyLine(t, r.seq, replyPrefix(fromName), replyLine(fromName ? { fromName } : {})).text;
     }
     return t;
   };
@@ -733,8 +736,9 @@ function restore(client: Database, s: { target: "event" | "transcript" | "step";
   if (row.payload === s.scrubbed) client.query("update chat_events set payload = ? where seq = ?").run(s.original, s.ref);
   else {
     const now = parse<MessagePayload>(row.payload);
-    const quote = parse<MessagePayload>(s.original).replyTo?.text;
-    if (now.replyTo && quote !== undefined) client.query("update chat_events set payload = ? where seq = ?").run(JSON.stringify({ ...now, replyTo: { ...now.replyTo, text: quote } }), s.ref);
+    const was = parse<MessagePayload>(s.original).replyTo;
+    const words = { ...(was?.text !== undefined ? { text: was.text } : {}), ...(was?.quote !== undefined ? { quote: was.quote } : {}) };
+    if (now.replyTo && Object.keys(words).length) client.query("update chat_events set payload = ? where seq = ?").run(JSON.stringify({ ...now, replyTo: { ...now.replyTo, ...words } }), s.ref);
   }
 }
 

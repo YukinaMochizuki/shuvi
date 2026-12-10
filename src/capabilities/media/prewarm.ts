@@ -5,7 +5,7 @@ import { describeRead, PorchkitError, type Porchkit, type Probe, type ReadAnswer
 import type { Db } from "../../store/db.ts";
 import type { ChatEvent, MessagePayload } from "../../store/events.ts";
 import { mediaPrewarms } from "../../store/schema.ts";
-import { prewarmLinks, urlKey, type PrewarmEndpoint } from "./links.ts";
+import { linkTexts, prewarmLinks, urlKey, type PrewarmEndpoint } from "./links.ts";
 
 /**
  * PREWARM (docs: media/index.ts): the links of a message that STARTS A TURN are read through porchkit's
@@ -18,8 +18,8 @@ import { prewarmLinks, urlKey, type PrewarmEndpoint } from "./links.ts";
  *                   a mention only). A chat whose policy leaves media out never gets here. Nothing but a
  *                   `message` event is prewarmed.
  *   WHICH LINKS     every http(s) link (links.ts `prewarmLinks`), no host list: the message's own, then those
- *                   of the message it replies to (`replyTo.text`: "@shuvi what is this" under a link), at most
- *                   `MAX_PREWARM_LINKS` in all.
+ *                   of what it quotes and replies to (links.ts `linkTexts`: "@shuvi what is this" under a link, or
+ *                   quoting one from another chat), at most `MAX_PREWARM_LINKS` in all.
  *   WHICH CALL      always `/read`: porchkit decides what a speculative read does (a post, a page, a video
  *                   site's probe and poster, which shares `/media/probe`'s cache; never a transcript, a sheet or a
  *                   download). Best effort: a failure is logged (never the URL) and forgotten.
@@ -74,7 +74,7 @@ const iso = (ms: number) => new Date(ms).toISOString();
 export function startPrewarms(db: Db, porch: Porchkit, event: ChatEvent, chatPolicy: ChatPolicy, now = Date.now(), wake?: () => void): Promise<void> {
   if (event.kind !== "message") return Promise.resolve();
   const p = event.payload as unknown as MessagePayload;
-  const links = prewarmLinks([p.text, p.replyTo?.text]);
+  const links = prewarmLinks(linkTexts(p));
   if (!links.length || !isTrigger(db, event, chatPolicy, botIdentity(db))) return Promise.resolve();
   const flights: Promise<void>[] = [];
   links.forEach((link, i) => {
