@@ -196,6 +196,11 @@ type State =
   // effort
   | { step: "effort"; note?: string };
 
+/** A login card is drawn and pressed by control/login-cards.ts (its own `lg:` buttons), never here. */
+function loginCardElsewhere(): never {
+  throw new Error("a login card is control/login-cards.ts's");
+}
+
 function unknownCardKind(kind: never): never {
   throw new Error(`unknown card kind "${String(kind)}"`);
 }
@@ -370,6 +375,8 @@ function render(db: Db, card: Card, state: State): { text: string; keyboard: Key
       return renderProfile(db, card, state, cb);
     case "effort":
       return renderEffort(db, card, state, cb);
+    case "login":
+      return loginCardElsewhere();
     default:
       return unknownCardKind(card.kind);
   }
@@ -716,6 +723,8 @@ export function pressCard(db: Db, data: string, home?: string): string {
       return pressProfile(db, card, state, action, n, home);
     case "effort":
       return pressEffort(db, card, state, action, n);
+    case "login":
+      return loginCardElsewhere();
     default:
       return unknownCardKind(card.kind);
   }

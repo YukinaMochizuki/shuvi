@@ -50,6 +50,9 @@ import { purgeDeletions } from "../store/deletions.ts";
 import { checkConsole, consoleOn, startConsole } from "../console/index.ts";
 import { CONTROL_COMMANDS, controlPollOnce, controlSendPass, deployedCommit, outboundAlertPass } from "../control/bot.ts";
 import { switchCardPass } from "../control/model-cards.ts";
+import { ClaudeLogins } from "../control/claude-login.ts";
+import { LoginDesk } from "../control/login-cards.ts";
+import { LoginWatch } from "../control/login-watch.ts";
 import { enabledCapabilities } from "../capabilities/index.ts";
 import { capabilityInbound, capabilityLoops } from "../capabilities/types.ts";
 import { loadConfig } from "../env.ts";
@@ -57,7 +60,7 @@ import { PolicyWatch } from "../policy/load.ts";
 import { applyPolicyApprovals } from "../policy/write.ts";
 import { openDb } from "../store/db.ts";
 import { pruneConversations } from "../store/conversations.ts";
-import { reconcileClaudeLogin, seedModels } from "../store/models.ts";
+import { loginEndedProviders, reconcileClaudeLogin, seedModels } from "../store/models.ts";
 import { getChat, type ChatEvent } from "../store/events.ts";
 import { pruneTranscripts } from "../store/transcripts.ts";
 import { pendingControl } from "../store/control.ts";
@@ -110,6 +113,10 @@ const vitals = newVitals();
 
 // The waker and the sender poll; these end their wait early when something is known to be there (loop.ts).
 const wakeWaker = new Kick();
+/** The Claude logins the control bot signs in again (set when the control bot is on). */
+let loginDesk: LoginDesk | undefined;
+/** How often each Claude login's end is read (`claude auth status`), after the first read at start. */
+const LOGIN_EXPIRY_EVERY_MS = 6 * 3600_000;
 const wakeSender = new Kick();
 // A runner child signals SIGUSR2 once it has queued a row (wake.ts). The handler first, then the record a child
 // reads: SIGUSR2 unhandled would end this process.
@@ -272,14 +279,46 @@ if (consoleOn(cfg.console)) {
   );
 }
 
+// The Claude logins (store/models.ts "LOGIN"): their ends read every few hours, and warned about (a card, or the log
+// without a control bot).
+const loginWatch = new LoginWatch({ db, timeZone: cfg.timeZone, warnMs: cfg.loginWarnMs, cards: !!cfg.controlBotToken });
+void loop("login-expiry", async () => void (await loginWatch.expiries()), LOGIN_EXPIRY_EVERY_MS);
+
 if (cfg.controlBotToken) {
   const control = new Api(cfg.controlBotToken, cfg.controlApiRoot ? { apiRoot: cfg.controlApiRoot } : undefined);
-  const deps = { ownerId: cfg.ownerId, home: cfg.home, commit: deployedCommit(join(dirname(fileURLToPath(import.meta.url)), "../..")), timeZone: cfg.timeZone, signal: signalTurn, policy: () => policies.current(), enabled: new Set(capabilities.map((c) => c.capability.id)) };
+  // Claude logins signed in again from the owner's phone (control/login-cards.ts): a card as soon as one has ended.
+  loginDesk = new LoginDesk({
+    db,
+    kickWaker: () => wakeWaker.kick(),
+    logins: new ClaudeLogins(cfg.loginProgram ? { program: () => cfg.loginProgram! } : {}),
+    afterLogin: (p) => loginWatch.afterLogin(p),
+  });
+  const desk = loginDesk;
+  const reset = desk.boot();
+  if (reset) console.log(`login: ${reset} login card(s) left waiting by the previous server now offer a new link`);
+  void loop("logins", async () => void (await desk.pass()), 5000);
+  const deps = { ownerId: cfg.ownerId, home: cfg.home, commit: deployedCommit(join(dirname(fileURLToPath(import.meta.url)), "../..")), timeZone: cfg.timeZone, signal: signalTurn, policy: () => policies.current(), enabled: new Set(capabilities.map((c) => c.capability.id)), logins: desk };
   void registerCommands(control, cfg.ownerId, CONTROL_COMMANDS, "control bot");
   void loop("control-poller", async () => void (await controlPollOnce(db, control, deps, 25, stop.signal)), 0);
   senders.push(loop("control-sender", async () => (await controlSendPass(db, control, cfg.ownerId)).backoffMs, 500));
   console.log(`control bot on, ${deps.commit}`);
-} else console.log("control bot off (SHUVI_CONTROL_BOT_TOKEN unset): alerts are queued and logged only");
+} else {
+  console.log("control bot off (SHUVI_CONTROL_BOT_TOKEN unset): alerts are queued and logged only");
+  // Nobody can be handed a sign-in link: say in the log, once per ending, that a login has ended and how to mend it.
+  const told = new Set<string>();
+  void loop(
+    "logins",
+    async () => {
+      for (const p of loginEndedProviders(db)) {
+        const key = `${p.name}:${p.loginEndedAt}`;
+        if (told.has(key)) continue;
+        told.add(key);
+        console.error(`CLAUDE LOGIN "${p.name}" HAS ENDED: chats on it wait. Sign in again with \`claude auth login\`${p.configDir ? ` (CLAUDE_CONFIG_DIR=${p.configDir})` : ""}; they carry on within ten minutes of it (store/turns.ts LOGIN_RECHECK_MS).`);
+      }
+    },
+    60_000,
+  );
+}
 
 const files = telegramFiles(api, cfg.botToken, cfg.telegramApiRoot);
 startLoops(capabilityLoops(capabilities, { db, home: cfg.home, timeZone: cfg.timeZone, ownerId: cfg.ownerId, policy: () => policies.current(), files, signal: stop.signal }), stop.signal);
@@ -311,6 +350,8 @@ async function shutdown(signal: string): Promise<void> {
   } catch (e) {
     console.error("drain failed:", e);
   }
+  // A login waiting for a code lives in this process; its binary (its own process group) must not outlive it.
+  loginDesk?.logins.cancelAll();
   // The control bot gets a few seconds to deliver what the drain told the owner.
   if (cfg.controlBotToken) {
     const until = Date.now() + CONTROL_FLUSH_MS;

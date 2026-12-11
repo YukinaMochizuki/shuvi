@@ -216,7 +216,7 @@ const ownerScope = JSON.stringify({ type: "chat", chat_id: OWNER });
 const groupScope = (g: number) => JSON.stringify({ type: "chat_member", chat_id: g, user_id: OWNER });
 await until("the group menu", () => menu(tg).length >= 2);
 check(
-  [...menu(tg)].sort().join("|") === [`${ownerScope} new,newclean,stop,model,profile`, `${groupScope(-1009999999999)} new,newclean,stop,model,profile`].sort().join("|") && menu(control).join("|") === `${ownerScope} status,stop,policy,turn,model,models,profile,effort,provider`,
+  [...menu(tg)].sort().join("|") === [`${ownerScope} new,newclean,stop,model,profile`, `${groupScope(-1009999999999)} new,newclean,stop,model,profile`].sort().join("|") && menu(control).join("|") === `${ownerScope} status,stop,policy,turn,model,models,profile,effort,provider,login`,
   `each bot registered its commands for the owner's chat, and the main bot for the owner in the listed group (${menu(tg)} / ${menu(control)})`,
 );
 

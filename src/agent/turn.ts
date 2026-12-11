@@ -39,8 +39,8 @@ import {
 } from "../store/events.ts";
 import { getJob } from "../store/jobs.ts";
 import { getSchedule } from "../store/schedules.ts";
-import type { ResolvedEffort } from "../store/models.ts";
-import { chatLabel, DRAIN_STOP, extendTurn, finishTurn, getTurn, hadEarlierTurn, markTurn, PASS_END, saveSession, setTurnConversation, type Turn } from "../store/turns.ts";
+import { clearLoginEnded, isLoginEndedError, type ResolvedEffort } from "../store/models.ts";
+import { chatLabel, DRAIN_STOP, extendTurn, finishTurn, getTurn, hadEarlierTurn, markTurn, PASS_END, pauseForLogin, saveSession, setTurnConversation, type Turn } from "../store/turns.ts";
 import { HomeLayers } from "../capabilities/memory/layers.ts";
 import { turns } from "../store/schema.ts";
 import { eq } from "drizzle-orm";
@@ -243,6 +243,12 @@ export interface TurnDeps {
   record?: RecorderOptions;
   /** Progress reminders (agent/progress.ts, `SHUVI_PROGRESS_NUDGE*`). Absent: none. */
   progress?: ProgressConfig;
+  /**
+   * The Claude login the turn runs on (its provider's row id), when it runs on one: a failure saying that login has ended
+   * (store/models.ts `isLoginEndedError`) pauses the turn for a new login instead of failing it (store/turns.ts
+   * `pauseForLogin`). Absent: every failure is a failure.
+   */
+  login?: { providerId: number };
 }
 
 export interface TurnState {
@@ -536,7 +542,8 @@ interface CompactionSeen {
   summarized?: boolean;
 }
 
-export type TurnOutcome = "done" | "stopped" | "failed" | "empty";
+/** `paused`: the turn's Claude login has ended; it was closed to wait for a new one (`TurnDeps.login`). */
+export type TurnOutcome = "done" | "stopped" | "failed" | "empty" | "paused";
 
 /**
  * home/ as `chat` sees it this turn (capabilities/memory/layers.ts): its profile overlaid on the base. A profile the
@@ -556,6 +563,14 @@ export function chatLayers(db: Db, home: string, chat: Pick<Chat, "id" | "profil
 
 /** Run turn `turnId` to the end and close it. Never throws: a failure is recorded on the turn. */
 export async function runTurn(deps: TurnDeps): Promise<TurnOutcome> {
+  const outcome = await runTurnBody(deps);
+  // A turn that worked on a login marked ended (signed in again outside the control bot, and tried by the waker:
+  // store/turns.ts `heldForLogin`) clears the mark: the other chats on it carry on too.
+  if (outcome === "done" && deps.login && clearLoginEnded(deps.db, deps.login.providerId)) console.log(`turn ${deps.turnId}: its Claude login works again`);
+  return outcome;
+}
+
+async function runTurnBody(deps: TurnDeps): Promise<TurnOutcome> {
   const { db, turnId } = deps;
   const turn = getTurn(db, turnId);
   if (!turn || turn.status !== "running") return "failed";
@@ -839,12 +854,16 @@ export async function runTurn(deps: TurnDeps): Promise<TurnOutcome> {
       return "done";
     }
     // What was half-written was not sent; the transcript keeps it as such.
+    const loginEnded = !deps.signal?.aborted && !!deps.login && isLoginEndedError(why);
+    // Not a failure a retry gets past: the turn waits for a new login, with every chat on it (store/turns.ts).
+    if (loginEnded) rec.note(`The Claude login has ended (${why}); the turn was closed to wait for a new login, and runs again after it.`);
     rec.end();
     if (deps.signal?.aborted) {
       // A stop: what was half-written is dropped, what was already queued stays queued.
       finishTurn(db, turnId, { status: "stopped" });
       return "stopped";
     }
+    if (loginEnded && pauseForLogin(db, turnId, deps.login!.providerId, why)) return "paused";
     // Redacted like the transcript: the error is shown in the console and sent in the control bot's alert.
     finishTurn(db, turnId, { status: "failed", error: why });
     return "failed";
