@@ -229,6 +229,8 @@ export async function stayWarm(runner: RunnerContext, start: TurnRun | { turnles
 /** Why the runner must not stay after turn `last`, or undefined when it may (the header's list). */
 export function whyNotStay(runner: RunnerContext, last: TurnRun, signals: Pick<RunnerSignals, "stop" | "retired">): string | undefined {
   if (signals.stop.aborted || last.outcome === "stopped") return "its turn was stopped";
+  // Its CLI runs on a login that has ended; the next turn, after a new login, starts one that reads it.
+  if (last.outcome === "paused") return "its Claude login has ended";
   if (last.chatId === undefined) return "no chat";
   if (last.kind !== "claude") return last.kind ? `its turn ran on a ${last.kind} provider` : "its turn ran on no model";
   if (runner.warm?.lost) return "its conversation was lost";

@@ -25,6 +25,11 @@ wall-clock limit `SHUVI_TURN_MAX_MINUTES`, messages that are not getting through
 carries approval cards with buttons (`src/control/approvals.ts`). It answers only `SHUVI_OWNER_ID`.
 Without its token, alerts are only logged and queued. See docs/design.md §13.
 
+When the Claude login runs out (a claude.ai login lasts about 30 days), the chats on it wait instead of failing,
+and the control bot sends a sign-in link: open it on the phone, sign in, and paste the code the page shows back
+to the control bot. The chats then answer what came in meanwhile. A few days before the login ends, the control
+bot offers the same (`SHUVI_LOGIN_WARN_DAYS`, default 5); `/login` asks for a link at any time.
+
 Every turn is recorded as the model saw it (its system prompt, input, thinking, text, tool calls and what
 arrived mid-turn), and the **console** shows it: a private, read-only web page published to the owner's
 tailnet with `tailscale serve`. `/turn <id>` in the control bot, and every alert about a turn, link to it.
@@ -339,7 +344,8 @@ docker exec -it -e CLAUDE_CONFIG_DIR=/claude <container> \
   node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude /login   # -linux-arm64 on arm
 ```
 
-or copy an existing login's directory into it. `SHUVI_CLAUDE_CONFIG_DIR` is applied on every start: the
+or copy an existing login's directory into it. After that, the control bot renews it from the phone when it
+runs out (`/login`; above). `SHUVI_CLAUDE_CONFIG_DIR` is applied on every start: the
 `claude` login in the model catalog is pointed at it if it says otherwise (logged), so a store moved from
 another machine uses the volume.
 

@@ -191,6 +191,7 @@ export async function runOne(runner: RunnerContext, turnId: number, signal: Abor
     signal,
     record: { dataDir: cfg.dataDir, redact, notes },
     progress: cfg.progress,
+    ...(model?.provider.kind === "claude" ? { login: { providerId: model.provider.id } } : {}),
   });
   return { turnId, line: `turn ${turnId}: ${outcome}`, outcome, ...(chat ? { chatId: chat.id } : {}), ...(model ? { kind: model.provider.kind } : {}) };
 }

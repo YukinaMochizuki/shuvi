@@ -14,6 +14,7 @@ bun scripts/e2e-fake.ts     # server + runner child + real Claude Code CLI, fake
 bun scripts/e2e-openai-compat.ts # the same on an OpenAI-compatible model, against a fake Chat Completions endpoint
 bun scripts/e2e-switch.ts   # one chat switched between Claude and an endpoint, lossless, lossy and clean, on the wire
 bun scripts/e2e-control.ts  # the same, plus the control bot on a second fake Bot API
+bun scripts/e2e-login.ts    # a Claude login that has ended (fake expired credentials, the real CLI): the pause, the login card, the code, the resume
 bun scripts/e2e-jobs.ts     # the same, for schedules, jobs, inbound sources and the workstream desk
 bun scripts/e2e-computer.ts # each chat's computer against a fake Hangar (test/fake-hangar.ts), and personal info
 bun scripts/e2e-groups.ts   # the same, for a group: triggers, its turn input, an unknown group approved
@@ -67,6 +68,7 @@ Run typecheck, test and the e2e scripts before calling a change done.
 | the copy of the store taken before a migration | `src/store/migrate-backup.ts` |
 | turn liveness, the wall-clock limit | `src/server/spawn.ts`, `src/server/waker.ts` |
 | telling the owner anything (alerts, /status, approvals) | `src/control/bot.ts`, `src/store/control.ts`, `src/control/approvals.ts` |
+| a Claude login that has ended: the pause instead of a failure, the chats held but for a try every ten minutes, the mark cleared by a turn that works; the login card and `/login` (the bundled `claude auth login` relayed: the URL out, the owner's code in), the warning before a login ends (`claude auth status`) | `src/store/models.ts` ("LOGIN", `isLoginEndedError`), `src/store/turns.ts` (`pauseForLogin`, `heldForLogin`), `src/agent/turn.ts` (`TurnDeps.login`); `src/control/claude-login.ts`, `login-cards.ts`, `login-watch.ts` |
 | the control bot's model cards (`/model`, `/models`, `/provider`), and probing models in the background | `src/control/model-cards.ts`, `src/server/probes.ts` |
 | the sticker library: its format and index, ranking, the rules `sticker` enforces | `src/capabilities/stickers/` (`library.ts`, `find.ts`, `rules.ts`) |
 | each chat's computer (Hangar), exec, secrets, files | `src/capabilities/computer/index.ts`, then `state.ts` (who may touch it when) and `secrets.ts` (grants: a chat's, or the owner's for every chat; redaction: `src/secrets/`) |
