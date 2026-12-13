@@ -2,7 +2,7 @@ import { and, desc, eq, gt, inArray, isNull, lte, max } from "drizzle-orm";
 import type { TurnUsage } from "agent-runtime";
 import type { Db } from "./db.ts";
 import { raiseAlert } from "./control.ts";
-import { asksForTurn, chatEvents, chats, TRIGGER_KINDS, turns, warmRunners } from "./schema.ts";
+import { asksForTurn, chatEvents, chats, modelProviders, TRIGGER_KINDS, turns, warmRunners } from "./schema.ts";
 
 /**
  * Turn bookkeeping, and the CURSOR rule that makes a turn's input exactly-once:
@@ -45,6 +45,11 @@ export const DRAIN_STOP = "stopped: the server shut down at the drain deadline";
  * may see there was the framework's, not the owner's (agent/turn.ts `isAfterPassEnd`).
  */
 export const PASS_END = "done: the framework ended the run after pass";
+/**
+ * The start of the error recorded on a turn closed because its Claude login has ended (`pauseForLogin`), followed by
+ * what Claude Code said.
+ */
+export const LOGIN_PAUSE = "paused: the Claude login has ended";
 /** The wait before retrying after the first failure; it doubles with each further one. */
 export const RETRY_BASE_MS = 5_000;
 
@@ -94,6 +99,10 @@ export function claimTurn(db: Db, chatId: number, trigger?: number, warm?: WarmC
     return db.transaction((tx) => {
       const chat = tx.select().from(chats).where(eq(chats.id, chatId)).get();
       if (!chat) return null;
+      // Its Claude login has ended (store/models.ts "LOGIN"): held, but for a probe now and then (`heldForLogin`). Read
+      // here, not only by the waker before the claim: a turn on the same login may mark it ended between the two.
+      // (`db`'s own connection, in this transaction: drizzle's `tx` has no raw client.)
+      if (heldForLogin(db, chat)) return null;
       let toSeq: number;
       if (trigger !== undefined) {
         if (trigger <= chat.cursorSeq) return null;
@@ -126,6 +135,32 @@ export function claimTurn(db: Db, chatId: number, trigger?: number, warm?: WarmC
     if (String(e).includes("UNIQUE")) return null;
     throw e;
   }
+}
+
+/** How long a chat on an ended Claude login waits between turns that try it again (`heldForLogin`). */
+export const LOGIN_RECHECK_MS = 10 * 60_000;
+
+/**
+ * Whether chat `chat` is held back because the Claude login its model runs on has ended (store/models.ts "LOGIN"). Not
+ * for ever: `LOGIN_RECHECK_MS` after its last login pause (or, for a chat that has not paused on it, after the login was
+ * marked ended), one more turn may try, so a login mended outside the control bot (signed in at the machine, a
+ * directory copied in, no control bot at all) is found by the next turn that works, which clears the mark
+ * (agent/turn.ts). A try on a login still ended costs little: Claude Code refuses before any request, and the turn
+ * pauses again, spending no attempt. The model is resolved as `chatModel` does (its own, else the default), in raw
+ * SQL: store/models.ts reads this module, not the other way. A model no longer in the catalog is not held: its turn
+ * fails and says why, as before.
+ */
+export function heldForLogin(db: Db, chat: { id: number; model: string | null }, now = Date.now()): boolean {
+  const q = "select p.login_ended_at as ended from models m join model_providers p on p.id = m.provider_id where p.kind = 'claude' and ";
+  const row = (
+    chat.model
+      ? db.$client.query(`${q}p.name || '/' || m.model = ?`).get(chat.model)
+      : db.$client.query(`${q}m.is_default = 1`).get()
+  ) as { ended: string | null } | null;
+  if (!row?.ended) return false;
+  const last = db.$client.query("select error, ended_at from turns where chat_id = ? order by id desc limit 1").get(chat.id) as { error: string | null; ended_at: string | null } | null;
+  const since = last?.error?.startsWith(LOGIN_PAUSE) && last.ended_at ? last.ended_at : row.ended;
+  return now - Date.parse(since) < LOGIN_RECHECK_MS;
 }
 
 export function getTurn(db: Db, id: number): Turn | undefined {
@@ -299,6 +334,29 @@ export function closeNeverStarted(db: Db, id: number, error: string, opts: { aba
     }
     if (t.stopSeq == null) tx.update(turns).set({ stopSeq: t.fromSeq }).where(eq(turns.id, id)).run();
     finishTurnIn(tx, id, { status: "stopped", error: t.error ?? error });
+    return true;
+  }, IMMEDIATE);
+}
+
+/**
+ * Close a turn that failed because its Claude LOGIN has ended (store/models.ts "LOGIN"), and mark that login's provider
+ * ended, in one transaction. The turn is NOT a failed attempt: it closes as `stopped` with its stop at its start, as a
+ * hand-off never taken does (`closeNeverStarted`), so the cursor stays, no backoff or retry cap applies, and no
+ * turn-failed alert is raised. Its input waits, with every chat on that login, until a login succeeds
+ * (server/waker.ts); the owner is asked to log in by the control bot (control/claude-login.ts), not by an alert here.
+ * The first turn to find the login ended sets `login_ended_at`; later ones keep it. True when it closed the turn.
+ */
+export function pauseForLogin(db: Db, id: number, providerId: number, error: string): boolean {
+  return db.transaction((tx) => {
+    const t = tx.select().from(turns).where(eq(turns.id, id)).get();
+    if (!t || t.status !== "running") return false;
+    const now = new Date().toISOString();
+    tx.update(modelProviders)
+      .set({ loginEndedAt: now, loginEndedError: error })
+      .where(and(eq(modelProviders.id, providerId), isNull(modelProviders.loginEndedAt)))
+      .run();
+    if (t.stopSeq == null) tx.update(turns).set({ stopSeq: t.fromSeq }).where(eq(turns.id, id)).run();
+    finishTurnIn(tx, id, { status: "stopped", error: `${LOGIN_PAUSE}: ${error}` });
     return true;
   }, IMMEDIATE);
 }

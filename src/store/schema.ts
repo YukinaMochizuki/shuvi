@@ -86,6 +86,12 @@ export const chats = sqliteTable("chats", {
  * never changes. A `claude` provider is a Claude login (`config_dir`, null = the server user's); an
  * `openai-compat` one an endpoint (`base_url`) whose key, if any, is named by `api_key` as
  * `<secrets profile>.<VARIABLE>` in the secrets file, never stored here.
+ *
+ * A Claude login's state (store/models.ts "LOGIN", control/claude-login.ts): `login_ended_at` is set when a turn on it
+ * failed because the login has ended (its chats wait, server/waker.ts) and cleared by a login that succeeds;
+ * `login_ended_error` is what that turn was told. `login_expires_at` is the end of the login as `claude auth status`
+ * last reported it (null: not known), and `login_warned_for` the end the owner was last warned about, so each end
+ * is warned about once.
  */
 export const modelProviders = sqliteTable("model_providers", {
   id: integer("id").primaryKey({ autoIncrement: true }),
@@ -94,6 +100,10 @@ export const modelProviders = sqliteTable("model_providers", {
   configDir: text("config_dir"),
   baseUrl: text("base_url"),
   apiKey: text("api_key"),
+  loginEndedAt: text("login_ended_at"),
+  loginEndedError: text("login_ended_error"),
+  loginExpiresAt: text("login_expires_at"),
+  loginWarnedFor: text("login_warned_for"),
   createdAt: text("created_at").notNull().default(sql`(strftime('%Y-%m-%dT%H:%M:%fZ','now'))`),
 });
 
@@ -773,8 +783,9 @@ export const approvals = sqliteTable("approvals", {
 });
 
 /**
- * The control bot's cards about models (src/control/model-cards.ts): one control-bot message, edited in
- * place, whose steps are the owner's button presses. A row per card, so a restart in the middle of its steps
+ * The control bot's cards about models (src/control/model-cards.ts), and its `login` cards (src/control/login-cards.ts,
+ * which draws and presses them itself): one control-bot message, edited in place, whose steps are the owner's
+ * button presses. A row per card, so a restart in the middle of its steps
  * loses nothing. `state` is where the card is (its kind's business); `text` and `keyboard` are what it shows
  * now, rendered from that state whenever it changes (and when what it shows changed: a probe finished).
  * `version` counts the owner's steps: a button carries the version it was drawn at, and a press from an
@@ -783,7 +794,7 @@ export const approvals = sqliteTable("approvals", {
  */
 export const controlCards = sqliteTable("control_cards", {
   id: integer("id").primaryKey({ autoIncrement: true }),
-  kind: text("kind", { enum: ["switch", "models", "provider_add", "provider_remove", "profile", "effort"] }).notNull(),
+  kind: text("kind", { enum: ["switch", "models", "provider_add", "provider_remove", "profile", "effort", "login"] }).notNull(),
   status: text("status", { enum: ["open", "waiting", "closed"] }).notNull().default("open"),
   /** For `switch`: the chat whose model it switches; for `profile`: its profile; for `effort`: its effort. */
   chatId: integer("chat_id").references(() => chats.id),

@@ -575,7 +575,21 @@ stickers:
     it with its label. `/provider remove <name>` names its models and the
     chats on them, then removes them all. A key is only ever named (`<profile>.<VAR>` in the secrets file),
     never entered or shown.
+  - `/login [<provider>]`: sign a Claude login in again from the phone (below).
   - Planned: jobs and cost in `/status`, cancelling jobs, reverting `home/`.
+- **A Claude login that ends** (a claude.ai login lasts about 30 days and cannot be renewed unattended) does
+  not lose messages. A turn that fails with Claude Code's "the login has ended" error closes as a PAUSE, not a
+  failure: the cursor stays, no attempt of the retry cap is spent, no alert is raised, and the login's provider
+  is marked ended (store/turns.ts `pauseForLogin`). Its chats are held (`heldForLogin`), but for one try every
+  ten minutes, so a login mended at the machine is found by the next turn that works, which clears the mark.
+  The control bot sends a **login card** with the official `claude auth login`'s sign-in link (the server runs
+  the bundled binary on the login's directory, src/control/claude-login.ts); the owner signs in on Anthropic's
+  page and pastes the code it shows back to the control bot as a plain message, which goes to the binary's
+  stdin. The binary writes the credentials itself: shuvi never reads or keeps a token, nor the code. Signed in,
+  the mark is cleared, the warm runners of chats on it are retired, and the chats answer everything that came
+  in meanwhile (src/control/login-cards.ts). Ahead of that, `claude auth status` is read for each Claude login
+  every six hours, and SHUVI_LOGIN_WARN_DAYS (default 5) before its end the owner gets one card offering to
+  log in now (src/control/login-watch.ts). Without a control bot both go to the log.
 - **The switch card** (src/control/model-cards.ts) is one control-bot message, edited in place, opened by
   `/model` in the main chat (acknowledged there with 👌 only) or by `/model <chat>` here. First the model:
   the catalog, 6 a page, the chat's model ✓ and a model whose last probe got no tool call ⚠ (still

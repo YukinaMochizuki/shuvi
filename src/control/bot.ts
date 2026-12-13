@@ -15,7 +15,11 @@ import { approvals, chatEvents, OUTBOUND_KINDS, turns } from "../store/schema.ts
 import { chatLabel, IMMEDIATE, runningTurns } from "../store/turns.ts";
 import { answerApproval, cardKeyboard, getApproval, parseCallback } from "./approvals.ts";
 import { CLOSED, effortCommand, getCard, isCardButton, modelCommand, modelsCommand, pressCard, profileCommand, providerCommand } from "./model-cards.ts";
+import { isLoginButton, loginCommand, loginStatusLines, pressLogin, type LoginAction } from "./login-cards.ts";
 import { turnSummary } from "./turn-summary.ts";
+
+/** What /login and a login button answer in a server without the login desk. */
+const LOGIN_OFF = "Signing in from here is not available in this process.";
 
 /**
  * The control bot (docs/design.md §13): a second Telegram bot, `SHUVI_CONTROL_BOT_TOKEN`, that is the
@@ -40,7 +44,14 @@ import { turnSummary } from "./turn-summary.ts";
  *   /provider add <name> <base_url> [<profile>.<VAR>] | add <name> claude [<config_dir>] | remove <name>
  *                    add an OpenAI-compatible endpoint (a card listing its /models) or a Claude login, or
  *                    remove one with its models after a confirmation; a key is only ever named, never sent
- *   approval buttons recorded through approvals.ts; card buttons (`cd:`) through model-cards.ts
+ *   /login [<provider>]
+ *                    sign a Claude login in again from the phone: a card with Anthropic's sign-in link; the code the
+ *                    page shows is pasted back here as a plain message (login-cards.ts)
+ *   approval buttons recorded through approvals.ts; card buttons (`cd:`) through model-cards.ts; login card buttons
+ *   (`lg:`) through login-cards.ts
+ *
+ * A plain (non-command) message is /help, except while a Claude login waits for its code (`ControlDeps.logins`):
+ * then it is that code, handed to the login after the batch commits.
  *
  * `CONTROL_COMMANDS` is the one list of the commands: /help is built from it, and the server registers it
  * with Telegram at startup (server/commands.ts `registerCommands`) for the owner's `/` menu. A new command
@@ -61,6 +72,7 @@ import { turnSummary } from "./turn-summary.ts";
  *   - a chat's conversation was lost and restarted: agent/turn.ts;
  *   - outbound rows failed or stuck pending: `outboundAlertPass` here;
  *   - a failed backup: control/backup.ts.
+ * and the login cards (a Claude login has ended, or ends soon): login-cards.ts, login-watch.ts.
  */
 
 export const CONTROL_OFFSET_KEY = "control_telegram_offset";
@@ -82,6 +94,11 @@ export interface ControlDeps {
   registry?: readonly Capability<any>[];
   /** The capability ids enabled in this process. Absent: all registered. */
   enabled?: ReadonlySet<string>;
+  /**
+   * The server's Claude logins (login-cards.ts `LoginDesk`): which wait for a code now, and where a recorded press,
+   * command or code goes after the batch commits. Absent: /login and the login buttons answer that it is off.
+   */
+  logins?: { waiting(): string[]; act(a: LoginAction): Promise<void> };
 }
 
 export const CONTROL_COMMANDS = [
@@ -94,6 +111,7 @@ export const CONTROL_COMMANDS = [
   { command: "profile", description: "Switch a chat's profile: /profile <chat>" },
   { command: "effort", description: "Set a chat's effort, or its model's setting: /effort <chat>" },
   { command: "provider", description: "/provider add <name> <base_url> [<profile>.<VAR>] | add <name> claude [<dir>] | remove <name>" },
+  { command: "login", description: "Sign a Claude login in again from here: /login [<provider>]" },
 ] as const satisfies readonly BotCommand[];
 
 const HELP = ["Commands:", ...CONTROL_COMMANDS.map((c) => `/${c.command}: ${c.description}`)].join("\n");
@@ -151,6 +169,7 @@ export function statusText(db: Db, deps: ControlDeps): string {
 
   const waiting = db.select({ n: count() }).from(approvals).where(eq(approvals.status, "pending")).get()?.n ?? 0;
   if (waiting) lines.push(`Approvals waiting: ${waiting}`);
+  lines.push(...loginStatusLines(db, deps.timeZone));
   return lines.join("\n");
 }
 
@@ -191,6 +210,8 @@ interface Handled {
   callbacks: { id: string; text: string }[];
   /** Signals to send once the batch is committed. */
   signals: { pid: number; start: string | null }[];
+  /** What the login desk is to do once the batch is committed (login-cards.ts). */
+  logins: LoginAction[];
 }
 
 function speakerOf(u: { id: number; first_name: string; last_name?: string; username?: string }): Speaker {
@@ -202,6 +223,13 @@ function handleUpdate(db: Db, u: Update, deps: ControlDeps, out: Handled): void 
   const cq = u.callback_query;
   if (cq) {
     if (cq.from.id !== deps.ownerId) return; // not the owner: no answer at all
+    if (isLoginButton(cq.data)) {
+      if (!deps.logins) return void out.callbacks.push({ id: cq.id, text: LOGIN_OFF });
+      const r: { answer: string; action?: LoginAction } = guarded(db, (t) => pressLogin(t, cq.data!), (error) => ({ answer: oneLine(`Failed: ${error}`, 190) }));
+      if (r.action) out.logins.push(r.action);
+      out.callbacks.push({ id: cq.id, text: r.answer });
+      return;
+    }
     if (isCardButton(cq.data)) {
       out.callbacks.push({ id: cq.id, text: guarded(db, (t) => pressCard(t, cq.data!, deps.home), (error) => oneLine(`Failed: ${error}`, 190)) });
       return;
@@ -232,6 +260,17 @@ function handleUpdate(db: Db, u: Update, deps: ControlDeps, out: Handled): void 
   if (name === "provider") return guarded(db, (t) => providerCommand(t, key, arg), failed);
   if (name === "profile") return guarded(db, (t) => profileCommand(t, key, arg, (a) => findChat(t, a), deps.home), failed);
   if (name === "effort") return guarded(db, (t) => effortCommand(t, key, arg, (a) => findChat(t, a)), failed);
+  if (name === "login") {
+    if (!deps.logins) return queueReply(db, key, LOGIN_OFF);
+    const a = guarded(db, (t) => loginCommand(t, key, arg), (error) => (failed(error), null));
+    if (a) out.logins.push(a);
+    return;
+  }
+  // While a login waits for its code, a plain message is that code (never logged: it is half a credential).
+  if (!name && m.text?.trim() && deps.logins?.waiting().length) {
+    out.logins.push({ kind: "code", text: m.text, replyTo: m.reply_to_message?.message_id ?? null });
+    return;
+  }
   queueReply(db, key, HELP);
 }
 
@@ -251,7 +290,7 @@ function guarded<T>(db: Db, fn: (db: Db) => T, onError: (error: string) => T): T
 
 /** Handle one batch and advance the offset past it, atomically. */
 export function recordControlBatch(db: Db, updates: Update[], deps: ControlDeps): Handled {
-  const out: Handled = { callbacks: [], signals: [] };
+  const out: Handled = { callbacks: [], signals: [], logins: [] };
   if (!updates.length) return out;
   db.transaction((tx) => {
     const tdb = tx as unknown as Db;
@@ -270,6 +309,8 @@ export async function controlPollOnce(db: Db, api: Api, deps: ControlDeps & { si
   );
   const out = recordControlBatch(db, updates, deps);
   for (const s of out.signals) deps.signal(s.pid, s.start, "SIGTERM");
+  // A login takes seconds to a minute (its URL, the code's exchange): it runs beside the poll, never in its way.
+  for (const a of out.logins) void deps.logins?.act(a);
   // Best effort: an unanswered callback only leaves the button's spinner on for a few seconds.
   for (const c of out.callbacks) await api.answerCallbackQuery(c.id, c.text ? { text: c.text } : {}).catch(() => {});
   return updates.length;

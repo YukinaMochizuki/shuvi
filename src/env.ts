@@ -26,6 +26,11 @@ import { secretSource, type SecretSource } from "./secrets/source.ts";
  *   SHUVI_CONTROL_API_ROOT    the control bot's Bot API base URL (default: SHUVI_TELEGRAM_API_ROOT)
  *   SHUVI_TURN_MAX_MINUTES    a turn's wall-clock limit; past it the turn is stopped (default 15)
  *   SHUVI_ALERT_OUTBOUND_MINUTES  alert when an outbound message is still pending after this long (default 10)
+ *   SHUVI_LOGIN_WARN_DAYS     warn the owner (a control-bot card) this many days before a Claude login ends, as
+ *                             `claude auth status` reports it (default 5: the real end can come 3 days early;
+ *                             control/login-watch.ts)
+ *   SHUVI_CLAUDE_LOGIN_COMMAND  what runs as `claude auth login` for the control bot's login cards, as a JSON array
+ *                             (default: the binary bundled with the Agent SDK). For tests (a fake login program)
  *   SHUVI_COMMIT              the deployed commit /status shows (default: `git describe` of the checkout)
  *   SHUVI_TRANSCRIPT_DAYS     transcript retention after a turn ends and conversation history after its
  *                             last write (default 30 days)
@@ -77,6 +82,10 @@ export interface Config {
   controlApiRoot?: string;
   turnMaxMs: number;
   outboundAlertMs: number;
+  /** How long before a Claude login ends the owner is warned. */
+  loginWarnMs: number;
+  /** SHUVI_CLAUDE_LOGIN_COMMAND: what runs as the login (control/claude-login.ts), when not the bundled binary. */
+  loginProgram?: { cmd: string; args: string[] };
   transcriptDays: number;
   /** Where secret profiles come from (src/secrets/source.ts): SHUVI_SECRETS_FILE and SHUVI_SECRETS_KEY. */
   secrets: SecretSource;
@@ -171,6 +180,8 @@ export function loadConfig(opts: { needToken?: boolean } = {}): Config {
       : {}),
     turnMaxMs: minutes("SHUVI_TURN_MAX_MINUTES", 15),
     outboundAlertMs: minutes("SHUVI_ALERT_OUTBOUND_MINUTES", 10),
+    loginWarnMs: days("SHUVI_LOGIN_WARN_DAYS", 5) * 86_400_000,
+    ...(process.env.SHUVI_CLAUDE_LOGIN_COMMAND ? { loginProgram: loginCommandFrom(process.env.SHUVI_CLAUDE_LOGIN_COMMAND) } : {}),
     transcriptDays: days("SHUVI_TRANSCRIPT_DAYS", 30),
     secrets: secretSource(process.env, DEFAULT_SECRETS_FILE),
     console: consoleFromEnv(process.env),
@@ -187,6 +198,18 @@ export function metricsListenFrom(env: Record<string, string | undefined>): stri
   const listen = env.SHUVI_METRICS_LISTEN?.trim() || DEFAULT_METRICS_LISTEN;
   parseMetricsListen(listen);
   return listen;
+}
+
+/** SHUVI_CLAUDE_LOGIN_COMMAND: a JSON array of strings, the program then its arguments. */
+function loginCommandFrom(raw: string): { cmd: string; args: string[] } {
+  let argv: unknown;
+  try {
+    argv = JSON.parse(raw);
+  } catch {
+    argv = null;
+  }
+  if (!Array.isArray(argv) || !argv.length || !argv.every((a) => typeof a === "string")) throw new Error("SHUVI_CLAUDE_LOGIN_COMMAND must be a JSON array of strings, e.g. [\"bun\", \"fake-login.ts\"]");
+  return { cmd: argv[0] as string, args: argv.slice(1) as string[] };
 }
 
 function days(name: string, fallback: number): number {

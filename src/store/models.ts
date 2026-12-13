@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, isNull } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull } from "drizzle-orm";
 import type { EffortLevel } from "agent-runtime";
 import type { Db } from "./db.ts";
 import { type Chat } from "./events.ts";
@@ -48,6 +48,16 @@ import { IMMEDIATE } from "./turns.ts";
  *               layer tried); with the levels not recorded, nothing is sent, with a note. The turn records the level
  *               and where it came from (`turns.effort`, `turns.effort_source`).
  *   A SWITCH    keeps a chat's override only if the new model supports it (agent/switch.ts `keepEffortAcross`).
+ *
+ * LOGIN (a `claude` provider's login, which ends after about 30 days and cannot be renewed unattended):
+ *
+ *   ENDED       a turn that fails with Claude Code's "the login has ended" error (`isLoginEndedError`) is closed as NOT
+ *               an attempt and its provider marked (store/turns.ts `pauseForLogin`). While it is marked, chats whose
+ *               model is on it are held (store/turns.ts `heldForLogin`, in the waker and the claim) but for one try every
+ *               ten minutes: their messages wait, they are not given up after the retry cap. A login from the control
+ *               bot clears it (`clearLoginEnded`), as does a turn that works on it again (agent/turn.ts).
+ *   EXPIRY      the end `claude auth status` reports (`recordLoginExpiry`), read by the server (control/login-watch.ts)
+ *               to warn the owner before it comes; `login_warned_for` makes that once per end.
  */
 
 export type Provider = typeof modelProviders.$inferSelect;
@@ -272,6 +282,57 @@ export function chatModel(db: Db, chat: Pick<Chat, "model">): CatalogModel {
   const d = defaultModel(db);
   if (!d) throw new Error("the model catalog has no default model: add one, or pick a model for this chat");
   return d;
+}
+
+/**
+ * Whether a Claude turn's error says its LOGIN has ended (expired, revoked, or not logged in at all), which only a new
+ * `claude auth login` mends, as opposed to a failure a retry may get past. Matched on Claude Code's own texts (its
+ * CLI, 2.1.x): "Failed to authenticate: this login reached its time limit and cannot be renewed. Run `claude auth
+ * login`…", "Login reached its time limit · Please run /login", "Login expired · Please run /login", "OAuth token
+ * revoked · Please run /login", "Not logged in · Please run /login", "Failed to authenticate: OAuth session expired and
+ * could not be refreshed". NOT what a new sign-in does not mend, though it shares their words: "Could not refresh your
+ * login because another Claude Code process is refreshing it" (passes by itself), "Invalid API key · Please run /login"
+ * (a key in the environment, which overrides the login), an organization that does not allow Claude Code, a broker's
+ * failure. Those fail as before.
+ */
+export function isLoginEndedError(error: string): boolean {
+  if (/another Claude Code process is refreshing|Invalid API key|does not allow Claude Code|through the broker/i.test(error)) return false;
+  return /Failed to authenticate|reached its time limit|Login expired|OAuth token revoked|Not logged in|Please run \/login|Run `?claude auth login/i.test(error);
+}
+
+/** The Claude providers whose login has ended (`login_ended_at` set), oldest first. */
+export function loginEndedProviders(db: Pick<Db, "select">): Provider[] {
+  return db
+    .select()
+    .from(modelProviders)
+    .where(and(eq(modelProviders.kind, "claude"), isNotNull(modelProviders.loginEndedAt)))
+    .orderBy(asc(modelProviders.loginEndedAt))
+    .all();
+}
+
+/** A login succeeded: its chats may run again. True when it had been marked ended. */
+export function clearLoginEnded(db: Db, providerId: number): boolean {
+  return (
+    db
+      .update(modelProviders)
+      .set({ loginEndedAt: null, loginEndedError: null })
+      .where(and(eq(modelProviders.id, providerId), isNotNull(modelProviders.loginEndedAt)))
+      .returning({ id: modelProviders.id })
+      .all().length > 0
+  );
+}
+
+/** Record the end of provider `providerId`'s login as `claude auth status` reported it (null: none known). */
+export function recordLoginExpiry(db: Db, providerId: number, expiresAt: string | null): void {
+  db.update(modelProviders).set({ loginExpiresAt: expiresAt }).where(eq(modelProviders.id, providerId)).run();
+}
+
+/** Note that the owner was warned about the login ending at `expiresAt`. False when he already was (for that end). */
+export function markLoginWarned(db: Db, providerId: number, expiresAt: string): boolean {
+  const p = db.select().from(modelProviders).where(eq(modelProviders.id, providerId)).get();
+  if (!p || p.loginWarnedFor === expiresAt) return false;
+  db.update(modelProviders).set({ loginWarnedFor: expiresAt }).where(eq(modelProviders.id, providerId)).run();
+  return true;
 }
 
 /** The model whose row id is `rowId`. */

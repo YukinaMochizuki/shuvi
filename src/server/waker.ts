@@ -6,7 +6,7 @@ import { defaultPolicy, resolveChat, type ChatPolicy, type Policy } from "../pol
 import type { Db } from "../store/db.ts";
 import { raiseAlert } from "../store/control.ts";
 import { allChats, getChat, lastTriggerSeq, triggersAfter, type Chat, type ChatEvent } from "../store/events.ts";
-import { chatLabel, claimTurn, closeNeverStarted, finishTurn, IMMEDIATE, markTerm, markTurn, retryDelayMs, runningTurns, setTurnPid, type WarmClaim } from "../store/turns.ts";
+import { chatLabel, claimTurn, closeNeverStarted, finishTurn, heldForLogin, IMMEDIATE, markTerm, markTurn, retryDelayMs, runningTurns, setTurnPid, type WarmClaim } from "../store/turns.ts";
 import type { RunnerIdentity } from "../store/warm.ts";
 import { isAlive, processStart, signalTurn, signalWarm, type SignalTurn, type SignalWarm, type SpawnTurn } from "./spawn.ts";
 
@@ -212,6 +212,9 @@ export function wakerPass(deps: WakerDeps): { reaped: number[]; started: number[
       trigger = t;
     }
     if (retryDelayMs(db, chat.id, now()) > 0) continue;
+    // Its Claude login has ended (store/models.ts "LOGIN"): its messages wait for a new login rather than fail, but for a
+    // try now and then (store/turns.ts `heldForLogin`; the claim checks it again).
+    if (heldForLogin(db, chat, now())) continue;
     if (hasPendingSwitch(db, chat.id)) continue;
     const caps = deps.capabilities ?? [];
     if (caps.length) {
