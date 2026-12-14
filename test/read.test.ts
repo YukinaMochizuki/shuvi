@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { textOf, type ToolResult } from "agent-runtime";
 import { runTurn } from "../src/agent/turn.ts";
 import { enabledCapabilities } from "../src/capabilities/index.ts";
+import { READ_ANON_BROWSER_SENTENCE, READ_ANON_SENTENCE, readSection } from "../src/capabilities/media/index.ts";
 import { prewarmLinks } from "../src/capabilities/media/links.ts";
 import { prewarmsOf } from "../src/capabilities/media/prewarm.ts";
 import { MAX_READ_IMAGES, readContent, renderRead, SAVE_NOTE } from "../src/capabilities/media/read.ts";
@@ -328,6 +329,28 @@ describe("read_link's errors where the chat has her browser", () => {
     expect(busy).not.toContain("browser_open");
     expect(nothing).toBe("Nothing to read there: nothing at that URL.");
     for (const t of texts) expect(t).not.toContain("browser");
+  });
+
+  test("the reading section: with the browser, one honest sentence pointing to browser_open; without it, the wording as it was", async () => {
+    expect(readSection(false)).toEndWith(
+      "Links are read through the owner's home connection, anonymously: nothing behind a login is ever read. Say so when that is what stops a link, rather than guessing at what it says.",
+    );
+    expect(readSection(false, false, false, true)).toEndWith(
+      "Links are read through the owner's home connection: read_link reads anonymously, so it can't read what is behind a login or shown only to some audiences; you have your own browser, so try `browser_open` (signed in) before saying a link can't be read, rather than guessing at what it says.",
+    );
+    expect(readSection(true, true, true, true)).not.toContain("nothing behind a login is ever read");
+
+    for (const [policy, has, hasNot] of [
+      [MEDIA_AND_BROWSER, READ_ANON_BROWSER_SENTENCE, READ_ANON_SENTENCE],
+      [MEDIA_ONLY, READ_ANON_SENTENCE, READ_ANON_BROWSER_SENTENCE],
+    ] as const) {
+      const p = porch();
+      const db = memDb();
+      ownerSays(db, "hi");
+      const a = await dmTurn(db, p.env({ SHUVI_WEB: "off" }), [{ tool: "pass" }], policyOf(policy));
+      expect(a.calls[0]!.systemPrompt).toContain(has);
+      expect(a.calls[0]!.systemPrompt).not.toContain(hasNot);
+    }
   });
 });
 
