@@ -500,6 +500,24 @@ export const UNAVAILABLE =
 export const READ_UNAVAILABLE =
   "This link can't be read: it is behind a login, private, removed or region-locked, and links are only ever read anonymously, without anyone's account. Say so plainly rather than guessing at what it says.";
 
+/**
+ * `READ_UNAVAILABLE` where the chat has her browser too (`describeRead`'s `browser`): read_link itself is still
+ * anonymous, but her own browser is signed in to her own accounts, so "can't be read" is not yet true.
+ */
+export const READ_UNAVAILABLE_ANON =
+  "read_link couldn't read this link: it reads anonymously, without anyone's account, and the site shows it only behind a login or to some audiences, or it is private, removed or region-locked.";
+
+/**
+ * What read_link's `unavailable`, `upstream_failed` and `upstream_timeout` add where the chat's policy enables the
+ * browser. Never for `rate_limited` (a budget, or the site's backoff): the browser goes out on the same home IP, and
+ * opening the link at once would make the site trust that IP even less.
+ */
+export const READ_BROWSER_HINT =
+  "Your own browser (browser_open) is signed in to your own accounts: try opening the link there before telling anyone it can't be read, and say it can't be read only if the browser can't show it either. Don't guess at what it says.";
+
+/** The codes of `/read` after which read_link points to the browser (`READ_BROWSER_HINT`). */
+export const READ_BROWSER_CODES: readonly string[] = ["unavailable", "upstream_failed", "upstream_timeout"];
+
 /** What the model is told when the site lists subtitles that cannot be read (502 `subs_unparsed`). */
 export const SUBS_UNPARSED =
   "The site lists subtitles for this video, but they couldn't be read. Say so, without claiming the video has no subtitles, and look at it with video_sheet instead.";
@@ -618,10 +636,18 @@ export function describeSongPreview(e: unknown): string {
 /**
  * `describe` for `POST /read` (read_link, save_link, the prewarm's log): the same sentences, said of a link
  * rather than a video where they differ (a login wall, the budget, a type it does not read).
+ *
+ * `browser`: read_link's, in a chat whose policy enables her browser. `unavailable`, `upstream_failed` and
+ * `upstream_timeout` then end with `READ_BROWSER_HINT` (and `unavailable` no longer says links are only ever read
+ * anonymously: `READ_UNAVAILABLE_ANON`); every other code, and every text without `browser`, is unchanged.
  */
-export function describeRead(e: unknown): string {
+export function describeRead(e: unknown, opts: { browser?: boolean } = {}): string {
   if (!(e instanceof PorchkitError)) return describe(e);
   const detail = e.detail.trim().replace(/\.?$/, ".");
+  if (opts.browser && READ_BROWSER_CODES.includes(e.code)) {
+    const said = e.code === "unavailable" ? `${READ_UNAVAILABLE_ANON} (The site said: ${detail})` : describe(e);
+    return `${said} ${READ_BROWSER_HINT}`;
+  }
   switch (e.code) {
     case "unavailable":
       return `${READ_UNAVAILABLE} (The site said: ${detail})`;

@@ -31,6 +31,12 @@ import { probeText, songText } from "./text.ts";
  *          cache) and, where the chat has a computer, that save_link puts the whole text there.
  *   raw    the text, with the same read-on line when cut.
  *
+ * ITS ERRORS are porchkit's (client.ts `describeRead`). Where the chat's policy enables her browser, `unavailable`,
+ * `upstream_failed` and `upstream_timeout` say to try the link with browser_open (her own, signed-in browser) before
+ * telling anyone it can't be read: read_link is anonymous, and a post Threads shows only to some audiences, say, opens
+ * there. `rate_limited` never does (the browser is on the same home IP), nor do the other codes, nor any error
+ * elsewhere (save_link, an image read back, the prewarm's log).
+ *
  * AUTO-READ (autoread.ts) calls this same read_link, its handler through the turn's boundary, before the driver
  * runs, for a message's first two links; what it returns here is what the model then finds after the message, inside a
  * framework part (render.ts `frameworkPart`). One read path: anything read_link renders, auto-read shows the same.
@@ -343,6 +349,8 @@ export interface ReadToolsContext {
   porch: Porchkit;
   /** The chat's computer, when it has one (save_link, and the read-on line's mention of it). */
   computer: ComputerConfig | null;
+  /** The chat's policy enables her browser: read_link's errors that it may get past say to try browser_open first. */
+  browser: boolean;
   joinWaitMs: number;
 }
 
@@ -368,7 +376,7 @@ export function readTools(x: ReadToolsContext): ToolDef[] {
       try {
         ({ answer } = await joinedRead(db, porch, chat.id, turnId, { url: a.url, ...(a.comments ? { comments: a.comments } : {}), ...(a.offset ? { offset: a.offset } : {}), ...(a.video ? { video: a.video } : {}) }, { waitMs: x.joinWaitMs, ...(signal ? { signal } : {}) }));
       } catch (e) {
-        return err(describeRead(e));
+        return err(describeRead(e, { browser: x.browser }));
       }
       if (!answer || !["post", "page", "raw"].includes(answer.kind)) return err("The media service answered with something it should not have (no kind of answer read_link knows); nothing to show.");
       return { content: await readContent(porch, renderRead(answer, { saveable: !!computer }), signal) };
