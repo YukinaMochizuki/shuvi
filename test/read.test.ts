@@ -5,11 +5,12 @@ import { join } from "node:path";
 import { textOf, type ToolResult } from "agent-runtime";
 import { runTurn } from "../src/agent/turn.ts";
 import { enabledCapabilities } from "../src/capabilities/index.ts";
+import { READ_ANON_BROWSER_SENTENCE, READ_ANON_SENTENCE, readSection } from "../src/capabilities/media/index.ts";
 import { prewarmLinks } from "../src/capabilities/media/links.ts";
 import { prewarmsOf } from "../src/capabilities/media/prewarm.ts";
 import { MAX_READ_IMAGES, readContent, renderRead, SAVE_NOTE } from "../src/capabilities/media/read.ts";
 import { capabilityInbound } from "../src/capabilities/types.ts";
-import { describeRead, Porchkit, porchkitConfig, PorchkitError, READ_UNAVAILABLE, type Post, type PostVideo } from "../src/porchkit/client.ts";
+import { describeRead, Porchkit, porchkitConfig, PorchkitError, READ_BROWSER_HINT, READ_UNAVAILABLE, READ_UNAVAILABLE_ANON, type Post, type PostVideo } from "../src/porchkit/client.ts";
 import { parsePolicy, type Policy } from "../src/policy/policy.ts";
 import { recordBatch } from "../src/server/poller.ts";
 import type { Db } from "../src/store/db.ts";
@@ -243,8 +244,113 @@ describe("porchkit's errors, as the model reads them", () => {
     ownerSays(db, "read these");
     const a = await dmTurn(db, p.env({ SHUVI_WEB: "off" }), [{ tool: "read_link", args: { url: "https://x.com/private/status/1" } }, { tool: "read_link", args: { url: "ftp://example.com/x" } }, { tool: "pass" }]);
     expect(a.toolResults[0]!.result.isError).toBe(true);
-    expect(text(a.toolResults[0]!.result)).toStartWith(READ_UNAVAILABLE);
+    expect(text(a.toolResults[0]!.result)).toStartWith(READ_UNAVAILABLE_ANON); // the DM has her browser
     expect(a.toolResults[1]!.result.isError).toBe(true);
+  });
+});
+
+describe("read_link's errors where the chat has her browser", () => {
+  const failed = new PorchkitError(502, "upstream_failed", "the site answered 500.");
+  const slow = new PorchkitError(504, "upstream_timeout", "no answer within 90s.");
+  const walled = new PorchkitError(422, "unavailable", "the Threads post page says the post is restricted for some audiences and cannot be seen logged out (porchkit is anonymous)");
+
+  test("unavailable, upstream_failed and upstream_timeout say to try browser_open first; without the browser they are as before", () => {
+    expect(describeRead(walled)).toBe(
+      `${READ_UNAVAILABLE} (The site said: the Threads post page says the post is restricted for some audiences and cannot be seen logged out (porchkit is anonymous).)`,
+    );
+    expect(describeRead(walled, { browser: false })).toBe(describeRead(walled));
+    expect(describeRead(walled, { browser: true })).toBe(
+      "read_link couldn't read this link: it reads anonymously, without anyone's account, and the site shows it only behind a login or to some audiences, or it is private, removed or region-locked. " +
+        "(The site said: the Threads post page says the post is restricted for some audiences and cannot be seen logged out (porchkit is anonymous).) " +
+        "Your own browser (browser_open) is signed in to your own accounts: try opening the link there before telling anyone it can't be read, and say it can't be read only if the browser can't show it either. Don't guess at what it says.",
+    );
+    // Honest: it never says links are only ever read anonymously, nor to say so plainly, when the browser may read it.
+    expect(describeRead(walled, { browser: true })).not.toContain("only ever read anonymously");
+    expect(describeRead(walled, { browser: true })).not.toContain("Say so plainly");
+
+    expect(describeRead(failed)).toBe("The site (or the downloader) failed: the site answered 500. Trying again later may work.");
+    expect(describeRead(failed, { browser: true })).toBe(`The site (or the downloader) failed: the site answered 500. Trying again later may work. ${READ_BROWSER_HINT}`);
+    expect(describeRead(slow)).toBe("The site did not answer in time: no answer within 90s. Trying again later may work.");
+    expect(describeRead(slow, { browser: true })).toBe(`The site did not answer in time: no answer within 90s. Trying again later may work. ${READ_BROWSER_HINT}`);
+  });
+
+  test("rate_limited (a budget, the site's backoff, a look-ahead) never gets the hint: the browser is on the same home IP; nor do the other codes", () => {
+    const limited = [
+      new PorchkitError(429, "rate_limited", "meta: budget", { reason: "budget" }, 180),
+      new PorchkitError(429, "rate_limited", "meta: backoff", { reason: "backoff" }, 600),
+      new PorchkitError(429, "rate_limited", "meta: speculative", { reason: "speculative" }, 30),
+    ];
+    const others = [
+      new PorchkitError(404, "not_found", "nothing at that URL"),
+      new PorchkitError(415, "unsupported_type", "a PDF", { content_type: "application/pdf" }),
+      new PorchkitError(403, "egress_refused", "the address is not public"),
+      new PorchkitError(400, "bad_request", "offset is past the end"),
+      new PorchkitError(0, "timeout", "no answer within 120s"),
+      new PorchkitError(0, "unreachable", "a TypeError on the way there"),
+    ];
+    for (const e of [...limited, ...others]) {
+      expect(describeRead(e, { browser: true })).toBe(describeRead(e));
+      expect(describeRead(e, { browser: true })).not.toContain("browser_open");
+    }
+    expect(describeRead(limited[1], { browser: true })).toContain("the site asked it to slow down");
+  });
+
+  const MEDIA_ONLY = "chats:\n  dm:\n    tools:\n      media: {}\n";
+  const MEDIA_AND_BROWSER = "chats:\n  dm:\n    tools:\n      media: {}\n      browser: {}\n";
+  const LINKS = ["https://x.com/private/status/1", "https://example.com/broken", "https://example.com/slow", "https://x.com/busy/status/1", "https://nothing.example.com/"];
+  const readAll = async (policy: Policy) => {
+    const p = porch();
+    const db = memDb();
+    ownerSays(db, "read these");
+    const a = await dmTurn(db, p.env({ SHUVI_WEB: "off" }), [...LINKS.map((url) => ({ tool: "read_link", args: { url } })), { tool: "pass" }], policy);
+    return { tools: a.calls[0]!.tools, texts: a.toolResults.slice(0, LINKS.length).map((r) => (expect(r.result.isError).toBe(true), text(r.result))) };
+  };
+
+  test("in a turn: the chat's policy enables the browser, so the three codes point to browser_open, and rate_limited and not_found do not", async () => {
+    const { tools, texts } = await readAll(policyOf(MEDIA_AND_BROWSER));
+    expect(tools).toContain("browser_open");
+    const [walled, broken, slowly, busy, nothing] = texts;
+    expect(walled).toStartWith(READ_UNAVAILABLE_ANON);
+    expect(walled).toEndWith(READ_BROWSER_HINT);
+    expect(broken).toBe(`The site (or the downloader) failed: the site answered 500. Trying again later may work. ${READ_BROWSER_HINT}`);
+    expect(slowly).toBe(`The site did not answer in time: no answer within 90s. Trying again later may work. ${READ_BROWSER_HINT}`);
+    expect(busy).not.toContain("browser_open");
+    expect(busy).toStartWith("Not now: links are read through the owner's home connection");
+    expect(nothing).toBe("Nothing to read there: nothing at that URL.");
+  });
+
+  test("in a turn: a chat whose policy leaves the browser out keeps every text as it was", async () => {
+    const { tools, texts } = await readAll(policyOf(MEDIA_ONLY));
+    expect(tools).not.toContain("browser_open");
+    const [walled, broken, slowly, busy, nothing] = texts;
+    expect(walled).toBe(`${READ_UNAVAILABLE} (The site said: Private video. Sign in if you've been granted access.)`);
+    expect(broken).toBe("The site (or the downloader) failed: the site answered 500. Trying again later may work.");
+    expect(slowly).toBe("The site did not answer in time: no answer within 90s. Trying again later may work.");
+    expect(busy).not.toContain("browser_open");
+    expect(nothing).toBe("Nothing to read there: nothing at that URL.");
+    for (const t of texts) expect(t).not.toContain("browser");
+  });
+
+  test("the reading section: with the browser, one honest sentence pointing to browser_open; without it, the wording as it was", async () => {
+    expect(readSection(false)).toEndWith(
+      "Links are read through the owner's home connection, anonymously: nothing behind a login is ever read. Say so when that is what stops a link, rather than guessing at what it says.",
+    );
+    expect(readSection(false, false, false, true)).toEndWith(
+      "Links are read through the owner's home connection: read_link reads anonymously, so it can't read what is behind a login or shown only to some audiences; you have your own browser, so try `browser_open` (signed in) before saying a link can't be read, rather than guessing at what it says.",
+    );
+    expect(readSection(true, true, true, true)).not.toContain("nothing behind a login is ever read");
+
+    for (const [policy, has, hasNot] of [
+      [MEDIA_AND_BROWSER, READ_ANON_BROWSER_SENTENCE, READ_ANON_SENTENCE],
+      [MEDIA_ONLY, READ_ANON_SENTENCE, READ_ANON_BROWSER_SENTENCE],
+    ] as const) {
+      const p = porch();
+      const db = memDb();
+      ownerSays(db, "hi");
+      const a = await dmTurn(db, p.env({ SHUVI_WEB: "off" }), [{ tool: "pass" }], policyOf(policy));
+      expect(a.calls[0]!.systemPrompt).toContain(has);
+      expect(a.calls[0]!.systemPrompt).not.toContain(hasNot);
+    }
   });
 });
 

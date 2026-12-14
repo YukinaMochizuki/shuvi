@@ -153,8 +153,16 @@ export const PREVIEW_SENTENCE = "A song line ends with its track key: `song_prev
 export const AUTOREAD_SENTENCE =
   'A message\'s links (its first two) may arrive already read: each one\'s content follows the message between "[⚙ #N\'s link, read by the framework …]" and "[⚙ end of #N\'s link]", and you then need not call read_link for it.';
 
-/** The reading part of the section; `computer`: save_link is there; `autoread`: links may arrive already read. */
-export function readSection(computer: boolean, delegated = false, autoread = false): string {
+/** The section's last sentence on what read_link can't read: without her browser, and where the chat's policy enables it. */
+export const READ_ANON_SENTENCE = "Links are read through the owner's home connection, anonymously: nothing behind a login is ever read. Say so when that is what stops a link, rather than guessing at what it says.";
+export const READ_ANON_BROWSER_SENTENCE =
+  "Links are read through the owner's home connection: read_link reads anonymously, so it can't read what is behind a login or shown only to some audiences; you have your own browser, so try `browser_open` (signed in) before saying a link can't be read, rather than guessing at what it says.";
+
+/**
+ * The reading part of the section; `computer`: save_link is there; `autoread`: links may arrive already read;
+ * `browser`: the chat's policy enables her browser (read_link's errors say the same: client.ts `READ_BROWSER_HINT`).
+ */
+export function readSection(computer: boolean, delegated = false, autoread = false, browser = false): string {
   const who = delegated ? "the owner or this group's operators" : "the owner";
   return `## Reading links
 
@@ -162,12 +170,15 @@ To read any link, use \`read_link\`: a social post comes whole (its full text, w
     computer ? `, or have the whole text put on your computer with \`save_link\` (only ${who} can ask for that)` : ""
   }. When a message is followed by "(Prepared: … read_link …)", its link was read already and read_link answers at once.${autoread ? ` ${AUTOREAD_SENTENCE}` : ""}
 
-Links are read through the owner's home connection, anonymously: nothing behind a login is ever read. Say so when that is what stops a link, rather than guessing at what it says.`;
+${browser ? READ_ANON_BROWSER_SENTENCE : READ_ANON_SENTENCE}`;
 }
 
-/** The capability's prompt section; `computer`: the chat has a computer (video_fetch, save_link, sheets of files). */
-export function mediaSection(computer: boolean, delegated = false, autoread = false): string {
-  return `${readSection(computer, computer && delegated, autoread)}\n\n${videoSection(computer, delegated)}`;
+/**
+ * The capability's prompt section; `computer`: the chat has a computer (video_fetch, save_link, sheets of files);
+ * `browser`: the chat's policy enables her browser.
+ */
+export function mediaSection(computer: boolean, delegated = false, autoread = false, browser = false): string {
+  return `${readSection(computer, computer && delegated, autoread, browser)}\n\n${videoSection(computer, delegated)}`;
 }
 
 function videoSection(computer: boolean, delegated = false): string {
@@ -598,10 +609,11 @@ export const media = defineCapability<MediaConfig>({
       },
     };
 
-    const reading = readTools({ db, chat, turnId, porch, computer, joinWaitMs: cfg.joinWaitMs });
+    const reading = readTools({ db, chat, turnId, porch, computer, browser: policyEnables(chatPolicy, "browser"), joinWaitMs: cfg.joinWaitMs });
     return [{ serverName: "shuvi", tools: [...reading, probe, subs, sheet, ...(computer ? [fetchTool] : []), song, preview] as ToolDef[] }];
   },
-  section: (ctx, cfg) => mediaSection(!!cfg.computer && policyEnables(ctx.chatPolicy, "computer"), policyDelegates(ctx.chatPolicy, "media"), !!cfg.autoread),
+  section: (ctx, cfg) =>
+    mediaSection(!!cfg.computer && policyEnables(ctx.chatPolicy, "computer"), policyDelegates(ctx.chatPolicy, "media"), !!cfg.autoread, policyEnables(ctx.chatPolicy, "browser")),
   jobKinds: (cfg) => [fetchJobKind(porchkitOf(cfg), cfg.computer)],
   inbound(event, { db, chatPolicy, wake }, cfg) {
     void startPrewarms(db, porchkitOf(cfg), event, chatPolicy, Date.now(), wake);
