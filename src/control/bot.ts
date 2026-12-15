@@ -46,7 +46,8 @@ const LOGIN_OFF = "Signing in from here is not available in this process.";
  *                    remove one with its models after a confirmation; a key is only ever named, never sent
  *   /login [<provider>]
  *                    sign a Claude login in again from the phone: a card with Anthropic's sign-in link; the code the
- *                    page shows is pasted back here as a plain message (login-cards.ts)
+ *                    page shows is pasted back here as a plain message (login-cards.ts). <provider> may also be a
+ *                    remote login, another service's (`lookout-expert`: lookout's cataloguing expert)
  *   approval buttons recorded through approvals.ts; card buttons (`cd:`) through model-cards.ts; login card buttons
  *   (`lg:`) through login-cards.ts
  *
@@ -98,7 +99,7 @@ export interface ControlDeps {
    * The server's Claude logins (login-cards.ts `LoginDesk`): which wait for a code now, and where a recorded press,
    * command or code goes after the batch commits. Absent: /login and the login buttons answer that it is off.
    */
-  logins?: { waiting(): string[]; act(a: LoginAction): Promise<void> };
+  logins?: { waiting(): string[]; act(a: LoginAction): Promise<void>; remotes?(): { name: string; label: string }[] };
 }
 
 export const CONTROL_COMMANDS = [
@@ -262,7 +263,7 @@ function handleUpdate(db: Db, u: Update, deps: ControlDeps, out: Handled): void 
   if (name === "effort") return guarded(db, (t) => effortCommand(t, key, arg, (a) => findChat(t, a)), failed);
   if (name === "login") {
     if (!deps.logins) return queueReply(db, key, LOGIN_OFF);
-    const a = guarded(db, (t) => loginCommand(t, key, arg), (error) => (failed(error), null));
+    const a = guarded(db, (t) => loginCommand(t, key, arg, deps.logins!.remotes?.() ?? []), (error) => (failed(error), null));
     if (a) out.logins.push(a);
     return;
   }

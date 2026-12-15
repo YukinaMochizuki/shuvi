@@ -14,6 +14,10 @@ import { controlCards, controlMessages } from "../src/store/schema.ts";
 import { pauseForLogin, claimTurn } from "../src/store/turns.ts";
 import { registerWarm, warmRunnerFor } from "../src/store/warm.ts";
 import { dmUpdate, memDb, OWNER, ownerChatId, ownerSays } from "./helpers.ts";
+import { ExpertLogin, expertLoginOf, expertNotice } from "../src/capabilities/lookout/expert-login.ts";
+import { lookout, lookoutConfig, lookoutOf } from "../src/capabilities/lookout/index.ts";
+import { Lookout } from "../src/capabilities/lookout/client.ts";
+import { FakeLookout, LOOKOUT_LOGIN_TOKEN } from "./fake-lookout.ts";
 
 const FAKE = join(import.meta.dir, "fake-claude-login.ts");
 const ENDED = "Failed to authenticate: this login reached its time limit and cannot be renewed. Run `claude auth login` to sign in again";
@@ -349,3 +353,124 @@ describe("LoginWatch: a login's end, ahead of time", () => {
   });
 });
 
+
+// ---- a remote login: lookout's expert's own Claude login, through lookout's API -------------------------------
+
+describe("lookout's expert's login, on the same cards", () => {
+  const fakes: FakeLookout[] = [];
+  afterEach(() => {
+    for (const f of fakes.splice(0)) f.stop();
+  });
+
+  function remoteWorld(): World & { lookout: FakeLookout; expert: ExpertLogin } {
+    const db = memDb();
+    const dir = mkdtempSync(join(tmpdir(), "shuvi-login-"));
+    seedModels(db, { claudeConfigDir: dir, model: "opus" });
+    const l = new FakeLookout();
+    fakes.push(l);
+    const cfg = lookoutConfig(l.env({ SHUVI_INBOUND_LOOKOUT_TOKEN: "inbound-token-0123456789", SHUVI_LOOKOUT_LOGIN_TOKEN: LOOKOUT_LOGIN_TOKEN }))!;
+    const expert = new ExpertLogin(new Lookout({ ...cfg, token: cfg.loginToken! }), { pollMs: 10 });
+    const w = { db, dir, kicks: 0, signals: [] as number[], lookout: l, expert } as World & { lookout: FakeLookout; expert: ExpertLogin };
+    w.desk = new LoginDesk({
+      db,
+      logins: new ClaudeLogins({ program: () => ({ cmd: process.execPath, args: [FAKE] }) }),
+      kickWaker: () => w.kicks++,
+      remote: [expert],
+      timeZone: "UTC",
+    });
+    desks.push(w.desk);
+    w.deps = { ownerId: OWNER, commit: "abc", timeZone: "UTC", logins: w.desk };
+    let u = 1;
+    w.next = () => u++;
+    return w;
+  }
+
+  const notice = async (w: World, state: "ended" | "ending", expiresAt: string | null) => {
+    const [route] = lookout.hookRoutes!({ ...lookoutConfig({ SHUVI_LOOKOUT_URL: "http://x", SHUVI_LOOKOUT_TOKEN: "t" })!, noticeToken: "inbound-token-0123456789" });
+    const res = await route!.handle(new Request("http://shuvi/lookout/expert-login", { method: "POST" }), JSON.stringify({ state, expires_at: expiresAt }), { db: w.db });
+    expect(res.status).toBe(200);
+  };
+
+  test("its notice opens one card carrying the link; the pasted code goes to lookout's relay and nowhere else", async () => {
+    const w = remoteWorld();
+    await notice(w, "ended", null);
+    expect(await w.desk.pass()).toBe(1);
+    expect(await w.desk.pass()).toBe(0);
+    const [card] = cards(w.db);
+    expect(stateOf(card!)).toMatchObject({ provider: "lookout-expert", remote: "lookout's expert", why: "ended", step: "waiting" });
+    expect(card!.text).toContain("lookout's expert's login has ended. It waits, and runs again once it is signed in.");
+    expect(card!.text).toContain("1. Open https://claude.com/cai/oauth/authorize?code=true&client_id=expert");
+    expect(w.lookout.of("/v1/expert/login").map((c) => `${c.method} ${c.context}`)).toEqual(["POST owner"]);
+    // A malformed code is asked for again on the same card.
+    await say(w, "bad");
+    expect(stateOf(cards(w.db)[0]!)).toMatchObject({ step: "waiting", message: "Invalid code. Please make sure the full code was copied" });
+    // The good one: signed in, the card closes, the notice is spent.
+    const before = { events: JSON.stringify(w.db.$client.query("select * from chat_events").all()) };
+    await say(w, "good-0123456789SECRET");
+    const [done] = cards(w.db);
+    expect(done!.status).toBe("closed");
+    expect(done!.text).toBe("lookout's expert's login is signed in again. It runs again.");
+    expect(w.lookout.codes).toEqual(["bad", "good-0123456789SECRET"]);
+    expect(expertNotice(w.db)).toBeNull();
+    expect(await w.desk.pass()).toBe(0);
+    // Nothing of shuvi's own waited on it; and the code is in no control message, no chat event, no reply.
+    expect(w.kicks).toBe(0);
+    expect(getProvider(w.db, "claude")!.loginEndedAt).toBeNull();
+    expect(JSON.stringify(w.db.select().from(controlMessages).all())).not.toContain("SECRET");
+    expect(JSON.stringify(w.db.$client.query("select * from chat_events").all())).toBe(before.events);
+    expect(JSON.stringify(cards(w.db))).not.toContain("SECRET");
+  });
+
+  test("an end coming soon is an offer; Log in now starts it; a slow exchange is read until it ends", async () => {
+    const w = remoteWorld();
+    await notice(w, "ending", "2026-12-20T09:00:00Z");
+    await w.desk.pass();
+    const [offer] = cards(w.db);
+    expect(stateOf(offer!)).toMatchObject({ why: "warning", step: "offer" });
+    expect(offer!.text).toContain("lookout's expert's login ends on ");
+    expect(offer!.keyboard.flat().map((b) => b.text)).toEqual(["Log in now", "Later"]);
+    await press(w, button(w.db, "Log in now"));
+    expect(stateOf(cards(w.db)[0]!).step).toBe("waiting");
+    await say(w, "slow-good-abc");
+    expect(cards(w.db)[0]!.text).toBe("lookout's expert's login is signed in again. It runs again.");
+    expect(w.lookout.of("/v1/expert/login").filter((c) => c.method === "GET")).toHaveLength(1);
+  });
+
+  test("/login lookout-expert opens its card by hand; with a Claude login waiting too, a reply says which", async () => {
+    const w = remoteWorld();
+    await say(w, "/login lookout-expert");
+    expect(stateOf(cards(w.db)[0]!)).toMatchObject({ provider: "lookout-expert", why: "asked", step: "waiting" });
+    endLogin(w);
+    await w.desk.pass();
+    expect(w.desk.waiting().sort()).toEqual(["claude", "lookout-expert"]);
+    await say(w, "good-x");
+    expect(replies(w.db).at(-1)).toBe('Logins "claude", "lookout-expert" are waiting for a code: reply to the card the code is for.');
+    expect(w.lookout.codes).toEqual([]);
+    await say(w, "/login nobody");
+    expect(replies(w.db).at(-1)).toBe('No provider "nobody". /models lists them; lookout-expert is signed in here too.');
+  });
+
+  test("the relay is driven with the control bot's own login token, never the tools' token; none without it", async () => {
+    const l = new FakeLookout();
+    fakes.push(l);
+    expect(expertLoginOf(lookoutConfig(l.env({ SHUVI_INBOUND_LOOKOUT_TOKEN: "inbound-token-0123456789" })))).toBeNull();
+    const e = expertLoginOf(lookoutConfig(l.env({ SHUVI_INBOUND_LOOKOUT_TOKEN: "inbound-token-0123456789", SHUVI_LOOKOUT_LOGIN_TOKEN: LOOKOUT_LOGIN_TOKEN })))!;
+    expect((await e.start()).state).toBe("waiting_code");
+    expect((await e.submit("good-x")).state).toBe("done");
+    expect(l.of("/v1/expert/login").every((c) => c.login && c.context === "owner")).toBe(true);
+    // The tools' token is refused there, as lookout refuses the contact role.
+    const tools = new ExpertLogin(lookoutOf(lookoutConfig(l.env())!));
+    const v = await tools.start();
+    expect(v.state).toBe("failed");
+    expect(v.message).toContain("403");
+  });
+
+  test("lookout without an expert: the card says so, with New link", async () => {
+    const w = remoteWorld();
+    w.lookout.failNext(503, "no expert is configured (LOOKOUT_EXPERT_URL)");
+    await say(w, "/login lookout-expert");
+    const [card] = cards(w.db);
+    expect(stateOf(card!).step).toBe("failed");
+    expect(card!.text).toContain("Signing in did not work: lookout has no expert configured");
+  });
+});

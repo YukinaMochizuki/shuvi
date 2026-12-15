@@ -16,6 +16,16 @@ export interface LookoutConfig {
   ownerId: number | null;
   /** How long one call may take. */
   timeoutMs: number;
+  /**
+   * The token lookout's expert sends its login notice with (`SHUVI_INBOUND_LOOKOUT_TOKEN`, the inbound source `lookout`'s
+   * own): with it, the hook route `/lookout/expert-login` is served (expert-login.ts).
+   */
+  noticeToken?: string | null;
+  /**
+   * shuvi's control bot's own token at lookout (`SHUVI_LOOKOUT_LOGIN_TOKEN`, lookout's `login` role): the one that
+   * renews the expert's login, and calls nothing else. Never the model's tools' token.
+   */
+  loginToken?: string | null;
 }
 
 /** A non-2xx answer: lookout's status and its `error` sentence. */

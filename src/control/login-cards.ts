@@ -35,6 +35,13 @@ import { ClaudeLogins, type LoginView } from "./claude-login.ts";
  * Buttons are `lg:<card>:<version>:<action>` (n new link / log in now, x cancel / later); a press from an older version
  * of the card, or on a closed card, changes nothing. A press and a code are RECORDED in the batch's transaction (the
  * card moves to its next step there) and ACTED on by the desk after the batch commits (`LoginAction`).
+ *
+ * A REMOTE login (`RemoteLogin`) is another service's Claude login that the same cards renew: lookout's cataloguing
+ * expert runs on its own login, relayed by the expert's `claude auth login` behind lookout's API
+ * (capabilities/lookout/expert-login.ts). Its service tells it ends or has ended (a notice), the pass opens its card
+ * (with the link at once for an ended one, an offer for one ending), `/login <name>` opens one by hand, and the code
+ * pasted here goes to that service's relay, as a Claude login's goes to the CLI's stdin: never a chat event, never a
+ * log line, never the model. Signed in, its service resumes by itself; no chat of shuvi's waited on it.
  */
 
 export const LOGIN_PREFIX = "lg:";
@@ -46,6 +53,8 @@ export type LoginStep = "offer" | "starting" | "waiting" | "checking" | "done" |
 
 export interface LoginCardState {
   provider: string;
+  /** A remote login (`RemoteLogin`): how its card names it. */
+  remote?: string;
   /** Why it was opened: the login ended, the owner asked, or its end is near. */
   why: "ended" | "asked" | "warning";
   step: LoginStep;
@@ -65,9 +74,39 @@ export type LoginAction = { kind: "start"; cardId: number } | { kind: "cancel"; 
 export const LOGIN_CLOSED = "This card is closed.";
 export const LOGIN_USAGE = "Usage: /login [<provider>]: sign a Claude login in again. /status names any that have ended.";
 
+/**
+ * A login of another service's, renewed by these cards through that service's API (lookout's expert:
+ * capabilities/lookout/expert-login.ts). The service runs the official `claude auth login`; this only carries the
+ * link out and the code in.
+ */
+export interface RemoteLogin {
+  /** What `/login` takes, and the card's provider. */
+  readonly name: string;
+  /** How a card names it ("lookout's expert"). */
+  readonly label: string;
+  start(): Promise<LoginView>;
+  submit(code: string): Promise<LoginView>;
+  cancel(): void;
+  waiting(): boolean;
+  /** Who is told of a change that was not a method's answer (its link expired). */
+  setOnChange(fn: (v: LoginView) => void): void;
+  /** What its service last said of its login: a card answers each notice once (by its key). */
+  notice(db: Db): { key: string; why: "ended" | "warning"; endsAt: string | null } | null;
+  /** Signed in again: its notice is spent. */
+  done(db: Db): void;
+}
+
+/** How a card names its login. */
+const who = (s: LoginCardState) => (s.remote ? `${s.remote}'s login` : `Claude login "${s.provider}"`);
+
 const stateOf = (c: Card) => c.state as unknown as LoginCardState;
 
 function header(db: Db, s: LoginCardState): string {
+  if (s.remote) {
+    if (s.why === "ended") return `${s.remote}'s login has ended. It waits, and runs again once it is signed in.`;
+    if (s.why === "warning" && s.endsText) return `${s.remote}'s login ends ${s.endsText}. Renew it now and nothing stops; it keeps running meanwhile.`;
+    return `${s.remote}'s login.`;
+  }
   const p = getProvider(db, s.provider);
   if (p?.loginEndedAt) return `Claude login "${s.provider}" has ended. Chats on it are waiting; what they were sent is answered once it is signed in again.`;
   if (s.why === "warning" && s.endsText) return `Claude login "${s.provider}" ends ${s.endsText}. Renew it now and nothing stops; turns keep running meanwhile.`;
@@ -101,7 +140,7 @@ export function renderLogin(db: Db, card: Pick<Card, "id" | "version">, s: Login
     case "checking":
       return { text: `${head}\n\nChecking the code…`, keyboard: [] };
     case "done":
-      return { text: `Claude login "${s.provider}" is signed in again.${s.message ? ` ${s.message}` : ""}`, keyboard: [] };
+      return { text: `${who(s)} is signed in again.${s.message ? ` ${s.message}` : ""}`, keyboard: [] };
     case "failed":
       return { text: `${head}\n\nSigning in did not work: ${s.message ?? "unknown"}`, keyboard: again };
     case "closed":
@@ -176,11 +215,16 @@ function defaultLogin(db: Db): Provider | undefined {
  * `/login [<provider>]`: open a card for that Claude login and ask the desk to start it. Inside the batch's
  * transaction; returns the action, or null after a reply saying why not.
  */
-export function loginCommand(db: Db, key: string, arg: string): LoginAction | null {
+export function loginCommand(db: Db, key: string, arg: string, remotes: readonly { name: string; label: string }[] = []): LoginAction | null {
   const name = arg.trim();
+  const remote = remotes.find((r) => r.name === name);
+  if (remote) {
+    const card = openLoginCard(db, { provider: remote.name, remote: remote.label, why: "asked", step: "starting" }, key);
+    return card ? { kind: "start", cardId: card.id } : null;
+  }
   const p = name ? getProvider(db, name) : defaultLogin(db);
   if (!p) {
-    queueReply(db, key, name ? `No provider "${name}". /models lists them.` : `Name the login: ${LOGIN_USAGE}`);
+    queueReply(db, key, name ? `No provider "${name}". /models lists them${remotes.length ? `; ${remotes.map((r) => r.name).join(", ")} ${remotes.length === 1 ? "is" : "are"} signed in here too` : ""}.` : `Name the login: ${LOGIN_USAGE}`);
     return null;
   }
   if (p.kind !== "claude") {
@@ -205,13 +249,14 @@ export function pressLogin(db: Db, data: string): { answer: string; action?: Log
   if (!m || !card || card.status !== "open" || card.version !== Number(m[2])) return { answer: LOGIN_CLOSED };
   const s = stateOf(card);
   if (m[3] === "x") {
-    const ended = !!getProvider(db, s.provider)?.loginEndedAt;
+    const ended = s.remote ? s.why === "ended" : !!getProvider(db, s.provider)?.loginEndedAt;
+    const waits = s.remote ? `${s.remote} keeps waiting` : `Chats on "${s.provider}" keep waiting`;
     closeCard(
       db,
       card,
       s.step === "offer"
-        ? `Claude login "${s.provider}" ends ${s.endsText ?? "soon"}. /login ${s.provider} renews it whenever you like.`
-        : `Cancelled.${ended ? ` Chats on "${s.provider}" keep waiting; /login ${s.provider} gives a new link.` : ""}`,
+        ? `${who(s)} ends ${s.endsText ?? "soon"}. /login ${s.provider} renews it whenever you like.`
+        : `Cancelled.${ended ? ` ${waits}; /login ${s.provider} gives a new link.` : ""}`,
     );
     return { answer: "", action: { kind: "cancel", cardId: card.id } };
   }
@@ -232,6 +277,10 @@ export interface LoginDeskDeps {
   signalWarm?: SignalWarm;
   /** After a login succeeded (control/login-watch.ts reads its new end). */
   afterLogin?: (provider: Provider) => Promise<void> | void;
+  /** Other services' logins the cards renew too (`RemoteLogin`). */
+  remote?: readonly RemoteLogin[];
+  /** The clock a card states an end in (default UTC). */
+  timeZone?: string;
 }
 
 /**
@@ -246,11 +295,21 @@ export class LoginDesk {
   constructor(private readonly deps: LoginDeskDeps) {
     this.logins = deps.logins ?? new ClaudeLogins();
     this.logins.setOnChange((v) => this.changed(v));
+    for (const r of deps.remote ?? []) r.setOnChange((v) => this.changed(v));
+  }
+
+  private remoteOf(name: string): RemoteLogin | undefined {
+    return (this.deps.remote ?? []).find((r) => r.name === name);
+  }
+
+  /** The remote logins, as `/login` names them. */
+  remotes(): { name: string; label: string }[] {
+    return (this.deps.remote ?? []).map((r) => ({ name: r.name, label: r.label }));
   }
 
   /** The providers whose login waits for a code (control/bot.ts: a plain message is then a code). */
   waiting(): string[] {
-    return this.logins.waiting();
+    return [...this.logins.waiting(), ...(this.deps.remote ?? []).filter((r) => r.waiting()).map((r) => r.name)];
   }
 
   /**
@@ -293,8 +352,42 @@ export class LoginDesk {
       }, IMMEDIATE);
       if (card) opened.push(card.id);
     }
-    for (const id of opened) await this.start(id);
+    opened.push(...this.remoteNotices());
+    for (const id of opened) {
+      const card = getLoginCard(db, id);
+      if (card && stateOf(card).step === "starting") await this.start(id);
+    }
     return opened.length;
+  }
+
+  /**
+   * A card for each remote login's notice not answered yet: an ended login's card starts its login at once (the first
+   * message already carries the link); one ending soon is an offer. A login already under way carries on.
+   */
+  private remoteNotices(): number[] {
+    const { db } = this.deps;
+    const opened: number[] = [];
+    for (const r of this.deps.remote ?? []) {
+      const n = r.notice(db);
+      if (!n) continue;
+      const card = db.transaction((tx) => {
+        const t = tx as unknown as Db;
+        const open = openLoginCards(t, r.name);
+        const active = open.find((c) => ["starting", "waiting", "checking"].includes(stateOf(c).step));
+        if (active) {
+          if (n.why === "ended" && stateOf(active).why !== "ended") setLoginCard(t, active, { ...stateOf(active), why: "ended" });
+          return null;
+        }
+        const endsText = n.endsAt ? `on ${formatTime(n.endsAt, this.deps.timeZone ?? "UTC")}` : null;
+        const state: LoginCardState =
+          n.why === "ended" ? { provider: r.name, remote: r.label, why: "ended", step: "starting" } : { provider: r.name, remote: r.label, why: "warning", step: "offer", endsAt: n.endsAt, endsText };
+        const made = openLoginCard(t, state, `remote-login:${r.name}:${n.key}`);
+        if (made) for (const c of open) setLoginCard(t, c, { ...stateOf(c), step: "closed", text: "Superseded by a newer card." });
+        return made;
+      }, IMMEDIATE);
+      if (card) opened.push(card.id);
+    }
+    return opened;
   }
 
   /**
@@ -306,7 +399,7 @@ export class LoginDesk {
     const { db } = this.deps;
     for (const card of openLoginCards(db)) {
       const s = stateOf(card);
-      if (s.why !== "ended" || s.step === "checking" || getProvider(db, s.provider)?.loginEndedAt) continue;
+      if (s.remote || s.why !== "ended" || s.step === "checking" || getProvider(db, s.provider)?.loginEndedAt) continue;
       if (this.bound.get(s.provider) === card.id) this.cancel(card.id);
       this.edit(card.id, (c) => closeCard(db, c, `Claude login "${s.provider}" works again (signed in outside this card). Chats on it carry on.`));
     }
@@ -329,18 +422,20 @@ export class LoginDesk {
     const card = getLoginCard(db, cardId);
     if (!card || card.status !== "open") return;
     const s = stateOf(card);
-    const p = getProvider(db, s.provider);
-    if (!p || p.kind !== "claude") {
+    const remote = this.remoteOf(s.provider);
+    const p = remote ? undefined : getProvider(db, s.provider);
+    if (!remote && (!p || p.kind !== "claude")) {
       this.edit(cardId, (c) => closeCard(db, c, `"${s.provider}" is no longer a Claude login here.`));
       return;
     }
+    const name = remote ? remote.name : p!.name;
     // This card is the one the login answers to now; an older card of the same login is superseded.
-    const before = this.bound.get(p.name);
-    this.bound.set(p.name, cardId);
-    if (before !== undefined && before !== cardId) this.logins.cancel(p.name);
-    for (const other of openLoginCards(db, p.name)) if (other.id !== cardId) this.edit(other.id, (c) => closeCard(db, c, "Superseded by a newer card."));
-    const v = await this.logins.start({ name: p.name, configDir: p.configDir });
-    if (this.bound.get(p.name) !== cardId) return; // another card took the login over meanwhile
+    const before = this.bound.get(name);
+    this.bound.set(name, cardId);
+    if (before !== undefined && before !== cardId) (remote ? remote.cancel() : this.logins.cancel(name));
+    for (const other of openLoginCards(db, name)) if (other.id !== cardId) this.edit(other.id, (c) => closeCard(db, c, "Superseded by a newer card."));
+    const v = await (remote ? remote.start() : this.logins.start({ name: p!.name, configDir: p!.configDir }));
+    if (this.bound.get(name) !== cardId) return; // another card took the login over meanwhile
     this.edit(cardId, (c) =>
       v.state === "waiting_code"
         ? setLoginCard(db, c, { ...stateOf(c), step: "waiting", url: v.url, message: null })
@@ -352,7 +447,9 @@ export class LoginDesk {
   private cancel(cardId: number): void {
     for (const [provider, bound] of this.bound) {
       if (bound !== cardId) continue;
-      this.logins.cancel(provider);
+      const remote = this.remoteOf(provider);
+      if (remote) remote.cancel();
+      else this.logins.cancel(provider);
       this.bound.delete(provider);
     }
   }
@@ -363,7 +460,7 @@ export class LoginDesk {
    */
   private async code(text: string, replyTo: number | null): Promise<void> {
     const { db } = this.deps;
-    const waiting = this.logins.waiting();
+    const waiting = this.waiting();
     let provider: string | undefined;
     if (replyTo != null) {
       for (const [name, cardId] of this.bound) if (cardMessage(db, cardId)?.tgMessageId === replyTo) provider = name;
@@ -379,7 +476,8 @@ export class LoginDesk {
     this.edit(cardId, (c) => setLoginCard(db, c, { ...stateOf(c), step: "checking", message: null }, { step: true }));
     let v: LoginView;
     try {
-      v = await this.logins.submit(provider!, text);
+      const remote = this.remoteOf(provider!);
+      v = await (remote ? remote.submit(text) : this.logins.submit(provider!, text));
     } catch (e) {
       v = { provider: provider!, state: "failed", url: null, message: e instanceof Error ? e.message : String(e) };
     }
@@ -394,6 +492,13 @@ export class LoginDesk {
   private async done(provider: string, cardId: number): Promise<void> {
     const { db } = this.deps;
     this.bound.delete(provider);
+    const remote = this.remoteOf(provider);
+    if (remote) {
+      // Its service resumes by itself; its notice is spent, so the next end is told again.
+      db.transaction((tx) => remote.done(tx as unknown as Db), IMMEDIATE);
+      this.edit(cardId, (c) => setLoginCard(db, c, { ...stateOf(c), step: "done", message: "It runs again." }));
+      return;
+    }
     const p = getProvider(db, provider);
     const resumed = p ? resumeLogin(db, p, this.deps.signalWarm) : false;
     this.edit(cardId, (c) => setLoginCard(db, c, { ...stateOf(c), step: "done", message: resumed ? "Chats on it carry on now." : null }));

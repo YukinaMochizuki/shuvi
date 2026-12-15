@@ -52,6 +52,8 @@ import { CONTROL_COMMANDS, controlPollOnce, controlSendPass, deployedCommit, out
 import { switchCardPass } from "../control/model-cards.ts";
 import { ClaudeLogins } from "../control/claude-login.ts";
 import { LoginDesk } from "../control/login-cards.ts";
+import { expertLoginOf } from "../capabilities/lookout/expert-login.ts";
+import type { LookoutConfig } from "../capabilities/lookout/client.ts";
 import { LoginWatch } from "../control/login-watch.ts";
 import { enabledCapabilities } from "../capabilities/index.ts";
 import { capabilityInbound, capabilityLoops } from "../capabilities/types.ts";
@@ -287,11 +289,16 @@ void loop("login-expiry", async () => void (await loginWatch.expiries()), LOGIN_
 if (cfg.controlBotToken) {
   const control = new Api(cfg.controlBotToken, cfg.controlApiRoot ? { apiRoot: cfg.controlApiRoot } : undefined);
   // Claude logins signed in again from the owner's phone (control/login-cards.ts): a card as soon as one has ended.
+  // lookout's expert's own Claude login too, renewed on the same cards through lookout's API (lookout/expert-login.ts),
+  // where the expert is wired to shuvi (its inbound token and the control bot's own lookout login token are set).
+  const lookoutCfg = capabilities.find((c) => c.capability.id === "lookout")?.config as LookoutConfig | undefined;
   loginDesk = new LoginDesk({
     db,
     kickWaker: () => wakeWaker.kick(),
     logins: new ClaudeLogins(cfg.loginProgram ? { program: () => cfg.loginProgram! } : {}),
     afterLogin: (p) => loginWatch.afterLogin(p),
+    remote: [expertLoginOf(lookoutCfg)].filter((r) => r !== null),
+    timeZone: cfg.timeZone,
   });
   const desk = loginDesk;
   const reset = desk.boot();

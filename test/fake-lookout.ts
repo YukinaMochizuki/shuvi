@@ -5,6 +5,8 @@
  */
 
 export const LOOKOUT_TOKEN = "lookout-fake-token-0123456789";
+/** The control bot's own token: lookout's `login` role, the expert's login endpoints and nothing else. */
+export const LOOKOUT_LOGIN_TOKEN = "lookout-login-token-0123456789";
 
 export interface LookoutCall {
   method: string;
@@ -12,6 +14,8 @@ export interface LookoutCall {
   /** The `X-Lookout-Context` header, or null when the call did not send one (the shared context). */
   context: string | null;
   authed: boolean;
+  /** It came with the login token. */
+  login?: boolean;
   body: Record<string, unknown> | null;
 }
 
@@ -25,6 +29,13 @@ export class FakeLookout {
   readonly calls: LookoutCall[] = [];
   /** Contacts by lookout's key: the first body, and how many times it was posted. */
   readonly contacts = new Map<string, { body: Record<string, unknown>; posts: number }>();
+  /** Requests filed, by what was asked (a declined one answers 409 with its reason). */
+  readonly requests = new Map<string, { id: string; state: string; reason?: string }>();
+  /** Answers written, by question id. */
+  readonly answers = new Map<string, string>();
+  /** The expert's login relay, as lookout forwards it: its state, and every code it was handed. */
+  relay: { state: string; url: string | null; message: string | null } = { state: "idle", url: null, message: null };
+  readonly codes: string[] = [];
   private readonly failures: { status: number; error: string }[] = [];
   private readonly server: ReturnType<typeof Bun.serve>;
 
@@ -57,9 +68,14 @@ export class FakeLookout {
     const u = new URL(req.url);
     const text = req.method === "POST" ? await req.text() : "";
     const body = text ? (JSON.parse(text) as Record<string, unknown>) : null;
-    const call: LookoutCall = { method: req.method, path: u.pathname, context: req.headers.get("x-lookout-context"), authed: req.headers.get("authorization") === `Bearer ${LOOKOUT_TOKEN}`, body };
+    const auth = req.headers.get("authorization");
+    const loginToken = auth === `Bearer ${LOOKOUT_LOGIN_TOKEN}`;
+    const call: LookoutCall = { method: req.method, path: u.pathname, context: req.headers.get("x-lookout-context"), authed: auth === `Bearer ${LOOKOUT_TOKEN}` || loginToken, login: loginToken, body };
     this.calls.push(call);
     if (!call.authed) return Response.json({ error: "a bearer token is required" }, { status: 401 });
+    // As lookout's roles: the login token calls the login endpoints only, and only it (or the owner) may.
+    const loginPath = u.pathname.startsWith("/v1/expert/login");
+    if (loginToken !== loginPath) return Response.json({ error: "this token's role may not make this call" }, { status: 403 });
     const fail = this.failures.shift();
     if (fail) return Response.json({ error: fail.error }, { status: fail.status });
     const owner = call.context === "owner";
@@ -105,6 +121,40 @@ export class FakeLookout {
       }
       this.contacts.set(key, { body: b, posts: 1 });
       return Response.json({ id: "c", ext_key: key, created: true, scope: b.scope }, { status: 201 });
+    }
+    if (route === "POST /v1/requests") {
+      if (!owner) return Response.json({ error: "this is owner scope" }, { status: 403 });
+      const what = String(body!.what);
+      const had = this.requests.get(what);
+      if (had?.state === "declined") return Response.json({ error: `this was asked before and declined (request ${had.id}): ${had.reason}` }, { status: 409 });
+      if (had) return Response.json({ id: had.id, created: false, attrs: { state: had.state } });
+      const r = { id: `r${this.requests.size + 1}`, state: "open" };
+      this.requests.set(what, r);
+      return Response.json({ id: r.id, created: true, attrs: { ...body, state: "open" } }, { status: 201 });
+    }
+    const answered = /^POST \/v1\/questions\/([^/]+)\/answer$/.exec(route);
+    if (answered) {
+      if (!owner) return Response.json({ error: "this is owner scope" }, { status: 403 });
+      if (answered[1] === "dropped") return Response.json({ error: "question dropped was dropped: moot" }, { status: 409 });
+      this.answers.set(decodeURIComponent(answered[1]!), String(body!.answer));
+      return Response.json({ id: answered[1], updated: true });
+    }
+    if (route.startsWith("POST /v1/expert/login") || route === "GET /v1/expert/login") {
+      if (!owner) return Response.json({ error: "this is owner scope" }, { status: 403 });
+      if (route === "POST /v1/expert/login") this.relay = { state: "waiting_code", url: "https://claude.com/cai/oauth/authorize?code=true&client_id=expert", message: null };
+      if (route === "POST /v1/expert/login/code") {
+        if (this.relay.state !== "waiting_code") return Response.json({ error: "no login is waiting for a code: start one first" }, { status: 409 });
+        const code = String(body!.code);
+        this.codes.push(code);
+        if (code.startsWith("good-")) this.relay = { state: "done", url: this.relay.url, message: null };
+        else if (code.startsWith("slow-good-")) this.relay = { state: "exchanging", url: this.relay.url, message: null };
+        else if (code === "refused") this.relay = { state: "failed", url: null, message: "OAuth error: invalid_grant" };
+        else this.relay = { ...this.relay, message: "Invalid code. Please make sure the full code was copied" };
+        const answer = { ...this.relay, logged_in: this.relay.state === "done", expires_at: null, paused: this.relay.state !== "done" };
+        if (this.relay.state === "exchanging") this.relay = { ...this.relay, state: "done" }; // done by the next read
+        return Response.json(answer);
+      }
+      return Response.json({ ...this.relay, logged_in: this.relay.state === "done", expires_at: null, paused: this.relay.state !== "done" });
     }
     return Response.json({ error: "no such route" }, { status: 404 });
   }

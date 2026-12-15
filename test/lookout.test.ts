@@ -12,7 +12,8 @@ import { contextOf, lookout, lookoutConfig, lookoutOf } from "../src/capabilitie
 import { backoffMs, contactBody, drainContacts, keepContact, MAX_EXCERPT, MAX_ROWS, MAX_TRIES, ownerAsked, PAGE_KEY, queued, type ContactBody } from "../src/capabilities/lookout/contacts.ts";
 import { readTools } from "../src/capabilities/media/read.ts";
 import { prewarmsOf } from "../src/capabilities/media/prewarm.ts";
-import { capabilityInbound, contactReporter, defineCapability, reportContact, type EnabledCapability, type TurnContext } from "../src/capabilities/types.ts";
+import { capabilityInbound, capabilityOwnerOnly, contactReporter, defineCapability, reportContact, type EnabledCapability, type TurnContext } from "../src/capabilities/types.ts";
+import { expertNotice } from "../src/capabilities/lookout/expert-login.ts";
 import { Porchkit, porchkitConfig } from "../src/porchkit/client.ts";
 import { parsePolicy, resolveChat, type Policy } from "../src/policy/policy.ts";
 import { recordBatch } from "../src/server/poller.ts";
@@ -512,5 +513,60 @@ describe("browser visits", () => {
     // The same page with another code is not a new address.
     expect(keepContact(db, OWNER, { via: "browser", url: "https://login.example.com/callback?code=OTHER", title: "Signed in", action: "click" }, ctx)).toBeNull();
     expect(JSON.stringify(rows(db))).not.toContain("SECRET123");
+  });
+});
+
+// ---- the cataloguing expert: the owner's requests and answers, its login notice -----------------------------
+
+describe("lookout's expert", () => {
+  test("lookout_request and lookout_answer act for the owner only, in lookout's owner context whatever the chat", async () => {
+    const l = look();
+    const db = memDb();
+    expect(lookout.ownerOnly).toEqual(["lookout_request", "lookout_answer"]);
+    expect(capabilityOwnerOnly([{ capability: lookout, config: lookout.enable(l.env())! }])).toEqual(new Set(["lookout_request", "lookout_answer"]));
+    // Asked in a group, it is still his request: owner context. But what it says there tells the group nothing of
+    // the owner's request: no id, no state, never the expert's reason.
+    const g = lookoutTools(db, l, ensureChat(db, { id: GROUP, kind: "group", title: "Friends" }));
+    expect(text(await g.lookout_request!({ ask: "follow", what: "Rack Talk", url: "https://www.youtube.com/@racktalk" }))).toBe("Filed with lookout's expert; it decides at its next daily run.");
+    expect(l.of("/v1/requests")[0]!.context).toBe("owner");
+    expect(l.of("/v1/requests")[0]!.body).toEqual({ ask: "follow", what: "Rack Talk", url: "https://www.youtube.com/@racktalk" });
+    l.requests.get("Rack Talk")!.state = "accepted";
+    expect(text(await g.lookout_request!({ ask: "follow", what: "Rack Talk" }))).toBe("Already filed with lookout's expert.");
+    l.requests.set("how S3 works", { id: "r9", state: "declined", reason: "general knowledge does not enter lookout" });
+    const declined = await g.lookout_request!({ ask: "catalogue", what: "how S3 works" });
+    expect(declined.isError).toBe(true);
+    expect(text(declined)).toContain("declined this before");
+    expect(text(declined)).not.toContain("general knowledge");
+    expect(text(declined)).not.toContain("r9");
+    const goneG = await g.lookout_answer!({ question: "dropped", answer: "no" });
+    expect(text(goneG)).not.toContain("moot");
+    // In his DM, all of it.
+    const t = lookoutTools(db, l, ensureChat(db, { id: OWNER, kind: "private" }));
+    expect(text(await t.lookout_request!({ ask: "follow", what: "Rack Talk" }))).toBe("Already filed (request r1, accepted).");
+    const declinedDm = await t.lookout_request!({ ask: "catalogue", what: "how S3 works" });
+    expect(text(declinedDm)).toContain("general knowledge does not enter lookout");
+    expect(text(await t.lookout_answer!({ question: "q1", answer: "Yes, a former colleague." }))).toBe("Written; the expert acts on it at its next run.");
+    expect(l.answers.get("q1")).toBe("Yes, a former colleague.");
+    const dropped = await t.lookout_answer!({ question: "dropped", answer: "no" });
+    expect(dropped.isError).toBe(true);
+    expect(text(dropped)).toContain("was dropped");
+  });
+
+  test("the expert's login notice: its own route, only with the inbound token, recorded for the login desk", async () => {
+    const l = look();
+    expect(lookout.hookRoutes!(lookout.enable(l.env())!)).toEqual([]);
+    const cfg = lookout.enable(l.env({ SHUVI_INBOUND_LOOKOUT_TOKEN: "inbound-token-0123456789" }))!;
+    expect(lookout.secrets!(cfg)).toEqual({ lookout: LOOKOUT_TOKEN, "lookout-inbound": "inbound-token-0123456789" });
+    const [route] = lookout.hookRoutes!(cfg);
+    expect(route!.path).toBe("/lookout/expert-login");
+    const req = (token: string) => new Request("http://shuvi/lookout/expert-login", { method: "POST", headers: { authorization: `Bearer ${token}` } });
+    expect(route!.authorize(req("wrong"))).toBe(false);
+    expect(route!.authorize(req("inbound-token-0123456789"))).toBe(true);
+    const db = memDb();
+    expect((await route!.handle(req("inbound-token-0123456789"), JSON.stringify({ state: "gone" }), { db })).status).toBe(400);
+    expect(expertNotice(db)).toBeNull();
+    const ok = await route!.handle(req("inbound-token-0123456789"), JSON.stringify({ state: "ended", expires_at: null }), { db });
+    expect(ok.status).toBe(200);
+    expect(expertNotice(db)).toMatchObject({ state: "ended", expiresAt: null });
   });
 });
