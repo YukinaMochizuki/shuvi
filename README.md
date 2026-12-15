@@ -182,6 +182,20 @@ coordinates (`browser_pointer`), marked or gridded screenshots, `browser_zoom`, 
 starts with what her action did and porchkit's hints about the page (`look.ts`), and a pointer action on a
 checkout needs the owner's approval as a click does.
 
+## The world model (lookout)
+
+With `SHUVI_LOOKOUT_URL` (e.g. `https://lookout.example.ts.net`) and `SHUVI_LOOKOUT_TOKEN` set, the `lookout`
+capability is on (`src/capabilities/lookout/`). lookout is a separate service that keeps what the owner follows
+and what was read. In a chat whose policy enables `lookout`, she reads it through its five primitives
+(`lookout_describe`, `lookout_find`, `lookout_aggregate`, `lookout_read`, `lookout_timeline`): in the owner's DM
+everything, in any other chat only what lookout holds as shared. Whatever a chat's policy says, every link read
+in a turn (read_link, auto-read, save_link once saved, video_probe) is recorded in lookout as a contact, one per
+turn and thing read, with whether the owner asked for it: as the owner's from any private chat, as shared from a
+group (without the chat's id). Every page her browser opens or moves to is recorded by its address (without query
+or fragment) and title only, always as the owner's. A prewarm nobody used is not recorded. Contacts wait in
+`shuvi.db` until lookout has them, each retried on its own, so a lookout that is down never fails a tool or a turn. The token (owner-flagged, of lookout's
+`contact` role) is redacted from turn transcripts.
+
 ## Each chat's computer
 
 With `SHUVI_HANGAR_API`, `SHUVI_HANGAR_PROJECT`, `SHUVI_HANGAR_TOKEN` (a Hangar service token, `hgr_…`,

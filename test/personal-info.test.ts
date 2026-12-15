@@ -308,7 +308,8 @@ function tools(db: Db, src: SecretSource, chat: Chat, consoleUrl = "https://cons
 
 describe("the info capability", () => {
   test("appended to the registry; on only with SHUVI_SECRETS_KEY; every tool owner-only, none delegable", () => {
-    expect(CAPABILITIES.at(-1)).toBe(info);
+    // Appended after browser; lookout was appended after it since.
+    expect(CAPABILITIES.at(-2)).toBe(info);
     expect(info.enable({})).toBeNull();
     expect(info.enable({ SHUVI_SECRETS_KEY: Buffer.from(KEY).toString("base64"), SHUVI_CONSOLE_URL: "https://c.example" })).toMatchObject({ consoleUrl: "https://c.example" });
     expect(info.always).toBe(true);
