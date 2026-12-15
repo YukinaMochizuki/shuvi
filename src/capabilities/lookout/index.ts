@@ -3,8 +3,10 @@ import { err, ok, type ToolDef, type ToolResult } from "agent-runtime";
 import type { Chat } from "../../store/events.ts";
 import { isOwnerDm, ownerIdFrom } from "../access.ts";
 import { defineCapability, type TurnContext } from "../types.ts";
-import { describeLookout, Lookout, type LookoutConfig } from "./client.ts";
+import { describeLookout, Lookout, LookoutError, type LookoutConfig } from "./client.ts";
 import { drainContacts, keepContact } from "./contacts.ts";
+import { noticeRoute } from "./expert-login.ts";
+import { inboundTokenVar } from "../jobs/inbound.ts";
 import { renderAggregate, renderDescribe, renderFind, renderRead, renderTimeline, type AggregateAnswer, type DescribeAnswer, type FindAnswer, type ReadAnswer, type TimelineAnswer } from "./render.ts";
 
 /**
@@ -29,12 +31,28 @@ import { renderAggregate, renderDescribe, renderFind, renderRead, renderTimeline
  *             and never fails a tool or a turn. (Reading stays shared in a private chat with someone else: only the
  *             owner's DM reads as the owner.)
  *   section   when to use it (things followed, things read before, people) against search_chats (what was said).
- *   secrets   the token is redacted from turn transcripts (`[REDACTED:lookout]`).
+ *   the expert lookout's cataloguing expert (lookout's docs/design.md "The expert") catalogues by judgment; she does not.
+ *             On the owner's word only (`ownerOnly`), `lookout_request` files his request with it (catalogue something,
+ *             follow a source: POST /v1/requests; one it declined before is refused with its reason) and
+ *             `lookout_answer` writes his answer to a question it asked him (POST /v1/questions/<id>/answer). A
+ *             request and its decision are his: outside his DM the tools say only "filed", "already filed" or
+ *             "declined before", never its state or the expert's reason (those only in his DM). Its
+ *             questions reach his DM as ONE message a day through the inbound source `lookout` (home/inbound.yaml:
+ *             `lookout: {chat: dm}`; its token SHUVI_INBOUND_LOOKOUT_TOKEN), which names each question's id. Both write in
+ *             lookout's owner context, whatever the chat: they are his.
+ *   its login the expert runs on its own Claude login; when it ends, the expert's notice comes in on the hook route
+ *             `/lookout/expert-login` (with the same inbound token) and the control bot's login card renews it
+ *             (expert-login.ts, control/login-cards.ts): the code never reaches her or a chat.
+ *   secrets   the tokens are redacted from turn transcripts (`[REDACTED:lookout]`).
  *
  *   SHUVI_LOOKOUT_URL     lookout's base URL, e.g. https://lookout.example.ts.net   (both set: on)
  *   SHUVI_LOOKOUT_TOKEN   shuvi's token there (the `contact` role, owner-flagged)
  *   SHUVI_OWNER_ID        see ../access.ts: his DM is the owner context. The one source of the owner's id for the
  *                         tools, the section and the contacts (`LookoutConfig.ownerId`).
+ *   SHUVI_INBOUND_LOOKOUT_TOKEN  the inbound source `lookout`'s token (jobs/inbound.ts); also what the expert's login
+ *                         notice is checked against. Unset: no notice route, and no expert login card.
+ *   SHUVI_LOOKOUT_LOGIN_TOKEN  the control bot's own token at lookout (its `login` role): it renews the expert's login
+ *                         and calls nothing else; the tools never hold it. Unset: no expert login card.
  */
 
 export const DEFAULT_LIMIT = 30;
@@ -47,7 +65,9 @@ export function lookoutConfig(env: Record<string, string | undefined>): LookoutC
   const url = env.SHUVI_LOOKOUT_URL?.trim();
   const token = env.SHUVI_LOOKOUT_TOKEN?.trim();
   if (!url || !token) return null;
-  return { url: url.replace(/\/+$/, ""), token, ownerId: ownerIdFrom(env), timeoutMs: 30_000 };
+  const noticeToken = env[inboundTokenVar("lookout")]?.trim() || null;
+  const loginToken = env.SHUVI_LOOKOUT_LOGIN_TOKEN?.trim() || null;
+  return { url: url.replace(/\/+$/, ""), token, ownerId: ownerIdFrom(env), timeoutMs: 30_000, noticeToken, loginToken };
 }
 
 /** Whether a chat reads in lookout's owner context: only the owner's DM. */
@@ -123,7 +143,9 @@ ${
   owner
     ? "Here you see everything lookout holds, the owner's own things included."
     : "Here you see only what lookout holds as shared: what was read in group chats and what the owner made public. What he keeps for himself is not shown here, so never say whether it exists."
-} Links you read are recorded by the framework; you never write to lookout.`;
+} Links you read are recorded by the framework; you never write to lookout.
+
+lookout's cataloguing expert decides what becomes a person, a topic, a followed source. When the owner asks for something to be catalogued or followed, file it with \`lookout_request\`: the expert decides at its next daily run. The expert's questions to him arrive as one message from lookout with each question's id; put them to him, and write each answer he gives with \`lookout_answer\`, in his own words. Both are only for the owner's own word.`;
 }
 
 function tools(ctx: TurnContext, cfg: LookoutConfig): ToolDef[] {
@@ -195,8 +217,66 @@ function tools(ctx: TurnContext, cfg: LookoutConfig): ToolDef[] {
     handler: (a) => run<TimelineAnswer>("POST", "/v1/timeline", clean({ anchor: a.anchor, at: a.at, filter: a.filter, before: a.before ?? 10, after: a.after ?? 10 }), (r) => renderTimeline(r, tz)),
   };
 
-  return [describe, find, aggregate, read, timeline] as ToolDef[];
+  // Writes, for the owner (`ownerOnly`): his request to the expert, his answer to its question. Owner context: they
+  // are his, whatever the chat they come from.
+  const write = async <T>(path: string, body: unknown, render: (a: T) => string, conflict?: (detail: string) => string): Promise<ToolResult> => {
+    try {
+      return ok(render(await client.call<T>("POST", path, body, true)));
+    } catch (e) {
+      if (conflict && e instanceof LookoutError && e.status === 409) return err(conflict(e.detail));
+      return err(describeLookout(e));
+    }
+  };
+
+  const request: ToolDef<{ ask: "catalogue" | "follow"; what: string; url?: string; why?: string }> = {
+    name: "lookout_request",
+    description:
+      "File the owner's request with lookout's cataloguing expert: catalogue something (a person, an account, a topic, an org) or follow a source (a channel). Only on his word. The expert decides at its next daily run; a request it declined before is refused with its reason.",
+    inputSchema: {
+      ask: z.enum(["catalogue", "follow"]),
+      what: z.string().min(1).describe("What, in words: who or what to catalogue, or which source to follow"),
+      url: z.string().url().optional().describe("Its link, when there is one (a profile, a channel)"),
+      why: z.string().optional().describe("Why he wants it, in a line, if he said"),
+    },
+    // A request, its state and the expert's reason are the owner's: outside his DM only that it is filed.
+    handler: (a) =>
+      write<{ id: string; created: boolean; attrs: { state?: string; reason?: string } }>(
+        "/v1/requests",
+        clean({ ask: a.ask, what: a.what, url: a.url, why: a.why }),
+        (r) =>
+          r.created
+            ? `Filed with lookout's expert${owner ? ` (request ${r.id})` : ""}; it decides at its next daily run.`
+            : owner
+              ? `Already filed (request ${r.id}, ${r.attrs.state ?? "open"}${r.attrs.reason ? `: ${r.attrs.reason}` : ""}).`
+              : "Already filed with lookout's expert.",
+        (detail) =>
+          owner
+            ? `lookout's expert declined this before: ${detail}. Tell the owner; filing it again changes nothing.`
+            : "lookout's expert declined this before; filing it again changes nothing. The owner can see why in his DM with you.",
+      ),
+  };
+
+  const answer: ToolDef<{ question: string; answer: string }> = {
+    name: "lookout_answer",
+    description: "Write the owner's answer to a question lookout's expert asked him (its id is in the expert's message). His own words, only what he said; it acts on it at its next run.",
+    inputSchema: {
+      question: z.string().min(1).describe("The question's id, from the expert's message"),
+      answer: z.string().min(1).describe("The owner's answer, in his words"),
+    },
+    handler: (a) =>
+      write<{ id: string }>(
+        `/v1/questions/${encodeURIComponent(a.question)}/answer`,
+        { answer: a.answer },
+        () => "Written; the expert acts on it at its next run.",
+        (detail) => (owner ? `lookout refused the answer: ${detail}.` : "lookout refused the answer: that question no longer takes one."),
+      ),
+  };
+
+  return [describe, find, aggregate, read, timeline, request, answer] as ToolDef[];
 }
+
+/** The tools that act for the owner: they write his requests and answers. */
+export const LOOKOUT_OWNER_TOOLS = ["lookout_request", "lookout_answer"] as const;
 
 export const lookout = defineCapability<LookoutConfig>({
   id: "lookout",
@@ -204,6 +284,12 @@ export const lookout = defineCapability<LookoutConfig>({
   gives: "reading lookout, the world model: what the owner follows and what was published there, links read before (in the owner's DM all of it, elsewhere only what is shared), people and accounts; links read in every chat, and pages her browser opened (address and title, the owner's only), are recorded there by the framework.",
   enable: lookoutConfig,
   tools: (ctx, cfg) => [{ serverName: "shuvi", tools: tools(ctx, cfg) }],
+  ownerOnly: [...LOOKOUT_OWNER_TOOLS],
+  ownerOnlyNote: {
+    lookout_request: "Only the owner files requests with lookout's expert; someone else's wish is not his.",
+    lookout_answer: "Only the owner answers the expert's questions.",
+  },
+  hookRoutes: (cfg) => (cfg.noticeToken ? [noticeRoute(cfg.noticeToken)] : []),
   section: (ctx, cfg) => section(contextOf(ctx.chat, cfg.ownerId) === "owner"),
   contact(c, ctx, cfg) {
     keepContact(ctx.db, cfg.ownerId, c, ctx);
@@ -218,5 +304,9 @@ export const lookout = defineCapability<LookoutConfig>({
       },
     },
   ],
-  secrets: (cfg) => ({ lookout: cfg.token }),
+  secrets: (cfg) => ({
+    lookout: cfg.token,
+    ...(cfg.noticeToken ? { "lookout-inbound": cfg.noticeToken } : {}),
+    ...(cfg.loginToken ? { "lookout-login": cfg.loginToken } : {}),
+  }),
 });
