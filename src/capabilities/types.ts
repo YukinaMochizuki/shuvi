@@ -39,6 +39,9 @@ import type { TelegramFiles } from "../telegram/files.ts";
  *   - Its `inbound` hook (the server's, for each new message in a chat whose policy enables it) only starts
  *     work and returns: it never delays recording or the turn.
  *   - A credential it holds (`secrets`) is redacted from turn transcripts like the secret profiles' values.
+ *   - A tool that brings something from outside into the turn (a porchkit read whose answer it returns, a page her
+ *     browser opened) reports it as a `Contact` (`reportContact`, through its TurnContext); the capabilities that keep
+ *     contacts (`contact`) record it, in every chat, whatever the chat's policy enables. A keeper never fails the call.
  *
  * PER-CHAT POLICY (home/policy.yaml, src/policy/, design §8) sits in front of all this: a turn uses only
  * the capabilities its chat's policy enables (`chatCapabilities`), so only those give it tools, prompt
@@ -69,6 +72,11 @@ export interface TurnContext {
   chatPolicy?: ChatPolicy;
   /** The owner's Telegram user id, when known. */
   ownerId?: number;
+  /**
+   * Report a contact (`Contact`) to the capabilities that keep them (`contactReporter`, set by the turn from every
+   * capability configured in the process). Absent (outside a turn, a warm runner's placeholder): nothing records.
+   */
+  contact?: (c: Contact) => void;
 }
 
 /** The context's layers: its own, or the base of its home/. */
@@ -240,6 +248,19 @@ export interface PolicyParam {
   example: unknown;
 }
 
+/**
+ * A CONTACT: something a turn took in from outside, reported by the capability whose tool brought it
+ * (`reportContact`) for those that keep a record of contacts (`Capability.contact`: lookout). A porchkit read is a
+ * contact when its answer is USED, that is returned into the turn by the tool that made it: to the model, or to a
+ * framework call whose result the turn takes in (auto-read's; a call given up on, its signal aborted, is not). A
+ * read only made (a prewarm nobody joined) is never one. A page her browser shows is one by its address and title
+ * only, with the action that led there; which of those to record is the keeper's to decide.
+ */
+export type Contact =
+  /** `answer`: porchkit's answer as it came, `/read`'s (`read`) or `/media/probe`'s (`probe`); the keeper reads it. */
+  | { via: "read" | "probe"; url: string; answer: Readonly<Record<string, unknown>> }
+  | { via: "browser"; url: string; title?: string | null; action: string };
+
 /** The environment a capability reads its configuration from (`process.env` in production). */
 export type Env = Record<string, string | undefined>;
 
@@ -316,6 +337,13 @@ export interface Capability<C = unknown> {
    * `[REDACTED:<label>]`, like the secret profiles' values.
    */
   secrets?(config: C): Record<string, string>;
+  /**
+   * Keep a record of a contact a turn made (`Contact`, reported by another capability's tool through `reportContact`).
+   * Called for every chat whatever its policy enables (recording is the framework's, not a tool the chat is given),
+   * inside the reporting tool's call: it must be quick and synchronous (write a row; send it from a loop), and a
+   * throw is logged and never reaches the call.
+   */
+  contact?(c: Contact, ctx: TurnContext, config: C): void;
   /** The kinds of job it starts (store/jobs.ts): how the jobs watcher polls them. */
   jobKinds?(config: C): JobKind[];
   /** Routes it adds to the hook endpoints (see `HookRoute`). */
@@ -386,6 +414,33 @@ export function enableCapabilities(registry: readonly Capability<any>[], env: En
     if (config !== null) out.push({ capability, config });
   }
   return out;
+}
+
+/**
+ * The turn's `TurnContext.contact`: hands a contact to every capability among `all` (the process's, not only the
+ * chat's: recording is the framework's whatever the chat's policy enables) that keeps contacts, with `ctx`. Never
+ * throws, and does not wait: a keeper records it synchronously.
+ */
+export function contactReporter(all: readonly EnabledCapability[], ctx: TurnContext): (c: Contact) => void {
+  const keepers = all.filter(({ capability }) => capability.contact);
+  return (c) => {
+    for (const { capability, config } of keepers) {
+      try {
+        capability.contact!(c, ctx, config);
+      } catch (e) {
+        console.error(`${capability.id}: contact not kept: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+  };
+}
+
+/** Report a contact a tool of this turn made (see `Contact`): `ctx.contact`, when the turn set one. Never throws. */
+export function reportContact(ctx: TurnContext, c: Contact): void {
+  try {
+    ctx.contact?.(c);
+  } catch (e) {
+    console.error(`contact not kept: ${e instanceof Error ? e.message : String(e)}`);
+  }
 }
 
 /**

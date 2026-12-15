@@ -1,0 +1,516 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { textOf, type ToolDef, type ToolResult } from "agent-runtime";
+import { saveBotIdentity, TriggerScan, type BotIdentity } from "../src/agent/triggers.ts";
+import { runTurn, type TurnState } from "../src/agent/turn.ts";
+import { withCall } from "../src/agent/call-context.ts";
+import { enabledCapabilities, CAPABILITIES } from "../src/capabilities/index.ts";
+import { browser, pageAddress, type BrowserConfig } from "../src/capabilities/browser/index.ts";
+import { contextOf, lookout, lookoutConfig, lookoutOf } from "../src/capabilities/lookout/index.ts";
+import { backoffMs, contactBody, drainContacts, keepContact, MAX_EXCERPT, MAX_ROWS, MAX_TRIES, ownerAsked, PAGE_KEY, queued, type ContactBody } from "../src/capabilities/lookout/contacts.ts";
+import { readTools } from "../src/capabilities/media/read.ts";
+import { prewarmsOf } from "../src/capabilities/media/prewarm.ts";
+import { capabilityInbound, contactReporter, defineCapability, reportContact, type EnabledCapability, type TurnContext } from "../src/capabilities/types.ts";
+import { Porchkit, porchkitConfig } from "../src/porchkit/client.ts";
+import { parsePolicy, resolveChat, type Policy } from "../src/policy/policy.ts";
+import { recordBatch } from "../src/server/poller.ts";
+import type { Db } from "../src/store/db.ts";
+import { allChats, ensureChat, kvGet, kvSet, recordInbound, type Chat } from "../src/store/events.ts";
+import { claimTurn } from "../src/store/turns.ts";
+import { FakeHangar } from "./fake-hangar.ts";
+import { FakeLookout, LOOKOUT_TOKEN, VIDEO_ID } from "./fake-lookout.ts";
+import { FakePorchkit, LONG_PAGE, REDDIT_POST, SHOP, SHOP_ITEM, SHORT_PAGE, X_POST } from "./fake-porchkit.ts";
+import { dmUpdate, groupUpdate, memDb, OWNER, ownerChatId, ScriptedAdapter, type Step } from "./helpers.ts";
+
+/**
+ * lookout (src/capabilities/lookout/): the five read tools and the context each chat reads in, and the framework's
+ * contacts: what a turn read, recorded on use, one per turn and thing read, in the chat's scope, with whether the
+ * owner asked; never a prewarm nobody used; a browser page by its address (no query, no fragment) and title only;
+ * a queue where one bad row never holds back the others; a lookout that fails never failing a tool or a turn.
+ */
+
+const BOT: BotIdentity = { id: 1, username: "shuvi_test_bot" };
+const GROUP = -100777;
+const ALICE = 2001;
+
+const fakes: { stop(): void }[] = [];
+afterEach(() => {
+  for (const f of fakes.splice(0)) f.stop();
+});
+function porch(): FakePorchkit {
+  const p = new FakePorchkit();
+  fakes.push(p);
+  return p;
+}
+function look(): FakeLookout {
+  const l = new FakeLookout();
+  fakes.push(l);
+  return l;
+}
+const home = () => {
+  const h = mkdtempSync(join(tmpdir(), "shuvi-lookout-"));
+  mkdirSync(join(h, "persona"));
+  return h;
+};
+const policyOf = (text: string): Policy => {
+  const r = parsePolicy(text, OWNER);
+  if ("error" in r) throw new Error(r.error);
+  return r.policy;
+};
+const text = (r: ToolResult) => textOf(r);
+let upd = 60_000;
+
+/** A group whose policy gives media only: contacts are recorded there all the same. */
+const POLICY = policyOf(`
+chats:
+  dm:
+    tools: all
+  "${GROUP}":
+    title: Friends
+    trigger: [mention]
+    tools:
+      media: {}
+`);
+
+const ENV = (p: FakePorchkit, l: FakeLookout, extra: Record<string, string> = {}) => ({ ...p.env({ SHUVI_WEB: "off", SHUVI_OWNER_ID: String(OWNER) }), ...l.env(), ...extra });
+
+const dm = (db: Db) => allChats(db).find((c) => c.id === ownerChatId(db))!;
+const group = (db: Db) => allChats(db).find((c) => c.tgChatId === GROUP)!;
+
+/** Record `updates` as the poller does, with the capabilities' inbound hooks (the prewarm). */
+function inbound(db: Db, env: Record<string, string>, ...updates: Parameters<typeof recordBatch>[1]) {
+  saveBotIdentity(db, BOT);
+  const caps = enabledCapabilities(env);
+  recordBatch(db, updates, OWNER, { botUsername: BOT.username!, policy: POLICY, onRecorded: (events) => capabilityInbound(caps, events, POLICY, { db, ownerId: OWNER }) });
+}
+
+async function prewarmed(db: Db, seq: number) {
+  for (let i = 0; i < 100 && prewarmsOf(db, seq).some((r) => r.finishedAt === null); i++) await Bun.sleep(20);
+}
+const lastSeq = (db: Db) => (db.$client.query("select max(seq) as s from chat_events").get() as { s: number }).s;
+
+async function turnIn(db: Db, chat: Chat, env: Record<string, string>, script: Step[]): Promise<ScriptedAdapter> {
+  const cp = resolveChat(POLICY, chat)!;
+  const t = cp.trigger === "all" ? undefined : (new TriggerScan().newestTrigger(db, chat, cp, BOT, POLICY) ?? undefined);
+  const turn = claimTurn(db, chat.id, t)!;
+  let a!: ScriptedAdapter;
+  await runTurn({ db, turnId: turn.id, home: home(), timeZone: "UTC", ownerId: OWNER, capabilities: enabledCapabilities(env), policy: POLICY, bot: BOT, makeAdapter: (b) => (a = new ScriptedAdapter(b, script)) });
+  return a;
+}
+
+const bodies = (db: Db): ContactBody[] => queued(db, 5000).map((r) => (JSON.parse(r.value) as { body: ContactBody }).body);
+const rows = (db: Db) => queued(db, 5000).map((r) => ({ key: r.key, ...(JSON.parse(r.value) as { body: ContactBody; tries: number; next?: number }) }));
+const stateOf = (chat: Chat, fromSeq = 0, toSeq = 0) => ({ chat, turnId: 1, passed: false, stopping: false, n: 0, fromSeq, toSeq }) as TurnState;
+
+/** A turn's context for tools called directly, its contacts going to `keepers` as a real turn's do. */
+function turnCtx(db: Db, chat: Chat, keepers: readonly EnabledCapability[] = [], turnId = 1): TurnContext {
+  const ctx: TurnContext = { db, home: home(), chat, turnId, timeZone: "UTC", owner: {}, state: stateOf(chat), ownerId: OWNER };
+  ctx.contact = contactReporter(keepers, ctx);
+  return ctx;
+}
+
+/** The lookout tools for `chat`, called directly. */
+function lookoutTools(db: Db, l: FakeLookout, chat: Chat): Record<string, (args?: Record<string, unknown>) => Promise<ToolResult>> {
+  const cfg = lookout.enable(l.env({ SHUVI_OWNER_ID: String(OWNER) }))!;
+  const defs = lookout.tools!(turnCtx(db, chat), cfg).flatMap((b) => b.tools as ToolDef[]);
+  return Object.fromEntries(defs.map((d) => [d.name, (args: Record<string, unknown> = {}) => d.handler(args)]));
+}
+
+const page = (markdown: string, extra: Record<string, unknown> = {}) => ({ kind: "page", markdown, title: "A page", canonical_url: LONG_PAGE, ...extra });
+
+// ---- the capability -------------------------------------------------------------------------------------
+
+describe("the capability", () => {
+  test("on only with both variables; last in the registry; its token redacted; the context is the chat's", () => {
+    expect(lookoutConfig({ SHUVI_LOOKOUT_URL: "https://lookout.example" })).toBeNull();
+    expect(lookoutConfig({ SHUVI_LOOKOUT_TOKEN: "t" })).toBeNull();
+    const cfg = lookoutConfig({ SHUVI_LOOKOUT_URL: "https://lookout.example/", SHUVI_LOOKOUT_TOKEN: LOOKOUT_TOKEN, SHUVI_OWNER_ID: String(OWNER) })!;
+    expect(cfg.url).toBe("https://lookout.example");
+    expect(CAPABILITIES.at(-1)!.id).toBe("lookout");
+    expect(lookout.secrets!(cfg)).toEqual({ lookout: LOOKOUT_TOKEN });
+    expect(lookout.looksBack).toBeUndefined();
+    const db = memDb();
+    const dmChat = ensureChat(db, { id: OWNER, kind: "private" });
+    const groupChat = ensureChat(db, { id: GROUP, kind: "group", title: "Friends" });
+    const stranger = ensureChat(db, { id: 3003, kind: "private" });
+    expect([contextOf(dmChat, OWNER), contextOf(groupChat, OWNER), contextOf(stranger, OWNER), contextOf(dmChat, null)]).toEqual(["owner", "shared", "shared", "shared"]);
+    expect(lookout.section!({ home: "", chat: dmChat, owner: {} }, cfg)).toContain("Here you see everything lookout holds");
+    const g = lookout.section!({ home: "", chat: groupChat, owner: {} }, cfg)!;
+    expect(g).toContain("only what lookout holds as shared");
+    expect(g).toContain("use search_chats instead");
+  });
+
+  test("the section and the tools take the owner's id from one place: the capability's config", async () => {
+    const l = look();
+    const db = memDb();
+    const dmChat = ensureChat(db, { id: OWNER, kind: "private" });
+    const cfg = lookout.enable(l.env({ SHUVI_OWNER_ID: String(OWNER) }))!;
+    // A turn that says another owner id changes neither.
+    const ctx = { ...turnCtx(db, dmChat), ownerId: 999 };
+    const find = lookout.tools!(ctx, cfg).flatMap((b) => b.tools as ToolDef[]).find((t) => t.name === "lookout_find")!;
+    await find.handler({});
+    expect(l.calls[0]!.context).toBe("owner");
+    expect(lookout.section!({ home: "", chat: dmChat, owner: {} }, cfg)).toContain("Here you see everything");
+  });
+});
+
+// ---- the tools and their context ------------------------------------------------------------------------
+
+describe("the read tools", () => {
+  test("in the owner's DM every call says the owner context; in a group none does; each maps to its primitive", async () => {
+    const l = look();
+    const db = memDb();
+    const t = lookoutTools(db, l, ensureChat(db, { id: OWNER, kind: "private" }));
+    const filter = { kind: ["video"], linked: [{ path: ["published_by", "~watches"], to: ["me"] }], time: { field: "occurred", from: "2026-12-08" } };
+    const found = text(await t.lookout_find!({ filter }));
+    expect(found).toContain(VIDEO_ID);
+    expect(found).toContain('"Alpha short"');
+    expect(found).toContain("key youtube:video:a1");
+    expect(found).toContain("Alpha long talk"); // the owner context sees both
+    expect(text(await t.lookout_describe!())).toContain("video (event, 6) [title*, duration]");
+    expect(text(await t.lookout_aggregate!({ filter, group: ["linked:published_by"], measures: ["count"] }))).toContain('linked:published_by = "Alpha" account.youtube');
+    const read = text(await t.lookout_read!({ id: VIDEO_ID }));
+    expect(read).toContain('published_by (1): "Alpha" account.youtube');
+    expect(read).toContain("Why it is indirect: me -watches->");
+    expect(read).toContain("Why it is here: rule:s1");
+    expect(text(await t.lookout_timeline!({ anchor: VIDEO_ID }))).toContain("Before:");
+    expect(l.calls.map((c) => `${c.method} ${c.path} ${c.context}`)).toEqual([
+      "POST /v1/find owner",
+      "GET /v1/describe owner",
+      "POST /v1/aggregate owner",
+      `GET /v1/nodes/${VIDEO_ID} owner`,
+      "POST /v1/timeline owner",
+    ]);
+    expect(l.calls[0]!.body).toEqual({ filter, limit: 30 });
+
+    const g = lookoutTools(db, l, ensureChat(db, { id: GROUP, kind: "group", title: "Friends" }));
+    const shared = text(await g.lookout_find!({ filter }));
+    expect(shared).not.toContain("Alpha long talk");
+    expect(text(await g.lookout_describe!())).toContain("video (event, 1)");
+    expect(l.calls.slice(5).every((c) => c.context === null)).toBe(true);
+  });
+
+  test("too many matches answer how they spread; errors are sentences, never a throw", async () => {
+    const l = look();
+    const db = memDb();
+    const t = lookoutTools(db, l, ensureChat(db, { id: OWNER, kind: "private" }));
+    const dist = text(await t.lookout_find!({ filter: { kind: ["video"] }, limit: 1 }));
+    expect(dist).toStartWith("6 nodes match, more than 1");
+    expect(dist).toContain('Most linked by published_by: "Alpha" account.youtube');
+    l.failNext(400, 'kind "nope" does not exist');
+    const bad = await t.lookout_find!({ filter: { kind: ["nope"] } });
+    expect(bad.isError).toBe(true);
+    expect(text(bad)).toContain('lookout refused the call: kind "nope" does not exist');
+    expect((await t.lookout_read!({ id: "nothing" })).isError).toBe(true);
+    l.stop();
+    const down = await t.lookout_describe!();
+    expect(down.isError).toBe(true);
+    expect(text(down)).toStartWith("lookout could not be reached");
+  });
+});
+
+// ---- contacts --------------------------------------------------------------------------------------------
+
+describe("contacts on use", () => {
+  test("a link the owner sends and she reads: one contact, owner scope with the chat, initiated by him; sent once", async () => {
+    const p = porch();
+    const l = look();
+    const env = ENV(p, l, { SHUVI_AUTOREAD: "off" });
+    const db = memDb();
+    inbound(db, env, dmUpdate(upd++, `what is this ${X_POST}`));
+    await prewarmed(db, lastSeq(db));
+    expect(queued(db)).toHaveLength(0); // the prewarm alone is no contact
+    await turnIn(db, dm(db), env, [{ tool: "read_link", args: { url: X_POST } }, { tool: "pass" }]);
+    const [c, ...rest] = bodies(db);
+    expect(rest).toHaveLength(0);
+    expect(c).toMatchObject({ url: X_POST, via: "read", chat: String(OWNER), chat_label: "the owner's DM", scope: "owner", initiated_by_owner: true, title: "Post on X by Example Person" });
+    expect(c!.post).toMatchObject({ source: "x", id: "x:1234567890", author: { name: "Example Person", handle: "@example" }, quoted: { id: "x:1234567000", author: { name: "Other Example", handle: "@other" } } });
+    expect(c!.excerpt).toContain("Quoted, by Other Example: The quoted post's text.");
+
+    expect(await drainContacts(db, lookoutOf(lookout.enable(env)!))).toEqual({ sent: 1, ok: true });
+    expect(l.of("/v1/contacts").map((x) => x.context)).toEqual(["owner"]);
+    expect(queued(db)).toHaveLength(0);
+    expect(await drainContacts(db, lookoutOf(lookout.enable(env)!))).toEqual({ sent: 0, ok: true });
+    expect(l.contacts.size).toBe(1);
+  });
+
+  test("auto-read reads a message's first link; its second link, whose prewarm was refused, is not read and not recorded", async () => {
+    const p = porch();
+    const l = look();
+    const env = ENV(p, l);
+    const db = memDb();
+    // The first prewarm to go out is the message's first link's: Reddit's, refused.
+    p.failNext("/read", 429, { error: "rate_limited", reason: "speculative", retry_after: 30, detail: "reddit: speculative" }, { "retry-after": "30" });
+    inbound(db, env, dmUpdate(upd++, `${REDDIT_POST} ${X_POST}`));
+    await prewarmed(db, lastSeq(db));
+    expect(prewarmsOf(db, lastSeq(db)).map((r) => r.outcome)).toEqual(["rate_limited", "ok"]);
+    await turnIn(db, dm(db), env, [{ tool: "pass" }]);
+    const got = bodies(db);
+    expect(got).toHaveLength(1);
+    expect(got[0]).toMatchObject({ url: X_POST, scope: "owner", initiated_by_owner: true, via: "read" });
+  });
+
+  test("one contact per turn and thing read: auto-read then read_link of it, read_link twice, a page and its next window", async () => {
+    const p = porch();
+    const l = look();
+    const env = ENV(p, l);
+    const db = memDb();
+    inbound(db, env, dmUpdate(upd++, X_POST));
+    await prewarmed(db, lastSeq(db));
+    await turnIn(db, dm(db), env, [
+      { tool: "read_link", args: { url: X_POST } },
+      { tool: "read_link", args: { url: X_POST } },
+      { tool: "read_link", args: { url: LONG_PAGE } },
+      { tool: "read_link", args: { url: LONG_PAGE, offset: 20000 } },
+      { tool: "pass" },
+    ]);
+    const got = bodies(db);
+    expect(got.map((b) => b.url).sort()).toEqual([LONG_PAGE, X_POST]);
+    // The next turn reading the same link is another contact.
+    inbound(db, env, dmUpdate(upd++, "again"));
+    await turnIn(db, dm(db), env, [{ tool: "read_link", args: { url: LONG_PAGE } }, { tool: "pass" }]);
+    expect(bodies(db).filter((b) => b.url === LONG_PAGE)).toHaveLength(2);
+  });
+
+  test("the first report gives the contact's time and via; a richer one later in the turn adds to it, even once sent", async () => {
+    const l = look();
+    const db = memDb();
+    const chat = ensureChat(db, { id: OWNER, kind: "private" });
+    const ctx = turnCtx(db, chat, [], 7);
+    const cfg = lookout.enable(l.env({ SHUVI_OWNER_ID: String(OWNER) }))!;
+    const first = keepContact(db, OWNER, { via: "read", url: LONG_PAGE, answer: page("short") }, ctx, 1_000_000)!;
+    expect(keepContact(db, OWNER, { via: "read", url: LONG_PAGE, answer: page("short") }, ctx, 1_000_500)).toBeNull(); // nothing new
+    keepContact(db, OWNER, { via: "read", url: LONG_PAGE, answer: page("a longer window of the page") }, ctx, 1_001_000);
+    expect(bodies(db)).toHaveLength(1);
+    expect(bodies(db)[0]).toMatchObject({ at: first.at, via: "read", excerpt: "a longer window of the page" });
+    await drainContacts(db, lookoutOf(cfg), 1_002_000);
+    // Sent; then save_link's read of it, with more: sent again under the same time, so lookout updates the one contact.
+    keepContact(db, OWNER, { via: "read", url: LONG_PAGE, answer: page("the whole of a page, longer than any window before") }, ctx, 1_003_000);
+    await drainContacts(db, lookoutOf(cfg), 1_004_000);
+    expect(l.contacts.size).toBe(1);
+    const only = [...l.contacts.values()][0]!;
+    expect(only.posts).toBe(2);
+    expect(only.body).toMatchObject({ at: first.at, excerpt: "the whole of a page, longer than any window before" });
+  });
+
+  test("a group read by someone else: shared, no chat id, not the owner's; a video's read and its probe are one contact", async () => {
+    const p = porch();
+    const l = look();
+    const env = ENV(p, l, { SHUVI_AUTOREAD: "off" });
+    const db = memDb();
+    inbound(db, env, groupUpdate(upd++, { id: GROUP, title: "Friends" }, { id: ALICE, first: "Alice" }, `@shuvi_test_bot look https://youtu.be/abc123def45`));
+    await turnIn(db, group(db), env, [{ tool: "read_link", args: { url: "https://youtu.be/abc123def45" } }, { tool: "video_probe", args: { url: "https://youtu.be/abc123def45" } }, { tool: "pass" }]);
+    const got = bodies(db);
+    expect(got).toHaveLength(1);
+    expect(got[0]).toMatchObject({ via: "read", chat_label: 'group "Friends"', scope: "shared", title: "Example talk", video: { extractor: "youtube", video_id: "abc123def45" } });
+    expect(got[0]!.chat).toBeUndefined();
+    expect(got[0]!.initiated_by_owner).toBeUndefined();
+    await drainContacts(db, lookoutOf(lookout.enable(env)!));
+    expect(l.of("/v1/contacts").map((x) => x.context)).toEqual([null]);
+  });
+
+  test("the owner's message carrying the link makes the read his; an earlier message of his in the batch does not", async () => {
+    const p = porch();
+    const l = look();
+    const env = ENV(p, l, { SHUVI_AUTOREAD: "off" });
+    const db = memDb();
+    inbound(db, env, groupUpdate(upd++, { id: GROUP, title: "Friends" }, { id: OWNER, first: "Owner" }, `@shuvi_test_bot read ${LONG_PAGE}`));
+    await turnIn(db, group(db), env, [{ tool: "read_link", args: { url: LONG_PAGE } }, { tool: "pass" }]);
+    expect(bodies(db)[0]).toMatchObject({ scope: "shared", initiated_by_owner: true, title: "An example article" });
+
+    const db2 = memDb();
+    inbound(
+      db2,
+      env,
+      groupUpdate(upd++, { id: GROUP, title: "Friends" }, { id: OWNER, first: "Owner" }, "@shuvi_test_bot good morning"),
+      groupUpdate(upd++, { id: GROUP, title: "Friends" }, { id: ALICE, first: "Alice" }, `@shuvi_test_bot look at ${SHORT_PAGE}`),
+    );
+    await turnIn(db2, group(db2), env, [{ tool: "read_link", args: { url: SHORT_PAGE } }, { tool: "pass" }]);
+    const b = bodies(db2);
+    expect(b).toHaveLength(1);
+    expect(b[0]!.initiated_by_owner).toBeUndefined();
+  });
+
+  test("the owner asked for a link his message carried even past the few a prewarm reads (its fourth link)", () => {
+    const db = memDb();
+    const chat = ensureChat(db, { id: GROUP, kind: "group", title: "Friends" });
+    const links = [1, 2, 3, 4].map((n) => `https://news.example.com/item-${n}`);
+    recordInbound(db, { chatId: chat.id, kind: "message", payload: { from: { id: OWNER, name: "Owner" }, text: `@shuvi_test_bot these: ${links.join(" ")}` }, tgUpdateId: upd++, tgMessageId: upd++ });
+    recordInbound(db, { chatId: chat.id, kind: "message", payload: { from: { id: ALICE, name: "Alice" }, text: "@shuvi_test_bot and?" }, tgUpdateId: upd++, tgMessageId: upd++ });
+    const s = { fromSeq: 0, toSeq: lastSeq(db) };
+    expect(ownerAsked(db, chat, s, OWNER, [links[3]!])).toBe(true);
+    expect(ownerAsked(db, chat, s, OWNER, ["https://news.example.com/item-5"])).toBe(false); // Alice's is the newest
+  });
+
+  test("scope: owner for any private chat (with the chat), shared for a group (without it)", () => {
+    const db = memDb();
+    const at = new Date().toISOString();
+    const c = { via: "read" as const, url: LONG_PAGE, answer: page("x") };
+    const stranger = contactBody(c, { chat: ensureChat(db, { id: 3003, kind: "private" }), ownerId: OWNER, initiated: false, at });
+    expect(stranger).toMatchObject({ scope: "owner", chat: "3003", chat_label: "a private chat" });
+    const g = contactBody(c, { chat: ensureChat(db, { id: GROUP, kind: "group", title: "Friends" }), ownerId: OWNER, initiated: false, at });
+    expect(g.scope).toBe("shared");
+    expect("chat" in g).toBe(false);
+    expect(g.chat_label).toBe('group "Friends"');
+  });
+
+  test("save_link records its read only once the save succeeded", async () => {
+    const p = porch();
+    const l = look();
+    const hangar = new FakeHangar();
+    fakes.push(hangar);
+    const env = { ...ENV(p, l, { SHUVI_AUTOREAD: "off" }), ...hangar.env({ SHUVI_DATA_DIR: mkdtempSync(join(tmpdir(), "shuvi-lookout-data-")), SHUVI_COMPUTER_READY_SEC: "5" }) };
+    const db = memDb();
+    inbound(db, env, dmUpdate(upd++, "save it"));
+    const a = await turnIn(db, dm(db), env, [{ tool: "save_link", args: { url: SHORT_PAGE } }, { tool: "pass" }]);
+    expect(a.toolResults[0]!.result.isError ?? false).toBe(false);
+    expect(bodies(db).map((b) => b.url)).toEqual([SHORT_PAGE]);
+
+    const db2 = memDb();
+    inbound(db2, env, dmUpdate(upd++, "save it"));
+    hangar.stop(); // the computer cannot be reached: the save fails after the read
+    const b = await turnIn(db2, dm(db2), env, [{ tool: "save_link", args: { url: SHORT_PAGE } }, { tool: "pass" }]);
+    expect(b.toolResults[0]!.result.isError).toBe(true);
+    expect(bodies(db2)).toHaveLength(0);
+  });
+
+  test("a read whose call was given up on is not a use; a failing keeper never fails the tool", async () => {
+    const p = porch();
+    const db = memDb();
+    const chat = ensureChat(db, { id: OWNER, kind: "private" });
+    const reported: string[] = [];
+    const tool = readTools({ db, chat, turnId: 1, porch: new Porchkit(porchkitConfig(p.env())!), computer: null, browser: false, joinWaitMs: 10, report: (c) => reported.push(c.url) })[0]!;
+    const r1 = (await withCall({ turnId: 1, chatId: chat.id, callId: "c1", tool: "read_link", signal: AbortSignal.abort() }, () => tool.handler({ url: X_POST }))) as ToolResult;
+    expect(r1.isError).toBe(true);
+    expect(reported).toEqual([]);
+    expect(((await tool.handler({ url: X_POST })) as ToolResult).isError ?? false).toBe(false);
+    expect(reported).toEqual([X_POST]);
+
+    const boom = defineCapability<object>({ id: "boom", label: "x", gives: "x", enable: () => ({}), contact: () => { throw new Error("the store is gone"); } });
+    const ctx = turnCtx(db, chat, [{ capability: boom, config: {} } as EnabledCapability]);
+    expect(() => reportContact(ctx, { via: "read", url: X_POST, answer: { kind: "raw", text: "x" } })).not.toThrow();
+    const reading = readTools({ db, chat, turnId: 1, porch: new Porchkit(porchkitConfig(p.env())!), computer: null, browser: false, joinWaitMs: 10, report: (c) => reportContact(ctx, c) })[0]!;
+    expect(((await reading.handler({ url: X_POST })) as ToolResult).isError ?? false).toBe(false);
+  });
+});
+
+describe("sending contacts", () => {
+  function queuedOne(db: Db, at = Date.now(), turnId = at): ContactBody {
+    const chat = ensureChat(db, { id: GROUP, kind: "group", title: "Friends" });
+    return keepContact(db, OWNER, { via: "read", url: `${LONG_PAGE}?n=${turnId}`, answer: page("Some text", { canonical_url: `${LONG_PAGE}?n=${turnId}` }) }, { chat, state: stateOf(chat), turnId }, at)!;
+  }
+
+  test("a 503 backs the row off and its retry is the same body (one contact in lookout); unreachable charges no row", async () => {
+    const l = look();
+    const db = memDb();
+    const cfg = lookout.enable(l.env())!;
+    const body = queuedOne(db);
+    l.failNext(503);
+    expect(await drainContacts(db, lookoutOf(cfg))).toEqual({ sent: 0, ok: false });
+    expect(rows(db)[0]).toMatchObject({ tries: 1 });
+    expect(await drainContacts(db, lookoutOf(cfg), Date.now() + backoffMs(1) + 1)).toEqual({ sent: 1, ok: true });
+    const posts = l.of("/v1/contacts").map((c) => c.body);
+    expect(posts).toHaveLength(2);
+    expect(posts[1]).toEqual(posts[0]!);
+    expect(posts[0]).toEqual(body as unknown as Record<string, unknown>);
+    expect(l.contacts.size).toBe(1);
+
+    queuedOne(db, Date.now() + 1);
+    l.stop();
+    const before = rows(db);
+    expect(await drainContacts(db, lookoutOf(cfg))).toEqual({ sent: 0, ok: false });
+    expect(rows(db)).toEqual(before); // unreachable: nothing charged
+  });
+
+  test("one row lookout fails on (a 500) never holds back the others: it backs off, they go; after its tries it is dropped", async () => {
+    const l = look();
+    const db = memDb();
+    const cfg = lookout.enable(l.env())!;
+    const now = Date.now();
+    queuedOne(db, now);
+    queuedOne(db, now + 1);
+    queuedOne(db, now + 2);
+    l.failNext(500, "internal error");
+    expect(await drainContacts(db, lookoutOf(cfg), now + 10)).toEqual({ sent: 2, ok: false });
+    const [bad] = rows(db);
+    expect(bad).toMatchObject({ tries: 1, next: now + 10 + backoffMs(1) });
+    // Not due yet: skipped; due: tried again.
+    expect(await drainContacts(db, lookoutOf(cfg), now + 20)).toEqual({ sent: 0, ok: true });
+    kvSet(db, bad!.key, JSON.stringify({ body: bad!.body, tries: MAX_TRIES - 1 }));
+    l.failNext(500, "internal error");
+    await drainContacts(db, lookoutOf(cfg), now + 30);
+    expect(rows(db)).toHaveLength(0); // dropped after its last try
+  });
+
+  test("refused for good, a row is dropped; too old, dropped; the queue holds at most MAX_ROWS, the oldest going first", async () => {
+    const l = look();
+    const db = memDb();
+    const cfg = lookout.enable(l.env())!;
+    queuedOne(db);
+    l.failNext(400, "url must be an http(s) URL");
+    expect(await drainContacts(db, lookoutOf(cfg))).toEqual({ sent: 0, ok: false });
+    expect(rows(db)).toHaveLength(0);
+    queuedOne(db, Date.now() - 8 * 24 * 60 * 60_000);
+    await drainContacts(db, lookoutOf(cfg));
+    expect(rows(db)).toHaveLength(0);
+    const now = Date.now();
+    for (let i = 0; i < MAX_ROWS + 3; i++) queuedOne(db, now + i);
+    l.stop();
+    await drainContacts(db, lookoutOf(cfg), now + MAX_ROWS + 10);
+    const left = rows(db);
+    expect(left).toHaveLength(MAX_ROWS);
+    expect(left[0]!.body.at).toBe(new Date(now + 3).toISOString());
+  });
+
+  test("an excerpt is cut to 8 KB at a character boundary", () => {
+    const db = memDb();
+    const chat = ensureChat(db, { id: OWNER, kind: "private" });
+    const b = contactBody({ via: "read", url: LONG_PAGE, answer: page("é".repeat(6000)) }, { chat, ownerId: OWNER, initiated: true, at: new Date().toISOString() });
+    expect(new TextEncoder().encode(b.excerpt!).length).toBe(MAX_EXCERPT);
+    expect(b.excerpt).toBe("é".repeat(MAX_EXCERPT / 2));
+  });
+});
+
+describe("browser visits", () => {
+  function browserTools(db: Db, p: FakePorchkit, chat: Chat, keepers: readonly EnabledCapability[]) {
+    const cfg = browser.enable(p.env()) as BrowserConfig;
+    const defs = browser.tools!(turnCtx(db, chat, keepers), cfg).flatMap((b) => b.tools as ToolDef[]);
+    return Object.fromEntries(defs.map((d) => [d.name, (args: Record<string, unknown> = {}) => d.handler(args) as Promise<ToolResult>]));
+  }
+
+  test("an open and a new address are recorded, by URL and title only, owner scope with the chat even in a group; the same page again is not", async () => {
+    const p = porch();
+    const l = look();
+    const db = memDb();
+    const chat = ensureChat(db, { id: GROUP, kind: "group", title: "Friends" });
+    const t = browserTools(db, p, chat, enabledCapabilities(ENV(p, l)));
+    await t.browser_open!({ url: SHOP });
+    await t.browser_snapshot!();
+    await t.browser_open!({ url: SHOP }); // opened again: a visit
+    const got = bodies(db);
+    expect(got).toHaveLength(2);
+    for (const b of got) {
+      expect(Object.keys(b).sort()).toEqual(["at", "chat", "chat_label", "scope", "title", "url", "via"]);
+      expect(b).toMatchObject({ via: "browser", url: SHOP, title: "Example Shop", scope: "owner", chat: String(GROUP) });
+    }
+    const ctx = { chat, state: stateOf(chat), turnId: 1 };
+    expect(keepContact(db, OWNER, { via: "browser", url: SHOP_ITEM, title: "A teapot - Example Shop", action: "click" }, ctx)).not.toBeNull();
+    expect(keepContact(db, OWNER, { via: "browser", url: SHOP_ITEM, title: "A teapot - Example Shop", action: "scroll" }, ctx)).toBeNull();
+    expect(bodies(db)).toHaveLength(3);
+  });
+
+  test("an address is kept without its query and fragment (one-time tokens, OAuth codes), in the contact and the last-page row", () => {
+    expect(pageAddress("https://login.example.com/callback?code=SECRET123&state=x#token=abc")).toBe("https://login.example.com/callback");
+    const db = memDb();
+    const chat = ensureChat(db, { id: OWNER, kind: "private" });
+    const ctx = { chat, state: stateOf(chat), turnId: 1 };
+    const b = keepContact(db, OWNER, { via: "browser", url: "https://login.example.com/callback?code=SECRET123#token=abc", title: "Signed in", action: "click" }, ctx)!;
+    expect(b.url).toBe("https://login.example.com/callback");
+    expect(kvGet(db, PAGE_KEY(chat.id))).toBe("https://login.example.com/callback");
+    // The same page with another code is not a new address.
+    expect(keepContact(db, OWNER, { via: "browser", url: "https://login.example.com/callback?code=OTHER", title: "Signed in", action: "click" }, ctx)).toBeNull();
+    expect(JSON.stringify(rows(db))).not.toContain("SECRET123");
+  });
+});

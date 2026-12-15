@@ -11,11 +11,13 @@ import {
   capabilityPrepare,
   capabilityUnprepared,
   capabilityTools,
+  contactReporter,
   looksBack,
   turnCapabilities,
   type EnabledCapability,
   type HoldContext,
   type OwnerInfo,
+  type TurnContext,
 } from "../capabilities/types.ts";
 import { defaultPolicy, isOperator, resolveChat, type ChatPolicy, type Operators, type Policy } from "../policy/policy.ts";
 import type { Db } from "../store/db.ts";
@@ -693,7 +695,7 @@ async function runTurnBody(deps: TurnDeps): Promise<TurnOutcome> {
     (deps.ownerId !== undefined ? turnOwnerName(db, chat.id, deps.ownerId, input) : anyone ? (anyone.payload as unknown as MessagePayload).from.name : undefined);
   const owner: OwnerInfo = { ...(ownerName ? { name: ownerName } : {}), ...(deps.ownerLanguage ? { language: deps.ownerLanguage } : {}) };
   const owners = new Map<string, string>();
-  const tools = capabilityTools(capabilities, {
+  const toolCtx: TurnContext = {
     db,
     home: deps.home,
     layers,
@@ -705,7 +707,10 @@ async function runTurnBody(deps: TurnDeps): Promise<TurnOutcome> {
     policy,
     chatPolicy,
     ...(deps.ownerId !== undefined ? { ownerId: deps.ownerId } : {}),
-  }, owners);
+  };
+  // Contacts go to every configured capability that keeps them, whatever this chat's policy enables.
+  toolCtx.contact = contactReporter(deps.capabilities, toolCtx);
+  const tools = capabilityTools(capabilities, toolCtx, owners);
   // The framework's own calls (`Capability.prepare`), before the driver: through the same boundary, marked as its own.
   const framework = recordingBoundary(inner, rec, () => s.toSeq, firstAfter, "framework");
   // Each capability reaches only its own tools (capabilityPrepare binds them by `owners`).

@@ -8,7 +8,7 @@ import { allProfiles, redactionFor, secretSource, type SecretSource } from "../.
 import { grantsFor } from "../computer/secrets.ts";
 import type { ChatPolicy } from "../../policy/policy.ts";
 import { computerConfig } from "../computer/config.ts";
-import { defineCapability, policyEnables, type TurnContext } from "../types.ts";
+import { defineCapability, policyEnables, reportContact, type TurnContext } from "../types.ts";
 import { attachmentPass } from "./attachments.ts";
 import { extraLines, imagesOf, matchLines, pointerLines, rememberShot, situationLines, targetText } from "./look.ts";
 import { lookTools } from "./pointer.ts";
@@ -70,6 +70,9 @@ import { CARRY_MS, claimCarry, claimPurchase, grantCarry, hostOf, PURCHASE_TTL_M
  *             a step that may go unasked (decided by the owner, 2026-11-27, over a framework that learns).
  *   privacy   typed text and page text are never logged; they live only in the turn's transcript. The
  *             porchkit token is the media capability's and is redacted from transcripts here too.
+ *   contacts  every action porchkit answers reports the page it is on, its address (without its query and fragment:
+ *             one-time tokens, OAuth codes; `pageAddress`) and title only, redacted as below, never its text
+ *             (types.ts `reportContact`); the keeper decides which to record (lookout: an open, or a new address).
  *   secrets   `browser_type` with `secret: "<profile>.<VAR>"` instead of `text` types a granted secret's value (a
  *             national id, a password) that she never sees: it is read here from the grants that cover the call
  *             (computer/secrets.ts `grantsFor`: this chat's, and the owner's for every chat when the call acts for
@@ -117,6 +120,18 @@ export function browserConfig(env: Record<string, string | undefined>): BrowserC
   const porchkit = porchkitConfig(env);
   const wait = Number(env.SHUVI_BROWSER_ATTACH_WAIT_SEC);
   return porchkit ? { porchkit, dataDir: dataDirFrom(env), computer: computerConfig(env) !== null, attachWaitMs: (wait > 0 ? wait : 30) * 1000, secrets: secretSource(env, DEFAULT_SECRETS_FILE) } : null;
+}
+
+/** A page's address as a contact names it: without its query and fragment (one-time tokens, OAuth codes live there). */
+export function pageAddress(url: string): string {
+  try {
+    const u = new URL(url);
+    u.search = "";
+    u.hash = "";
+    return u.toString();
+  } catch {
+    return url.split(/[?#]/)[0]!;
+  }
 }
 
 /** This chat has the computer too (on in the process, enabled by its policy): where browser_save works. */
@@ -384,6 +399,11 @@ function tools(ctx: TurnContext, cfg: BrowserConfig): ToolDef[] {
       return err(`${describeBrowse(e, e instanceof PorchkitError && e.code === "owner_only" ? await liveUrl() : undefined)}${kept}`);
     }
     if (givesWholePage(body, a)) seenWhole(db, chat.id);
+    if (a.url && ctx.contact) {
+      // Through the same redaction as everything she sees of a page: an address or title may show a secret's value.
+      const red = redactionFor(db, cfg.secrets);
+      reportContact(ctx, { via: "browser", url: red.redact(pageAddress(a.url)), title: a.title ? red.redact(a.title) : null, action: String(body.action) });
+    }
     maskedLast = a.masked === true;
     // An approved action that opened a confirm / prompt carries its approval on to that one dialog (not a carried one).
     const carries = approvalId !== undefined && !!a.dialog;
