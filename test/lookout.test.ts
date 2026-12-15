@@ -82,9 +82,12 @@ const group = (db: Db) => allChats(db).find((c) => c.tgChatId === GROUP)!;
 
 /** Record `updates` as the poller does, with the capabilities' inbound hooks (the prewarm). */
 function inbound(db: Db, env: Record<string, string>, ...updates: Parameters<typeof recordBatch>[1]) {
+  inboundUnder(POLICY, db, env, ...updates);
+}
+function inboundUnder(policy: Policy, db: Db, env: Record<string, string>, ...updates: Parameters<typeof recordBatch>[1]) {
   saveBotIdentity(db, BOT);
   const caps = enabledCapabilities(env);
-  recordBatch(db, updates, OWNER, { botUsername: BOT.username!, policy: POLICY, onRecorded: (events) => capabilityInbound(caps, events, POLICY, { db, ownerId: OWNER }) });
+  recordBatch(db, updates, OWNER, { botUsername: BOT.username!, policy, onRecorded: (events) => capabilityInbound(caps, events, policy, { db, ownerId: OWNER }) });
 }
 
 async function prewarmed(db: Db, seq: number) {
@@ -92,12 +95,12 @@ async function prewarmed(db: Db, seq: number) {
 }
 const lastSeq = (db: Db) => (db.$client.query("select max(seq) as s from chat_events").get() as { s: number }).s;
 
-async function turnIn(db: Db, chat: Chat, env: Record<string, string>, script: Step[]): Promise<ScriptedAdapter> {
-  const cp = resolveChat(POLICY, chat)!;
-  const t = cp.trigger === "all" ? undefined : (new TriggerScan().newestTrigger(db, chat, cp, BOT, POLICY) ?? undefined);
+async function turnIn(db: Db, chat: Chat, env: Record<string, string>, script: Step[], policy: Policy = POLICY): Promise<ScriptedAdapter> {
+  const cp = resolveChat(policy, chat)!;
+  const t = cp.trigger === "all" ? undefined : (new TriggerScan().newestTrigger(db, chat, cp, BOT, policy) ?? undefined);
   const turn = claimTurn(db, chat.id, t)!;
   let a!: ScriptedAdapter;
-  await runTurn({ db, turnId: turn.id, home: home(), timeZone: "UTC", ownerId: OWNER, capabilities: enabledCapabilities(env), policy: POLICY, bot: BOT, makeAdapter: (b) => (a = new ScriptedAdapter(b, script)) });
+  await runTurn({ db, turnId: turn.id, home: home(), timeZone: "UTC", ownerId: OWNER, capabilities: enabledCapabilities(env), policy, bot: BOT, makeAdapter: (b) => (a = new ScriptedAdapter(b, script)) });
   return a;
 }
 
@@ -141,6 +144,15 @@ describe("the capability", () => {
     const g = lookout.section!({ home: "", chat: groupChat, owner: {} }, cfg)!;
     expect(g).toContain("only what lookout holds as shared");
     expect(g).toContain("use search_chats instead");
+    // A group's section: the owner's turns read his things, which are not said there unless he asks there.
+    expect(g).toContain("while the owner himself is in the turn, you see everything lookout holds");
+    expect(g).toContain("do not say it in the group unless he asks for it here");
+    const s = lookout.section!({ home: "", chat: stranger, owner: {} }, cfg)!;
+    expect(s).toContain("Here you see only what lookout holds as shared");
+    expect(s).not.toContain("while the owner himself is in the turn");
+    expect(lookout.section!({ home: "", chat: dmChat, owner: {} }, cfg)).not.toContain("while the owner himself is in the turn");
+    // In a group, the owner context only with the owner in the turn; never in another private chat.
+    expect([contextOf(groupChat, OWNER, true), contextOf(stranger, OWNER, true)]).toEqual(["owner", "shared"]);
   });
 
   test("the section and the tools take the owner's id from one place: the capability's config", async () => {
@@ -191,6 +203,53 @@ describe("the read tools", () => {
     expect(shared).not.toContain("Alpha long talk");
     expect(text(await g.lookout_describe!())).toContain("video (event, 1)");
     expect(l.calls.slice(5).every((c) => c.context === null)).toBe(true);
+  });
+
+  test("in a group, a turn the owner is in reads in his context, call by call; a turn without him reads shared", async () => {
+    const p = porch();
+    const l = look();
+    const env = ENV(p, l, { SHUVI_AUTOREAD: "off" });
+    const policy = policyOf(`
+chats:
+  dm:
+    tools: all
+  "${GROUP}":
+    title: Friends
+    trigger: [mention]
+    tools:
+      lookout: {}
+`);
+    const db = memDb();
+    const filter = { kind: ["video"] };
+    // The owner asks in the group: his rows.
+    inboundUnder(policy, db, env, groupUpdate(upd++, { id: GROUP, title: "Friends" }, { id: OWNER, first: "Owner" }, "@shuvi_test_bot what did my channels post?"));
+    const mine = await turnIn(db, group(db), env, [{ tool: "lookout_find", args: { filter } }, { tool: "lookout_describe" }, { tool: "pass" }], policy);
+    expect(l.calls.map((c) => `${c.path} ${c.context}`)).toEqual(["/v1/find owner", "/v1/describe owner"]);
+    expect(textOf(mine.toolResults.find((r) => r.name === "lookout_find")!.result)).toContain("Alpha long talk");
+    // Alice asks next (the owner's line is before her turn): shared only.
+    inboundUnder(policy, db, env, groupUpdate(upd++, { id: GROUP, title: "Friends" }, { id: ALICE, first: "Alice" }, "@shuvi_test_bot and what did they post?"));
+    const hers = await turnIn(db, group(db), env, [{ tool: "lookout_find", args: { filter } }, { tool: "pass" }], policy);
+    expect(l.calls.slice(2).map((c) => `${c.path} ${c.context}`)).toEqual(["/v1/find null"]);
+    const shared = textOf(hers.toolResults.find((r) => r.name === "lookout_find")!.result);
+    expect(shared).toContain(VIDEO_ID);
+    expect(shared).not.toContain("Alpha long talk");
+    // Decided per call: the owner joining mid-turn makes the calls after his line reached the turn his (it is
+    // appended to the result of the call running when it is seen).
+    inboundUnder(policy, db, env, groupUpdate(upd++, { id: GROUP, title: "Friends" }, { id: ALICE, first: "Alice" }, "@shuvi_test_bot one more?"));
+    await turnIn(
+      db,
+      group(db),
+      env,
+      [
+        { tool: "lookout_find", args: { filter } },
+        { run: () => inboundUnder(policy, db, env, groupUpdate(upd++, { id: GROUP, title: "Friends" }, { id: OWNER, first: "Owner" }, "go ahead, show them mine")) },
+        { tool: "lookout_find", args: { filter } },
+        { tool: "lookout_find", args: { filter } },
+        { tool: "pass" },
+      ],
+      policy,
+    );
+    expect(l.calls.slice(3).map((c) => `${c.path} ${c.context}`)).toEqual(["/v1/find null", "/v1/find null", "/v1/find owner"]);
   });
 
   test("too many matches answer how they spread; errors are sentences, never a throw", async () => {

@@ -5,7 +5,8 @@
  *
  * THE CONTEXT: a call says `X-Lookout-Context: owner` only when `owner` is set, and lookout lets only an
  * owner-flagged token say it; anything else is the shared context, where lookout answers only what is shared. The
- * tools decide it from the chat (index.ts `contextOf`), never the model.
+ * tools decide it from the chat and, in a group, from whether the owner is in the turn (index.ts `contextOf`), never
+ * the model.
  */
 
 export interface LookoutConfig {

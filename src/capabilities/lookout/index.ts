@@ -17,9 +17,14 @@ import { renderAggregate, renderDescribe, renderFind, renderRead, renderTimeline
  *             primitive of lookout's API, the filter grammar as their input schema (`filterSchema`), answered as
  *             compact text (render.ts). Anyone in a chat whose policy enables `lookout` may ask; none of them
  *             changes anything.
- *   context   decided by the chat, never by the model: the owner's DM reads in lookout's owner context
- *             (access.ts `isOwnerDm`), every other chat in the shared context, where lookout answers only what is
- *             shared (what was read in a group, what the owner made public). lookout enforces it: shuvi's token may
+ *   context   decided by code, never by the model (`contextOf`): the owner's DM reads in lookout's owner context
+ *             (access.ts `isOwnerDm`); a GROUP reads in it call by call when the owner himself is in the turn so far,
+ *             the same rule the boundary decides owner-only calls by (agent/turn.ts `ownerAuthority`, asked through
+ *             TurnState `acting`; none of these tools is delegable, so an operator never gets it), and in the shared
+ *             context otherwise, where lookout answers only what is shared (what was read in a group, what the owner
+ *             made public); a tool called outside a turn (no `acting`) reads shared there. Any other private chat reads
+ *             shared. The group's section says that what she reads in the owner context is his, not said in the
+ *             group unless he asks for it there (as info_read's). lookout enforces the context: shuvi's token may
  *             claim the owner context, and only these tools decide to.
  *   contacts  the `contact` hook (capabilities/types.ts `Contact`; contacts.ts): every porchkit read a turn used
  *             (media's read_link, save_link, video_probe, auto-read included) and every page her browser opened or
@@ -70,8 +75,15 @@ export function lookoutConfig(env: Record<string, string | undefined>): LookoutC
   return { url: url.replace(/\/+$/, ""), token, ownerId: ownerIdFrom(env), timeoutMs: 30_000, noticeToken, loginToken };
 }
 
-/** Whether a chat reads in lookout's owner context: only the owner's DM. */
-export const contextOf = (chat: Chat, ownerId: number | null): "owner" | "shared" => (isOwnerDm(chat, ownerId) ? "owner" : "shared");
+/**
+ * Which context a read reads in: the owner's DM always the owner's; a group the owner's when the owner himself is
+ * in the turn (`ownerInTurn`, the boundary's `ownerAuthority`, asked per call); anything else shared.
+ */
+export const contextOf = (chat: Chat, ownerId: number | null, ownerInTurn = false): "owner" | "shared" =>
+  isOwnerDm(chat, ownerId) || (chat.kind === "group" && ownerInTurn) ? "owner" : "shared";
+
+/** Is the owner himself in the turn now, as the boundary decides it for `tool`? Outside a turn (no `acting`): no. */
+const ownerInTurn = (ctx: TurnContext, tool: string): boolean => ctx.state.acting?.(tool)?.by === "owner";
 
 const clients = new WeakMap<LookoutConfig, Lookout>();
 export function lookoutOf(cfg: LookoutConfig): Lookout {
@@ -132,7 +144,7 @@ type Filter = z.infer<typeof filterSchema>;
 /** The arguments as lookout takes them: nothing undefined (lookout refuses unknown fields, and zod drops them). */
 const clean = <T extends Record<string, unknown>>(o: T): T => JSON.parse(JSON.stringify(o)) as T;
 
-function section(owner: boolean): string {
+function section(where: "dm" | "group" | "other"): string {
   return `## The world model (lookout)
 
 lookout keeps what the owner follows and what was read: the channels and accounts he follows and what they published, every link read in your chats (when, in which chat, whether he asked for it), and the people and accounts in them. Reach for it for things followed ("what did the channels I follow post this week?"), things read before ("have I read this before?", "where did I see that thing about X?"), and people and accounts ("who is this, and where is she on each platform?"). For what was said in a chat, use search_chats instead.
@@ -140,9 +152,11 @@ lookout keeps what the owner follows and what was read: the channels and account
 \`lookout_find\` takes one filter: kinds, text terms (OR-combined: give several, in both languages), a time range, attribute conditions, and linked paths such as ["published_by", "~watches"] to "me" (published by something the owner follows), or ["initiated_by"] to "me" (read because he asked). Too many matches answer how they spread instead: narrow it. \`lookout_read\` shows one node with its links, why it is there and why it counts as close to the owner; \`lookout_aggregate\` counts by group; \`lookout_timeline\` shows events around a node or a time; \`lookout_describe\` lists the kinds, rels and sources, so start there when unsure what exists. Every answer names its nodes by id: cite them, and read one before saying more than the list shows.
 
 ${
-  owner
+  where === "dm"
     ? "Here you see everything lookout holds, the owner's own things included."
-    : "Here you see only what lookout holds as shared: what was read in group chats and what the owner made public. What he keeps for himself is not shown here, so never say whether it exists."
+    : where === "group"
+      ? "In this group, while the owner himself is in the turn, you see everything lookout holds, his own things included; that is his, so do not say it in the group unless he asks for it here. In turns without him you see only what lookout holds as shared (what was read in group chats, what he made public): what he keeps for himself is not shown then, so never say whether it exists."
+      : "Here you see only what lookout holds as shared: what was read in group chats and what the owner made public. What he keeps for himself is not shown here, so never say whether it exists."
 } Links you read are recorded by the framework; you never write to lookout.
 
 lookout's cataloguing expert decides what becomes a person, a topic, a followed source. When the owner asks for something to be catalogued or followed, file it with \`lookout_request\`: the expert decides at its next daily run. The expert's questions to him arrive as one message from lookout with each question's id; put them to him, and write each answer he gives with \`lookout_answer\`, in his own words. Both are only for the owner's own word.`;
@@ -150,11 +164,14 @@ lookout's cataloguing expert decides what becomes a person, a topic, a followed 
 
 function tools(ctx: TurnContext, cfg: LookoutConfig): ToolDef[] {
   const client = lookoutOf(cfg);
-  const owner = contextOf(ctx.chat, cfg.ownerId) === "owner";
+  // The owner's DM: what the expert's tools may show of his requests (their state, its reasons); never a group's.
+  const owner = isOwnerDm(ctx.chat, cfg.ownerId);
   const tz = ctx.timeZone;
-  const run = async <T>(method: "GET" | "POST", path: string, body: unknown, render: (a: T) => string): Promise<ToolResult> => {
+  // A read's context, decided at each call over the turn as it is then (`contextOf`).
+  const run = async <T>(tool: string, method: "GET" | "POST", path: string, body: unknown, render: (a: T) => string): Promise<ToolResult> => {
+    const asOwner = contextOf(ctx.chat, cfg.ownerId, ctx.chat.kind === "group" && ownerInTurn(ctx, tool)) === "owner";
     try {
-      return ok(render(await client.call<T>(method, path, body, owner)));
+      return ok(render(await client.call<T>(method, path, body, asOwner)));
     } catch (e) {
       return err(describeLookout(e));
     }
@@ -164,7 +181,7 @@ function tools(ctx: TurnContext, cfg: LookoutConfig): ToolDef[] {
     name: "lookout_describe",
     description: "What lookout holds: its kinds of nodes (with their attributes and how many you can see), the rels that link them, the sources it collects, and how many nodes are at each distance from the owner.",
     inputSchema: {},
-    handler: () => run<DescribeAnswer>("GET", "/v1/describe", undefined, renderDescribe),
+    handler: () => run<DescribeAnswer>("lookout_describe", "GET", "/v1/describe", undefined, renderDescribe),
   };
 
   const find: ToolDef<{ filter?: Filter; sort?: "newest" | "oldest" | "match"; limit?: number; page?: string; force?: boolean }> = {
@@ -179,7 +196,7 @@ function tools(ctx: TurnContext, cfg: LookoutConfig): ToolDef[] {
     },
     handler: (a) => {
       const limit = a.limit ?? DEFAULT_LIMIT;
-      return run<FindAnswer>("POST", "/v1/find", clean({ filter: a.filter ?? {}, sort: a.sort, limit, page: a.page, force: a.force }), (r) => renderFind(r, tz, limit));
+      return run<FindAnswer>("lookout_find", "POST", "/v1/find", clean({ filter: a.filter ?? {}, sort: a.sort, limit, page: a.page, force: a.force }), (r) => renderFind(r, tz, limit));
     },
   };
 
@@ -194,14 +211,14 @@ function tools(ctx: TurnContext, cfg: LookoutConfig): ToolDef[] {
       order: z.object({ by: z.string().min(1).describe("A group key or a measure"), dir: z.enum(["asc", "desc"]).optional() }).optional(),
       limit: z.number().int().min(1).max(MAX_LIMIT).optional().describe("Most groups"),
     },
-    handler: (a) => run<AggregateAnswer>("POST", "/v1/aggregate", clean({ filter: a.filter ?? {}, group: a.group, measures: a.measures, order: a.order, limit: a.limit }), renderAggregate),
+    handler: (a) => run<AggregateAnswer>("lookout_aggregate", "POST", "/v1/aggregate", clean({ filter: a.filter ?? {}, group: a.group, measures: a.measures, order: a.order, limit: a.limit }), renderAggregate),
   };
 
   const read: ToolDef<{ id: string }> = {
     name: "lookout_read",
     description: "One node in full: its attributes, its links both ways grouped by rel (the 20 newest of each), who wrote it and when, why it counts as close to the owner (the path behind its tier), and its change history.",
     inputSchema: { id: z.string().min(1).describe('A node id from another answer, or "me" for the owner') },
-    handler: (a) => run<ReadAnswer>("GET", `/v1/nodes/${encodeURIComponent(a.id)}`, undefined, (r) => renderRead(r, tz)),
+    handler: (a) => run<ReadAnswer>("lookout_read", "GET", `/v1/nodes/${encodeURIComponent(a.id)}`, undefined, (r) => renderRead(r, tz)),
   };
 
   const timeline: ToolDef<{ anchor: string; at?: string; filter?: Filter; before?: number; after?: number }> = {
@@ -214,7 +231,7 @@ function tools(ctx: TurnContext, cfg: LookoutConfig): ToolDef[] {
       before: z.number().int().min(0).max(50).optional().describe("How many before (default 10)"),
       after: z.number().int().min(0).max(50).optional().describe("How many after (default 10)"),
     },
-    handler: (a) => run<TimelineAnswer>("POST", "/v1/timeline", clean({ anchor: a.anchor, at: a.at, filter: a.filter, before: a.before ?? 10, after: a.after ?? 10 }), (r) => renderTimeline(r, tz)),
+    handler: (a) => run<TimelineAnswer>("lookout_timeline", "POST", "/v1/timeline", clean({ anchor: a.anchor, at: a.at, filter: a.filter, before: a.before ?? 10, after: a.after ?? 10 }), (r) => renderTimeline(r, tz)),
   };
 
   // Writes, for the owner (`ownerOnly`): his request to the expert, his answer to its question. Owner context: they
@@ -281,7 +298,7 @@ export const LOOKOUT_OWNER_TOOLS = ["lookout_request", "lookout_answer"] as cons
 export const lookout = defineCapability<LookoutConfig>({
   id: "lookout",
   label: "the world model (lookout)",
-  gives: "reading lookout, the world model: what the owner follows and what was published there, links read before (in the owner's DM all of it, elsewhere only what is shared), people and accounts; links read in every chat, and pages her browser opened (address and title, the owner's only), are recorded there by the framework.",
+  gives: "reading lookout, the world model: what the owner follows and what was published there, links read before (in the owner's DM all of it, in a group all of it while the owner himself is in the turn, elsewhere only what is shared), people and accounts; links read in every chat, and pages her browser opened (address and title, the owner's only), are recorded there by the framework.",
   enable: lookoutConfig,
   tools: (ctx, cfg) => [{ serverName: "shuvi", tools: tools(ctx, cfg) }],
   ownerOnly: [...LOOKOUT_OWNER_TOOLS],
@@ -290,7 +307,7 @@ export const lookout = defineCapability<LookoutConfig>({
     lookout_answer: "Only the owner answers the expert's questions.",
   },
   hookRoutes: (cfg) => (cfg.noticeToken ? [noticeRoute(cfg.noticeToken)] : []),
-  section: (ctx, cfg) => section(contextOf(ctx.chat, cfg.ownerId) === "owner"),
+  section: (ctx, cfg) => section(isOwnerDm(ctx.chat, cfg.ownerId) ? "dm" : ctx.chat.kind === "group" ? "group" : "other"),
   contact(c, ctx, cfg) {
     keepContact(ctx.db, cfg.ownerId, c, ctx);
   },
