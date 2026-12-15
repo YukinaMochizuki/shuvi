@@ -14,7 +14,7 @@ import { readFromComputer, safeName } from "../computer/files.ts";
 import { computersFor, localSheet, SHEET_DESCRIPTION, SHEET_FILE_NOTE, sheetSchema } from "../computer/index.ts";
 import { parseTime, sheetActsForOwner, sheetOptions, type SheetArgs } from "../computer/media.ts";
 import { actingFor, authorisation } from "../../agent/acting.ts";
-import { defineCapability, policyDelegates, policyEnables } from "../types.ts";
+import { defineCapability, policyDelegates, policyEnables, reportContact, type Contact } from "../types.ts";
 import { AUTOREAD_HOLD_MS, AUTOREAD_READ_MS, autoread, autoreadHolds, autoreadParts, notesWithout, WHY_NOT, type Autoread, type AutoreadConfig } from "./autoread.ts";
 import { FETCH_JOB_KIND, fetchJobKind, startFetch } from "./fetch.ts";
 import { JOIN_WAIT_MS, joinedProbe, preparedLines, pruneResults, startPrewarms } from "./prewarm.ts";
@@ -90,6 +90,8 @@ import { probeText, songText, subsText } from "./text.ts";
  *             `<data dir>/song-uploads/`; a runner child never holds the bot token), as the browser's loop does for
  *             browser_upload on its own prefix, so neither depends on the other being enabled.
  *   secrets   the porchkit token is redacted from turn transcripts (`[REDACTED:porchkit]`), and never logged.
+ *   contacts  read_link, save_link and video_probe report the answers a turn used (types.ts `reportContact`; read.ts);
+ *             the prewarm reports nothing: a prewarm is a contact only once a read_link joins it.
  *
  * Fetched content goes into a turn's input only through auto-read, as read_link's own answer, marked as the
  * framework's and as untrusted; otherwise the framework only says what is ready.
@@ -445,8 +447,10 @@ export const media = defineCapability<MediaConfig>({
   ownerOnlyWhen: { video_sheet: sheetActsForOwner, video_song: songActsForOwner },
   delegable: ["video_fetch", "video_sheet", "save_link", "video_song"],
   ownerOnlyNote: { video_fetch: FETCH_NOTE, video_sheet: SHEET_FILE_NOTE, save_link: SAVE_NOTE, video_song: SONG_FILE_NOTE },
-  tools({ db, chat, turnId, state: s, chatPolicy }, cfg) {
+  tools(ctx, cfg) {
+    const { db, chat, turnId, state: s, chatPolicy } = ctx;
     const porch = porchkitOf(cfg);
+    const report = (c: Contact) => reportContact(ctx, c);
     const computer = cfg.computer && policyEnables(chatPolicy, "computer") ? cfg.computer : null;
 
     const probe: ToolDef<{ url: string }> = {
@@ -457,6 +461,7 @@ export const media = defineCapability<MediaConfig>({
       async handler(a) {
         try {
           const { probe: p } = await joinedProbe(db, porch, chat.id, turnId, a.url, { waitMs: cfg.joinWaitMs });
+          report({ via: "probe", url: a.url, answer: p as unknown as Record<string, unknown> });
           return ok(probeText(p));
         } catch (e) {
           return err(describe(e));
@@ -609,7 +614,7 @@ export const media = defineCapability<MediaConfig>({
       },
     };
 
-    const reading = readTools({ db, chat, turnId, porch, computer, browser: policyEnables(chatPolicy, "browser"), joinWaitMs: cfg.joinWaitMs });
+    const reading = readTools({ db, chat, turnId, porch, computer, browser: policyEnables(chatPolicy, "browser"), joinWaitMs: cfg.joinWaitMs, report });
     return [{ serverName: "shuvi", tools: [...reading, probe, subs, sheet, ...(computer ? [fetchTool] : []), song, preview] as ToolDef[] }];
   },
   section: (ctx, cfg) =>

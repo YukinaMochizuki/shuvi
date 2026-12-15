@@ -12,6 +12,7 @@ import { getComputer } from "../computer/state.ts";
 import { COPY_SLICE_MS, copyInto, homeRun } from "./fetch.ts";
 import { urlKey } from "./links.ts";
 import { currentCall } from "../../agent/call-context.ts";
+import type { Contact } from "../types.ts";
 import { joinedRead } from "./prewarm.ts";
 import { probeText, songText } from "./text.ts";
 
@@ -40,6 +41,10 @@ import { probeText, songText } from "./text.ts";
  * AUTO-READ (autoread.ts) calls this same read_link, its handler through the turn's boundary, before the driver
  * runs, for a message's first two links; what it returns here is what the model then finds after the message, inside a
  * framework part (render.ts `frameworkPart`). One read path: anything read_link renders, auto-read shows the same.
+ *
+ * CONTACTS (capabilities/types.ts `Contact`): read_link reports its answer once it returns it into the turn (not when
+ * its call was given up on: auto-read's cap, a stop), save_link once the save has succeeded and its answer returns;
+ * the keepers record them (one per turn and thing read: lookout's contacts.ts).
  *
  * `save_link` puts a page's (or raw answer's) whole text and/or the page as received into ~/inbox/ on the
  * chat's computer: porchkit's file keys (`full`, `original`) copied by video_fetch's resumable copy
@@ -352,6 +357,8 @@ export interface ReadToolsContext {
   /** The chat's policy enables her browser: read_link's errors that it may get past say to try browser_open first. */
   browser: boolean;
   joinWaitMs: number;
+  /** Report an answer the turn used (types.ts `reportContact`). Absent: nothing records. */
+  report?: (c: Contact) => void;
 }
 
 export function readTools(x: ReadToolsContext): ToolDef[] {
@@ -379,7 +386,10 @@ export function readTools(x: ReadToolsContext): ToolDef[] {
         return err(describeRead(e, { browser: x.browser }));
       }
       if (!answer || !["post", "page", "raw"].includes(answer.kind)) return err("The media service answered with something it should not have (no kind of answer read_link knows); nothing to show.");
-      return { content: await readContent(porch, renderRead(answer, { saveable: !!computer }), signal) };
+      const content = await readContent(porch, renderRead(answer, { saveable: !!computer }), signal);
+      // Used: it goes into the turn now, unless whoever called has given up on it.
+      if (!signal?.aborted) x.report?.({ via: "read", url: a.url, answer: answer as unknown as Record<string, unknown> });
+      return { content };
     },
   };
 
@@ -426,6 +436,8 @@ export function readTools(x: ReadToolsContext): ToolDef[] {
         });
         const notes = plan.notes.length ? ` ${plan.notes.join(" ")}` : "";
         if ("partial" in value) return ok(`Not all there yet (${value.partial}${value.done.length ? `; saved: ${value.done.join(", ")}` : ""}). Call save_link again with the same link to carry on: it resumes where it stopped.${notes}`);
+        // Used: saved, and the answer goes into the turn now.
+        if (!currentCall()?.signal?.aborted) x.report?.({ via: "read", url: a.url, answer: answer as unknown as Record<string, unknown> });
         return ok(`Saved on your computer: ${value.done.join(", ")}.${notes}`);
       } catch (e) {
         if (e instanceof ComputerError) return err(e.message);
