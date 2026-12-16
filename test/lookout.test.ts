@@ -9,10 +9,10 @@ import { withCall } from "../src/agent/call-context.ts";
 import { enabledCapabilities, CAPABILITIES } from "../src/capabilities/index.ts";
 import { browser, pageAddress, type BrowserConfig } from "../src/capabilities/browser/index.ts";
 import { contextOf, lookout, lookoutConfig, lookoutOf } from "../src/capabilities/lookout/index.ts";
-import { backoffMs, contactBody, drainContacts, keepContact, LOOK_BACK_MESSAGES, MAX_EXCERPT, MAX_ROWS, MAX_TRIES, merged, ownerAsked, PAGE_KEY, queued, whoBrought, type ContactBody } from "../src/capabilities/lookout/contacts.ts";
+import { backoffMs, contactBody, drainContacts, keepContact, LOOK_BACK_MESSAGES, MAX_EXCERPT, MAX_ROWS, MAX_TRIES, linkedBy, linkKey, merged, ownerAsked, PAGE_KEY, queued, whoBrought, type ContactBody } from "../src/capabilities/lookout/contacts.ts";
 import { readTools } from "../src/capabilities/media/read.ts";
 import { prewarmsOf } from "../src/capabilities/media/prewarm.ts";
-import { capabilityInbound, capabilityOwnerOnly, contactReporter, defineCapability, reportContact, type EnabledCapability, type TurnContext } from "../src/capabilities/types.ts";
+import { capabilityInbound, capabilityOwnerOnly, contactReporter, defineCapability, reportContact, type Contact, type EnabledCapability, type TurnContext } from "../src/capabilities/types.ts";
 import { expertNotice } from "../src/capabilities/lookout/expert-login.ts";
 import { Porchkit, porchkitConfig } from "../src/porchkit/client.ts";
 import { parsePolicy, resolveChat, type Policy } from "../src/policy/policy.ts";
@@ -296,6 +296,132 @@ describe("contacts on use", () => {
     expect(l.contacts.size).toBe(1);
   });
 
+  test("only a link a chat message carried is a contact: not search hits for his question, not a page linked from the one he pasted", async () => {
+    const p = porch();
+    const l = look();
+    const env = ENV(p, l, { SHUVI_AUTOREAD: "off" });
+    const db = memDb();
+    inbound(db, env, dmUpdate(upd++, "what is new in tea pots this year?"));
+    await turnIn(db, dm(db), env, [
+      { tool: "read_link", args: { url: LONG_PAGE } },
+      { tool: "read_link", args: { url: SHORT_PAGE } },
+      { tool: "read_link", args: { url: X_POST } },
+      { tool: "pass" },
+    ]);
+    expect(bodies(db)).toHaveLength(0);
+
+    // He pastes a page; she reads it, then a page it links to: only his.
+    inbound(db, env, dmUpdate(upd++, `look ${LONG_PAGE}`));
+    await turnIn(db, dm(db), env, [{ tool: "read_link", args: { url: LONG_PAGE } }, { tool: "read_link", args: { url: SHORT_PAGE } }, { tool: "pass" }]);
+    const got = bodies(db);
+    expect(got.map((b) => b.url)).toEqual([LONG_PAGE]);
+    expect(got[0]).toMatchObject({ initiated_by_owner: true });
+  });
+
+  test("the message's link carries over to the read's canonical URL; her own message is a contact only when the owner points at it", () => {
+    const db = memDb();
+    saveBotIdentity(db, BOT);
+    const chat = ensureChat(db, { id: OWNER, kind: "private" });
+    const say = (payload: Record<string, unknown>) => recordInbound(db, { chatId: chat.id, kind: "message", payload: payload as never, tgUpdateId: upd++, tgMessageId: upd++ });
+    const owner = { id: OWNER, name: "Owner" };
+    const turn = (n = 1) => ({ chat, state: stateOf(chat, lastSeq(db) - n, lastSeq(db)), turnId: upd++ });
+    say({ from: owner, text: `this ${LONG_PAGE}` });
+    // She read another address (a mobile page) whose canonical URL is his link's.
+    expect(keepContact(db, OWNER, { via: "read", url: "https://m.news.example.com/long-article", answer: page("x", { canonical_url: LONG_PAGE }) }, turn())).toMatchObject({ initiated_by_owner: true });
+    // He asks her to read the link in her own message (replying to it, or quoting it): his, and nobody shared it.
+    const read = (url: string) => keepContact(db, OWNER, { via: "read", url, answer: page("x", { canonical_url: url }) }, turn());
+    say({ from: owner, text: "read this", replyTo: { tgMessageId: 9100, fromId: BOT.id, fromName: "shuvi", fromIsBot: true, text: `see ${SHORT_PAGE}` } });
+    const replied = read(SHORT_PAGE)!;
+    expect(replied).toMatchObject({ initiated_by_owner: true });
+    expect(replied.shared_by).toBeUndefined();
+    const quoted = "https://news.example.com/quoted";
+    say({ from: owner, text: "this one", replyTo: { tgMessageId: 9101, fromId: BOT.id, fromName: "shuvi", fromIsBot: true, text: "two links…", quote: quoted } });
+    expect(read(quoted)).toMatchObject({ initiated_by_owner: true });
+    expect(read(quoted)?.shared_by).toBeUndefined();
+    // A friend replying to her message, or her message alone: no contact.
+    const friends = "https://news.example.com/friend-replied";
+    say({ from: { id: ALICE, name: "Alice" }, text: "what's that?", replyTo: { tgMessageId: 9102, fromId: BOT.id, fromName: "shuvi", fromIsBot: true, text: friends } });
+    expect(read(friends)).toBeNull();
+    recordInbound(db, { chatId: chat.id, kind: "bot_message" as never, payload: { text: "https://news.example.com/hers" } as never, tgUpdateId: upd++, tgMessageId: upd++ });
+    expect(read("https://news.example.com/hers")).toBeNull();
+  });
+
+  test("linkKey: one thing spelled two ways meets; two things never do", () => {
+    const same = [
+      ["https://www.threads.com/@a/post/DgX?xmt=AQF", "https://threads.com/@a/post/DgX"],
+      ["https://threads.net/@a/post/DgX", "https://www.threads.com/@a/post/DgX/"],
+      ["https://youtu.be/abc123def45?si=x", "https://www.youtube.com/watch?v=abc123def45&t=30"],
+      ["https://youtube.com/shorts/abc123def45", "https://m.youtube.com/watch?v=abc123def45"],
+      ["https://twitter.com/a/status/1?s=20", "https://x.com/a/status/1"],
+      ["https://mobile.twitter.com/a/status/1", "https://x.com/a/status/1#reply"],
+      ["https://news.example.com/a?utm_source=t&fbclid=1", "news.example.com/a"],
+      ["https://news.ycombinator.com/item?id=42&p=2", "https://news.ycombinator.com/item?p=2&id=42&ref=x"],
+      ["https://www.youtube.com/watch?v=abc123def45&list=PL1&index=3&pp=iAQB&ab_channel=Alpha", "https://youtu.be/abc123def45"],
+      ["https://www.facebook.com/watch?v=1234567&rdid=AbC&mibextid=x", "https://facebook.com/watch/?v=1234567"],
+      ["https://forum.gamer.com.tw/C.php?bsn=60076&snA=123&utm_source=line", "https://forum.gamer.com.tw/C.php?snA=123&bsn=60076"],
+      ["https://www.tiktok.com/@a/video/7312345678901234567?_r=1&_t=8kX&is_from_webapp=1&sender_device=pc&sender_web_id=9&web_id=9&is_copy_url=1", "https://www.tiktok.com/@a/video/7312345678901234567"],
+      ["https://news.example.com/a?openExternalBrowser=1", "https://news.example.com/a"],
+    ];
+    for (const [a, b] of same) expect([a, linkKey(a!)]).toEqual([a, linkKey(b!)]);
+    const differ = [
+      ["https://youtube.com/watch?v=abc123def45", "https://youtube.com/watch?v=zzz123def45"],
+      ["https://news.ycombinator.com/item?id=42", "https://news.ycombinator.com/item?id=43"],
+      ["https://example.com/?page=a", "https://example.com/?page=b"],
+      ["https://x.com/a/status/1", "https://x.com/a/status/2"],
+      ["https://forum.gamer.com.tw/C.php?bsn=60076&snA=123", "https://forum.gamer.com.tw/C.php?bsn=60076&snA=124"],
+      ["https://www.mobile01.com/topicdetail.php?f=37&t=6912345", "https://www.mobile01.com/topicdetail.php?f=37&t=6912346"],
+      ["https://www.google.com/search?q=teapot", "https://www.google.com/search?q=kettle"],
+      ["https://forum.example.org/viewtopic.php?t=10", "https://forum.example.org/viewtopic.php?t=11"],
+      ["https://news.example.com/view?no=1001", "https://news.example.com/view?no=1002"],
+      ["https://www.youtube.com/playlist?list=PL1", "https://www.youtube.com/playlist?list=PL2"],
+      ["https://flights.example.com/search?from=TPE&to=NRT", "https://flights.example.com/search?from=KHH&to=NRT"],
+    ];
+    for (const [a, b] of differ) expect(linkKey(a!)).not.toBe(linkKey(b!));
+  });
+
+  test("a read spelled otherwise than the message's link is a contact; a same-thing read merges even by an address nobody posted", () => {
+    const db = memDb();
+    saveBotIdentity(db, BOT);
+    const chat = ensureChat(db, { id: GROUP, kind: "group", title: "Friends" });
+    const turnOf = (text: string) => {
+      const before = lastSeq(db) ?? 0;
+      recordInbound(db, { chatId: chat.id, kind: "message", payload: { from: { id: ALICE, name: "Alice" }, text }, tgUpdateId: upd++, tgMessageId: upd++ });
+      return { chat, state: stateOf(chat, before, lastSeq(db)), turnId: upd++ };
+    };
+    const read = (url: string, ctx: ReturnType<typeof turnOf>) => keepContact(db, OWNER, { via: "read", url, answer: page("x", { canonical_url: url }) }, ctx);
+    for (const [posted, readAs] of [
+      ["https://www.threads.com/@a/post/DgX?xmt=AQF", "https://www.threads.com/@a/post/DgX"],
+      ["https://youtu.be/abc123def45", "https://www.youtube.com/watch?v=abc123def45"],
+      ["https://twitter.com/a/status/1", "https://x.com/a/status/1"],
+    ]) expect(read(readAs!, turnOf(`look ${posted}`))).toMatchObject({ url: readAs, shared_by: { id: String(ALICE), name: "Alice" } });
+
+    // A video kept from her link; its probe by an address nobody posted (the video's own page) merges into it.
+    const ctx = turnOf("look https://video.example.com/clip/1");
+    const probe = (url: string, extra: Record<string, unknown>) => keepContact(db, OWNER, { via: "probe", url, answer: { extractor: "youtube", id: "youtube:abc123def45", ...extra } }, ctx);
+    const before = bodies(db).length;
+    expect(probe("https://video.example.com/clip/1", { title: "Clip" })).toMatchObject({ video: { video_id: "abc123def45" }, shared_by: { id: String(ALICE) } });
+    const richer = probe("https://cdn.example.net/watch/abc123def45", { title: "Clip", description: "what the clip is about" })!;
+    expect(richer).toMatchObject({ url: "https://video.example.com/clip/1", excerpt: "what the clip is about", shared_by: { id: String(ALICE) } });
+    expect(bodies(db).length).toBe(before + 1);
+    // Another video by an address nobody posted: none.
+    expect(keepContact(db, OWNER, { via: "probe", url: "https://cdn.example.net/watch/zzz", answer: { extractor: "youtube", id: "youtube:zzz123def45" } }, ctx)).toBeNull();
+  });
+
+  test("a reply's link past the 200 characters Telegram's reply kept: read from the recorded message", () => {
+    const db = memDb();
+    saveBotIdentity(db, BOT);
+    const chat = ensureChat(db, { id: GROUP, kind: "group", title: "Friends" });
+    const link = "https://news.example.com/far-down";
+    const long = `${"words ".repeat(60)}${link}`;
+    const tg = upd++;
+    recordInbound(db, { chatId: chat.id, kind: "message", payload: { from: { id: ALICE, name: "Alice" }, text: long }, tgUpdateId: upd++, tgMessageId: tg });
+    const before = lastSeq(db); // Alice's message is before the turn
+    recordInbound(db, { chatId: chat.id, kind: "message", payload: { from: { id: OWNER, name: "Owner" }, text: "@shuvi_test_bot read this", replyTo: { tgMessageId: tg, fromId: ALICE, fromName: "Alice", text: long.slice(0, 200) } }, tgUpdateId: upd++, tgMessageId: upd++ });
+    const s = { fromSeq: before, toSeq: lastSeq(db) };
+    // A day on, so the look-back cannot find it: only the reply's recorded message says where the link is.
+    expect(linkedBy(db, chat, s, OWNER, [link], Date.now() + 25 * 60 * 60_000)).toEqual({ initiated: true, brought: { shared_by: { id: String(ALICE), name: "Alice" } } });
+  });
+
   test("auto-read reads a message's first link; its second link, whose prewarm was refused, is not read and not recorded", async () => {
     const p = porch();
     const l = look();
@@ -317,7 +443,7 @@ describe("contacts on use", () => {
     const l = look();
     const env = ENV(p, l);
     const db = memDb();
-    inbound(db, env, dmUpdate(upd++, X_POST));
+    inbound(db, env, dmUpdate(upd++, `${X_POST} ${LONG_PAGE}`));
     await prewarmed(db, lastSeq(db));
     await turnIn(db, dm(db), env, [
       { tool: "read_link", args: { url: X_POST } },
@@ -328,7 +454,7 @@ describe("contacts on use", () => {
     ]);
     const got = bodies(db);
     expect(got.map((b) => b.url).sort()).toEqual([LONG_PAGE, X_POST]);
-    // The next turn reading the same link is another contact.
+    // The next turn reading the same link (his message above carried it) is another contact.
     inbound(db, env, dmUpdate(upd++, "again"));
     await turnIn(db, dm(db), env, [{ tool: "read_link", args: { url: LONG_PAGE } }, { tool: "pass" }]);
     expect(bodies(db).filter((b) => b.url === LONG_PAGE)).toHaveLength(2);
@@ -338,7 +464,9 @@ describe("contacts on use", () => {
     const l = look();
     const db = memDb();
     const chat = ensureChat(db, { id: OWNER, kind: "private" });
+    recordInbound(db, { chatId: chat.id, kind: "message", payload: { from: { id: OWNER, name: "Owner" }, text: LONG_PAGE }, tgUpdateId: upd++, tgMessageId: upd++ });
     const ctx = turnCtx(db, chat, [], 7);
+    ctx.state = stateOf(chat, 0, lastSeq(db));
     const cfg = lookout.enable(l.env({ SHUVI_OWNER_ID: String(OWNER) }))!;
     const first = keepContact(db, OWNER, { via: "read", url: LONG_PAGE, answer: page("short") }, ctx, 1_000_000)!;
     expect(keepContact(db, OWNER, { via: "read", url: LONG_PAGE, answer: page("short") }, ctx, 1_000_500)).toBeNull(); // nothing new
@@ -402,7 +530,7 @@ describe("contacts on use", () => {
     recordInbound(db, { chatId: chat.id, kind: "message", payload: { from: { id: ALICE, name: "Alice" }, text: "@shuvi_test_bot and?" }, tgUpdateId: upd++, tgMessageId: upd++ });
     const s = { fromSeq: 0, toSeq: lastSeq(db) };
     expect(ownerAsked(db, chat, s, OWNER, [links[3]!])).toBe(true);
-    expect(ownerAsked(db, chat, s, OWNER, ["https://news.example.com/item-5"])).toBe(false); // Alice's is the newest
+    expect(ownerAsked(db, chat, s, OWNER, ["https://news.example.com/item-5"])).toBe(false); // no message carried it
   });
 
   test("the owner's link replying to a friend: his, prompted by the friend; his reply to a friend's link: his, shared by the friend", async () => {
@@ -513,40 +641,44 @@ describe("contacts on use", () => {
     const bob = { id: 2002, name: "Bob" };
     const taiyue = { id: ALICE, name: "太月", username: "taiyue" };
     const link = (n: number) => `https://news.example.com/above-${n}`;
-    /** A new turn after what was said, the owner asking for "the link above". */
-    const above = (n: number, now?: number) => {
+    /** A new turn after what was said, the owner asking for "the link above": what `linkedBy` makes of it. */
+    const above = (n: number, now?: number, asker: { id: number; name: string } = owner) => {
       const before = lastSeq(db);
-      say({ from: owner, text: "@shuvi_test_bot read the link above" });
-      const s = { fromSeq: before, toSeq: lastSeq(db) };
-      expect(ownerAsked(db, chat, s, OWNER, [link(n)])).toBe(true);
-      return whoBrought(db, chat, s, OWNER, [link(n)], now);
+      say({ from: asker, text: "@shuvi_test_bot read the link above" });
+      return linkedBy(db, chat, { fromSeq: before, toSeq: lastSeq(db) }, OWNER, [link(n)], now);
     };
 
-    // Bob posted it first, 太月 again: Bob's.
+    // Bob posted it first, 太月 again: Bob's; the owner pointed at it, so he asked.
     say({ from: bob, text: `news ${link(1)}` });
     say({ from: taiyue, text: `this one ${link(1)}` });
     say({ from: taiyue, text: "lol" });
-    expect(above(1)).toEqual({ shared_by: { id: "2002", name: "Bob" } });
-    // A day later, too old.
-    expect(above(1, Date.now() + 25 * 60 * 60_000)).toEqual({});
+    expect(above(1)).toEqual({ initiated: true, brought: { shared_by: { id: "2002", name: "Bob" } } });
+    // A friend pointing at it: Bob's, not the owner's; even with a line of his earlier in the turn.
+    expect(above(1, undefined, { id: 2003, name: "Carol" })).toEqual({ initiated: false, brought: { shared_by: { id: "2002", name: "Bob" } } });
+    const before = lastSeq(db);
+    say({ from: owner, text: "morning" });
+    say({ from: { id: 2003, name: "Carol" }, text: "@shuvi_test_bot read the link above" });
+    expect(linkedBy(db, chat, { fromSeq: before, toSeq: lastSeq(db) }, OWNER, [link(1)])).toEqual({ initiated: false, brought: { shared_by: { id: "2002", name: "Bob" } } });
+    // A day later, too old: no message carried it, no contact.
+    expect(above(1, Date.now() + 25 * 60 * 60_000)).toBeNull();
 
     // Bob posts it, the owner answers his post with it: the earliest is Bob's.
     const bobs = say({ from: bob, text: link(2) });
     say({ from: owner, text: `this? ${link(2)}`, replyTo: { tgMessageId: bobs, fromId: 2002, fromName: "Bob" } });
-    expect(above(2)).toEqual({ shared_by: { id: "2002", name: "Bob" } });
+    expect(above(2)).toEqual({ initiated: true, brought: { shared_by: { id: "2002", name: "Bob" } } });
 
     // The owner posted it first, answering 太月: his, prompted by 太月.
     const hers = say({ from: taiyue, text: "what should I read?" });
     say({ from: owner, text: link(3), replyTo: { tgMessageId: hers, fromId: ALICE, fromName: "太月" } });
-    expect(above(3)).toEqual({ prompted_by: { id: String(ALICE), name: "太月", username: "taiyue" } });
-    // The owner's own post answering nobody: nobody's.
+    expect(above(3)).toEqual({ initiated: true, brought: { prompted_by: { id: String(ALICE), name: "太月", username: "taiyue" } } });
+    // The owner's own post answering nobody: his, nobody brought it.
     say({ from: owner, text: `mine ${link(4)}` });
-    expect(above(4)).toEqual({});
+    expect(above(4)).toEqual({ initiated: true, brought: {} });
 
     // More than LOOK_BACK_MESSAGES messages since: out of reach.
     say({ from: bob, text: link(5) });
     for (let i = 0; i < LOOK_BACK_MESSAGES; i++) say({ from: taiyue, text: `chatter ${i}` });
-    expect(above(5)).toEqual({});
+    expect(above(5)).toBeNull();
   });
 
   test("posted as a chat (sender_chat), by someone neither a bot nor Telegram's service account: nobody", () => {
@@ -607,13 +739,13 @@ describe("contacts on use", () => {
     fakes.push(hangar);
     const env = { ...ENV(p, l, { SHUVI_AUTOREAD: "off" }), ...hangar.env({ SHUVI_DATA_DIR: mkdtempSync(join(tmpdir(), "shuvi-lookout-data-")), SHUVI_COMPUTER_READY_SEC: "5" }) };
     const db = memDb();
-    inbound(db, env, dmUpdate(upd++, "save it"));
+    inbound(db, env, dmUpdate(upd++, `save it ${SHORT_PAGE}`));
     const a = await turnIn(db, dm(db), env, [{ tool: "save_link", args: { url: SHORT_PAGE } }, { tool: "pass" }]);
     expect(a.toolResults[0]!.result.isError ?? false).toBe(false);
     expect(bodies(db).map((b) => b.url)).toEqual([SHORT_PAGE]);
 
     const db2 = memDb();
-    inbound(db2, env, dmUpdate(upd++, "save it"));
+    inbound(db2, env, dmUpdate(upd++, `save it ${SHORT_PAGE}`));
     hangar.stop(); // the computer cannot be reached: the save fails after the read
     const b = await turnIn(db2, dm(db2), env, [{ tool: "save_link", args: { url: SHORT_PAGE } }, { tool: "pass" }]);
     expect(b.toolResults[0]!.result.isError).toBe(true);
@@ -641,9 +773,13 @@ describe("contacts on use", () => {
 });
 
 describe("sending contacts", () => {
+  /** A contact queued: a friend's message carries the link, a turn of its own reads it. */
   function queuedOne(db: Db, at = Date.now(), turnId = at): ContactBody {
     const chat = ensureChat(db, { id: GROUP, kind: "group", title: "Friends" });
-    return keepContact(db, OWNER, { via: "read", url: `${LONG_PAGE}?n=${turnId}`, answer: page("Some text", { canonical_url: `${LONG_PAGE}?n=${turnId}` }) }, { chat, state: stateOf(chat), turnId }, at)!;
+    const url = `${LONG_PAGE}?n=${turnId}`;
+    recordInbound(db, { chatId: chat.id, kind: "message", payload: { from: { id: ALICE, name: "Alice" }, text: url }, tgUpdateId: upd++, tgMessageId: upd++ });
+    const seq = lastSeq(db);
+    return keepContact(db, OWNER, { via: "read", url, answer: page("Some text", { canonical_url: url }) }, { chat, state: stateOf(chat, seq - 1, seq), turnId }, at)!;
   }
 
   test("a 503 backs the row off and its retry is the same body (one contact in lookout); unreachable charges no row", async () => {
@@ -718,38 +854,80 @@ describe("sending contacts", () => {
 });
 
 describe("browser visits", () => {
-  function browserTools(db: Db, p: FakePorchkit, chat: Chat, keepers: readonly EnabledCapability[]) {
+  function browserTools(db: Db, p: FakePorchkit, chat: Chat, keepers: readonly EnabledCapability[], state = stateOf(chat)) {
     const cfg = browser.enable(p.env()) as BrowserConfig;
-    const defs = browser.tools!(turnCtx(db, chat, keepers), cfg).flatMap((b) => b.tools as ToolDef[]);
+    const ctx = turnCtx(db, chat, keepers);
+    ctx.state = state;
+    const defs = browser.tools!(ctx, cfg).flatMap((b) => b.tools as ToolDef[]);
     return Object.fromEntries(defs.map((d) => [d.name, (args: Record<string, unknown> = {}) => d.handler(args) as Promise<ToolResult>]));
   }
 
-  test("an open and a new address are recorded, by URL and title only, owner scope with the chat even in a group; the same page again is not", async () => {
+  /** The owner's message in `chat` carrying `text`, and the window of a turn answering it. */
+  function ownerSays(db: Db, chat: Chat, text: string) {
+    const before = lastSeq(db) ?? 0;
+    recordInbound(db, { chatId: chat.id, kind: "message", payload: { from: { id: OWNER, name: "Owner" }, text }, tgUpdateId: upd++, tgMessageId: upd++ });
+    return stateOf(chat, before, lastSeq(db));
+  }
+
+  test("an open and a new address of a linked page are recorded, by URL and title only, owner scope with the chat even in a group; the same page again is not", async () => {
     const p = porch();
     const l = look();
     const db = memDb();
     const chat = ensureChat(db, { id: GROUP, kind: "group", title: "Friends" });
-    const t = browserTools(db, p, chat, enabledCapabilities(ENV(p, l)));
+    const state = ownerSays(db, chat, `@shuvi_test_bot open ${SHOP} and then ${SHOP_ITEM}`);
+    const t = browserTools(db, p, chat, enabledCapabilities(ENV(p, l)), state);
     await t.browser_open!({ url: SHOP });
     await t.browser_snapshot!();
     await t.browser_open!({ url: SHOP }); // opened again: a visit
     const got = bodies(db);
     expect(got).toHaveLength(2);
     for (const b of got) {
-      expect(Object.keys(b).sort()).toEqual(["at", "chat", "chat_label", "scope", "title", "url", "via"]);
-      expect(b).toMatchObject({ via: "browser", url: SHOP, title: "Example Shop", scope: "owner", chat: String(GROUP) });
+      expect(Object.keys(b).sort()).toEqual(["at", "chat", "chat_label", "initiated_by_owner", "scope", "title", "url", "via"]);
+      expect(b).toMatchObject({ via: "browser", url: SHOP, title: "Example Shop", scope: "owner", chat: String(GROUP), initiated_by_owner: true });
     }
-    const ctx = { chat, state: stateOf(chat), turnId: 1 };
+    const ctx = { chat, state, turnId: 1 };
     expect(keepContact(db, OWNER, { via: "browser", url: SHOP_ITEM, title: "A teapot - Example Shop", action: "click" }, ctx)).not.toBeNull();
     expect(keepContact(db, OWNER, { via: "browser", url: SHOP_ITEM, title: "A teapot - Example Shop", action: "scroll" }, ctx)).toBeNull();
     expect(bodies(db)).toHaveLength(3);
+  });
+
+  test("a page he asked her to open is his contact; the pages of a login she passes through on the way are none", () => {
+    const db = memDb();
+    const chat = ensureChat(db, { id: OWNER, kind: "private" });
+    const ctx = { chat, state: ownerSays(db, chat, "open https://example.com/x"), turnId: 1 };
+    const visit = (url: string, action = "click") => keepContact(db, OWNER, { via: "browser", url, title: "A page", action }, ctx);
+    expect(visit("https://example.com/x", "open")).toMatchObject({ via: "browser", url: "https://example.com/x", initiated_by_owner: true, scope: "owner" });
+    for (const url of ["https://login.example.com/start", "https://login.example.com/password", "https://login.example.com/2fa", "https://example.com/home?welcome=1"]) expect(visit(url)).toBeNull();
+    expect(bodies(db)).toHaveLength(1);
+  });
+
+  test("a page he asked to open that redirects (a trailing slash, a language) is his by the address asked for; the browser reports it", async () => {
+    const db = memDb();
+    const chat = ensureChat(db, { id: OWNER, kind: "private" });
+    const ctx = { chat, state: ownerSays(db, chat, "open https://example.com/shop and https://example.com/about"), turnId: 1 };
+    const open = (requested: string, landed: string) => keepContact(db, OWNER, { via: "browser", url: landed, title: "A page", action: "open", requested }, ctx);
+    expect(open("https://example.com/shop", "https://example.com/en/shop")).toMatchObject({ url: "https://example.com/en/shop", initiated_by_owner: true });
+    expect(open("https://example.com/about", "https://example.com/about/")).toMatchObject({ url: "https://example.com/about/", initiated_by_owner: true });
+    // Asked for an address nobody posted, landing on another: none.
+    expect(open("https://example.com/elsewhere", "https://example.com/en/elsewhere")).toBeNull();
+
+    // The browser's open reports the address it was asked for, as well as where it landed.
+    const p = porch();
+    const got: Contact[] = [];
+    const keeper = defineCapability<object>({ id: "keeper", label: "x", gives: "x", enable: () => ({}), contact: (c) => void got.push(c) });
+    const t = browserTools(db, p, chat, [{ capability: keeper, config: {} } as EnabledCapability]);
+    await t.browser_open!({ url: `${SHOP}?ref=chat` });
+    expect(got.at(-1)).toMatchObject({ via: "browser", action: "open", requested: `${SHOP}?ref=chat` });
+    await t.browser_snapshot!();
+    expect((got.at(-1) as { requested?: string }).requested).toBeUndefined();
   });
 
   test("an address is kept without its query and fragment (one-time tokens, OAuth codes), in the contact and the last-page row", () => {
     expect(pageAddress("https://login.example.com/callback?code=SECRET123&state=x#token=abc")).toBe("https://login.example.com/callback");
     const db = memDb();
     const chat = ensureChat(db, { id: OWNER, kind: "private" });
-    const ctx = { chat, state: stateOf(chat), turnId: 1 };
+    // His link has no code; the page she lands on does: the same address.
+    const ctx = { chat, state: ownerSays(db, chat, "sign in at https://login.example.com/callback"), turnId: 1 };
     const b = keepContact(db, OWNER, { via: "browser", url: "https://login.example.com/callback?code=SECRET123#token=abc", title: "Signed in", action: "click" }, ctx)!;
     expect(b.url).toBe("https://login.example.com/callback");
     expect(kvGet(db, PAGE_KEY(chat.id))).toBe("https://login.example.com/callback");
