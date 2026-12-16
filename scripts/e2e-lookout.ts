@@ -9,6 +9,8 @@
  *      the model reads it again with read_link. The runner child queues ONE contact in shuvi.db (one per turn and
  *      thing read), and the server's `lookout-contacts` loop sends it to lookout: owner scope, the DM's chat id,
  *      initiated by the owner, the post's id; then the queue is empty.
+ *   1b. the owner asks a question with no link; the model reads a page nobody posted (a search hit): no contact is
+ *      queued (only a link a chat message carried is a contact), and lookout still has the one.
  *   2. the owner asks what his channels posted: the model calls lookout_find, which reads in the owner context, and
  *      answers from what lookout gave.
  *   3. neither token is anywhere under the data dir, nor in the server's output.
@@ -20,7 +22,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb } from "../src/store/db.ts";
 import { FakeLookout, LOOKOUT_TOKEN } from "../test/fake-lookout.ts";
-import { FakePorchkit, X_POST } from "../test/fake-porchkit.ts";
+import { FakePorchkit, LONG_PAGE, X_POST } from "../test/fake-porchkit.ts";
 import { dmUpdate, FakeTelegram, OWNER } from "../test/helpers.ts";
 
 const t0 = Date.now();
@@ -68,6 +70,9 @@ let readAgain = 0;
 
 const SCRIPT: Array<[RegExp, (text: string) => Response]> = [
   [/Alpha short/, () => say("Alpha posted Alpha short.")],
+  // A question with no link: she looks a page up herself, then answers.
+  [/An example article/, () => say("Teapots vary.")],
+  [/which teapot should I buy/, () => use("read_link", { url: LONG_PAGE })],
   [/what did my channels post/, () => use("lookout_find", { filter: { kind: ["video"] } })],
   // The link arrives read ahead; the model reads it once more all the same, then answers.
   [/Post on X by Example Person/, () => (readAgain++ === 0 ? use("read_link", { url: X_POST }) : say("It is an example post."))],
@@ -164,8 +169,17 @@ check(c.scope === "owner" && c.chat === String(OWNER) && c.chat_label === "the o
 check((c.post as { id?: string } | undefined)?.id === "x:1234567890", "it carries the post's id");
 check(posts[0]!.context === "owner" && posts[0]!.authed, "it went in the owner context, with the token");
 
+// ---- 1b. a page she found herself: read, and no contact -------------------------------------------------------
+tg.updates.push(dmUpdate(2, "which teapot should I buy?"));
+await replied("Teapots vary.", "the turn read a page nobody posted and answered");
+await until("the turn to close", turnsIdle);
+const reads = db.$client.query("select count(*) as n from turn_steps where kind = 'tool' and name = 'read_link'").get() as { n: number };
+check(reads.n === 3, `read_link ran once more in that turn (${reads.n} in all)`);
+await Bun.sleep(1500); // room for a contact to be queued and sent
+check(queuedRows() === 0 && lookout.contacts.size === 1 && lookout.of("/v1/contacts").length === 1, `no contact for it: none queued, lookout still has the one (${queuedRows()} queued, ${lookout.contacts.size} in lookout)`);
+
 // ---- 2. reading lookout ----------------------------------------------------------------------------------------
-tg.updates.push(dmUpdate(2, "what did my channels post this week?"));
+tg.updates.push(dmUpdate(3, "what did my channels post this week?"));
 await replied("Alpha posted Alpha short.", "the turn read lookout and answered from it");
 check(toolsOffered.includes("mcp__shuvi__lookout_find") && toolsOffered.includes("mcp__shuvi__lookout_read"), "the lookout tools are offered");
 const finds = lookout.of("/v1/find");

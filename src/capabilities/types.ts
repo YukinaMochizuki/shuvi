@@ -259,7 +259,8 @@ export interface PolicyParam {
 export type Contact =
   /** `answer`: porchkit's answer as it came, `/read`'s (`read`) or `/media/probe`'s (`probe`); the keeper reads it. */
   | { via: "read" | "probe"; url: string; answer: Readonly<Record<string, unknown>> }
-  | { via: "browser"; url: string; title?: string | null; action: string };
+  /** `url`: the page it landed on; `requested`: for an `open`, the address it was asked to open (a redirect may differ). */
+  | { via: "browser"; url: string; title?: string | null; action: string; requested?: string };
 
 /** The environment a capability reads its configuration from (`process.env` in production). */
 export type Env = Record<string, string | undefined>;

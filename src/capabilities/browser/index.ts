@@ -72,7 +72,10 @@ import { CARRY_MS, claimCarry, claimPurchase, grantCarry, hostOf, PURCHASE_TTL_M
  *             porchkit token is the media capability's and is redacted from transcripts here too.
  *   contacts  every action porchkit answers reports the page it is on, its address (without its query and fragment:
  *             one-time tokens, OAuth codes; `pageAddress`) and title only, redacted as below, never its text
- *             (types.ts `reportContact`); the keeper decides which to record (lookout: an open, or a new address).
+ *             (types.ts `reportContact`), and for an `open` the address it was asked to open (a redirect lands
+ *             elsewhere), only for the keeper to match against the chat's links, never recorded; the keeper decides
+ *             which to record (lookout: a page of a link a chat message carried, by either address, when opened or
+ *             new).
  *   secrets   `browser_type` with `secret: "<profile>.<VAR>"` instead of `text` types a granted secret's value (a
  *             national id, a password) that she never sees: it is read here from the grants that cover the call
  *             (computer/secrets.ts `grantsFor`: this chat's, and the owner's for every chat when the call acts for
@@ -402,7 +405,9 @@ function tools(ctx: TurnContext, cfg: BrowserConfig): ToolDef[] {
     if (a.url && ctx.contact) {
       // Through the same redaction as everything she sees of a page: an address or title may show a secret's value.
       const red = redactionFor(db, cfg.secrets);
-      reportContact(ctx, { via: "browser", url: red.redact(pageAddress(a.url)), title: a.title ? red.redact(a.title) : null, action: String(body.action) });
+      // The address asked for, whole (the keeper only matches it against the chat's links, and never records it).
+      const requested = body.action === "open" && typeof body.url === "string" ? red.redact(body.url) : undefined;
+      reportContact(ctx, { via: "browser", url: red.redact(pageAddress(a.url)), title: a.title ? red.redact(a.title) : null, action: String(body.action), ...(requested ? { requested } : {}) });
     }
     maskedLast = a.masked === true;
     // An approved action that opened a confirm / prompt carries its approval on to that one dialog (not a carried one).

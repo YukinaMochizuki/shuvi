@@ -28,7 +28,8 @@ import { renderAggregate, renderDescribe, renderFind, renderRead, renderTimeline
  *             claim the owner context, and only these tools decide to.
  *   contacts  the `contact` hook (capabilities/types.ts `Contact`; contacts.ts): every porchkit read a turn used
  *             (media's read_link, save_link, video_probe, auto-read included) and every page her browser opened or
- *             moved to, in EVERY chat whatever its policy enables (the turn hands every configured keeper its
+ *             moved to, of a link a chat message carried (not what she found or passed through herself), in EVERY
+ *             chat whatever its policy enables (the turn hands every configured keeper its
  *             contacts: types.ts `contactReporter`), one per turn and thing read, queued in shuvi.db and sent by the
  *             server's `lookout-contacts` loop to `POST /v1/contacts`: owner scope for any private chat, shared for a
  *             group (the chat's id on both), a browser page always the owner's by its address and title only, with

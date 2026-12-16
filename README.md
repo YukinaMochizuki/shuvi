@@ -189,11 +189,14 @@ capability is on (`src/capabilities/lookout/`). lookout is a separate service th
 and what was read. In a chat whose policy enables `lookout`, she reads it through its five primitives
 (`lookout_describe`, `lookout_find`, `lookout_aggregate`, `lookout_read`, `lookout_timeline`): in the owner's DM
 everything, in any other chat only what lookout holds as shared. Whatever a chat's policy says, every link read
-in a turn (read_link, auto-read, save_link once saved, video_probe) is recorded in lookout as a contact, one per
-turn and thing read, with whether the owner asked for it and who brought the link (`shared_by`: whoever sent it, if
-not the owner or a bot; `prompted_by`: whom the owner's own link replied to): as the owner's from any private chat,
-as shared from a group, with the chat's id either way. Every page her browser opens or moves to is recorded by its address (without query
-or fragment) and title only, always as the owner's. A prewarm nobody used is not recorded. Contacts wait in
+in a turn (read_link, auto-read, save_link once saved, video_probe) that a chat message carried (the owner's or a
+friend's, what a message replies to or quotes, or a recent message above) is recorded in lookout as a contact, one
+per turn and thing read, with whether the owner asked for it (his message carried it, or he replied to it) and who
+brought the link (`shared_by`: whoever sent it, if not the owner or a bot; `prompted_by`: whom the owner's own link
+replied to): as the owner's from any private chat, as shared from a group, with the chat's id either way. What she
+finds and reads herself (search results, a page's links) is not recorded. A page her browser opens or moves to is
+recorded the same way, only when a chat message carried its address, by its address (without query or fragment)
+and title only, always as the owner's. A prewarm nobody used is not recorded. Contacts wait in
 `shuvi.db` until lookout has them, each retried on its own, so a lookout that is down never fails a tool or a turn. The token (owner-flagged, of lookout's
 `contact` role) is redacted from turn transcripts.
 
