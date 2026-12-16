@@ -9,7 +9,7 @@ import { withCall } from "../src/agent/call-context.ts";
 import { enabledCapabilities, CAPABILITIES } from "../src/capabilities/index.ts";
 import { browser, pageAddress, type BrowserConfig } from "../src/capabilities/browser/index.ts";
 import { contextOf, lookout, lookoutConfig, lookoutOf } from "../src/capabilities/lookout/index.ts";
-import { backoffMs, contactBody, drainContacts, keepContact, MAX_EXCERPT, MAX_ROWS, MAX_TRIES, ownerAsked, PAGE_KEY, queued, type ContactBody } from "../src/capabilities/lookout/contacts.ts";
+import { backoffMs, contactBody, drainContacts, keepContact, LOOK_BACK_MESSAGES, MAX_EXCERPT, MAX_ROWS, MAX_TRIES, merged, ownerAsked, PAGE_KEY, queued, whoBrought, type ContactBody } from "../src/capabilities/lookout/contacts.ts";
 import { readTools } from "../src/capabilities/media/read.ts";
 import { prewarmsOf } from "../src/capabilities/media/prewarm.ts";
 import { capabilityInbound, capabilityOwnerOnly, contactReporter, defineCapability, reportContact, type EnabledCapability, type TurnContext } from "../src/capabilities/types.ts";
@@ -18,7 +18,7 @@ import { Porchkit, porchkitConfig } from "../src/porchkit/client.ts";
 import { parsePolicy, resolveChat, type Policy } from "../src/policy/policy.ts";
 import { recordBatch } from "../src/server/poller.ts";
 import type { Db } from "../src/store/db.ts";
-import { allChats, ensureChat, kvGet, kvSet, recordInbound, type Chat } from "../src/store/events.ts";
+import { allChats, ensureChat, kvGet, kvSet, recordInbound, type Chat, type MessagePayload } from "../src/store/events.ts";
 import { claimTurn } from "../src/store/turns.ts";
 import { FakeHangar } from "./fake-hangar.ts";
 import { FakeLookout, LOOKOUT_TOKEN, VIDEO_ID } from "./fake-lookout.ts";
@@ -355,17 +355,18 @@ describe("contacts on use", () => {
     expect(only.body).toMatchObject({ at: first.at, excerpt: "the whole of a page, longer than any window before" });
   });
 
-  test("a group read by someone else: shared, no chat id, not the owner's; a video's read and its probe are one contact", async () => {
+  test("a group read by someone else: shared, the chat's id, shared by them, not the owner's; a video's read and its probe are one contact", async () => {
     const p = porch();
     const l = look();
     const env = ENV(p, l, { SHUVI_AUTOREAD: "off" });
     const db = memDb();
-    inbound(db, env, groupUpdate(upd++, { id: GROUP, title: "Friends" }, { id: ALICE, first: "Alice" }, `@shuvi_test_bot look https://youtu.be/abc123def45`));
+    inbound(db, env, groupUpdate(upd++, { id: GROUP, title: "Friends" }, { id: ALICE, first: "Alice", username: "alice" }, `@shuvi_test_bot look https://youtu.be/abc123def45`));
     await turnIn(db, group(db), env, [{ tool: "read_link", args: { url: "https://youtu.be/abc123def45" } }, { tool: "video_probe", args: { url: "https://youtu.be/abc123def45" } }, { tool: "pass" }]);
     const got = bodies(db);
     expect(got).toHaveLength(1);
-    expect(got[0]).toMatchObject({ via: "read", chat_label: 'group "Friends"', scope: "shared", title: "Example talk", video: { extractor: "youtube", video_id: "abc123def45" } });
-    expect(got[0]!.chat).toBeUndefined();
+    expect(got[0]).toMatchObject({ via: "read", chat: String(GROUP), chat_label: 'group "Friends"', scope: "shared", title: "Example talk", video: { extractor: "youtube", video_id: "abc123def45" } });
+    expect(got[0]!.shared_by).toEqual({ id: String(ALICE), name: "Alice", username: "alice" });
+    expect(got[0]!.prompted_by).toBeUndefined();
     expect(got[0]!.initiated_by_owner).toBeUndefined();
     await drainContacts(db, lookoutOf(lookout.enable(env)!));
     expect(l.of("/v1/contacts").map((x) => x.context)).toEqual([null]);
@@ -404,7 +405,190 @@ describe("contacts on use", () => {
     expect(ownerAsked(db, chat, s, OWNER, ["https://news.example.com/item-5"])).toBe(false); // Alice's is the newest
   });
 
-  test("scope: owner for any private chat (with the chat), shared for a group (without it)", () => {
+  test("the owner's link replying to a friend: his, prompted by the friend; his reply to a friend's link: his, shared by the friend", async () => {
+    const p = porch();
+    const l = look();
+    const env = ENV(p, l, { SHUVI_AUTOREAD: "off" });
+    const g = { id: GROUP, title: "Friends" };
+    const alice = { id: ALICE, is_bot: false, first_name: "Alice", username: "alice" };
+    const chatOf = { id: GROUP, type: "supergroup", title: "Friends" };
+
+    const db = memDb();
+    inbound(db, env, groupUpdate(upd++, g, { id: OWNER, first: "Owner" }, `@shuvi_test_bot read ${LONG_PAGE}`, { reply_to_message: { message_id: 42, date: 0, chat: chatOf, from: alice, text: "anything good to read?" } }));
+    await turnIn(db, group(db), env, [{ tool: "read_link", args: { url: LONG_PAGE } }, { tool: "pass" }]);
+    const [mine] = bodies(db);
+    expect(mine).toMatchObject({ scope: "shared", chat: String(GROUP), initiated_by_owner: true });
+    // Alice's message is not recorded here: Telegram's reply gives her id and name (a reply keeps no username).
+    expect(mine!.prompted_by).toEqual({ id: String(ALICE), name: "Alice" });
+    expect(mine!.shared_by).toBeUndefined();
+
+    // Alice posts the link (not to her), the owner answers it asking her to read it: his, and Alice's.
+    const db2 = memDb();
+    const posted = groupUpdate(upd++, g, { id: ALICE, first: "Alice", username: "alice" }, `look ${SHORT_PAGE}`);
+    inbound(db2, env, posted, groupUpdate(upd++, g, { id: OWNER, first: "Owner" }, "@shuvi_test_bot read this", { reply_to_message: { ...(posted.message as object), from: alice } }));
+    await turnIn(db2, group(db2), env, [{ tool: "read_link", args: { url: SHORT_PAGE } }, { tool: "pass" }]);
+    const [theirs] = bodies(db2);
+    expect(theirs).toMatchObject({ initiated_by_owner: true, shared_by: { id: String(ALICE), name: "Alice", username: "alice" } });
+    expect(theirs!.prompted_by).toBeUndefined();
+  });
+
+  test("who brought a link: never her, another bot or the owner; a link only quoted is its author's; a forward is its forwarder's", () => {
+    const db = memDb();
+    saveBotIdentity(db, BOT);
+    const chat = ensureChat(db, { id: GROUP, kind: "group", title: "Friends" });
+    const say = (payload: Record<string, unknown>) => {
+      const tg = upd++;
+      recordInbound(db, { chatId: chat.id, kind: "message", payload: payload as never, tgUpdateId: tg, tgMessageId: tg });
+      return tg;
+    };
+    const owner = { id: OWNER, name: "Owner" };
+    const link = (n: number) => `https://news.example.com/item-${n}`;
+    const brought = (n: number) => whoBrought(db, chat, { fromSeq: 0, toSeq: lastSeq(db) }, OWNER, [link(n)]);
+
+    // The owner's link replying to her own message: nobody prompted it.
+    say({ from: owner, text: `@shuvi_test_bot ${link(1)}`, replyTo: { tgMessageId: 9001, fromId: BOT.id, fromName: "shuvi", text: "anything else?" } });
+    expect(brought(1)).toEqual({});
+    // He asks her to read a link in her own message: hers, so nobody's.
+    say({ from: owner, text: "@shuvi_test_bot read that", replyTo: { tgMessageId: 9002, fromId: BOT.id, fromName: "shuvi", text: `see ${link(2)}` } });
+    expect(brought(2)).toEqual({});
+    // Another bot's post, and the owner's reply to another bot (known a bot by its recorded message).
+    const other = say({ from: { id: 777, name: "RSS", isBot: true }, text: `new: ${link(3)}` });
+    expect(brought(3)).toEqual({});
+    say({ from: owner, text: `@shuvi_test_bot ${link(4)}`, replyTo: { tgMessageId: other, fromId: 777, fromName: "RSS" } });
+    expect(brought(4)).toEqual({});
+    // His reply to a friend's link from before anything recorded here: the friend's, by Telegram's ids.
+    say({ from: owner, text: "@shuvi_test_bot this", replyTo: { tgMessageId: 9003, fromId: ALICE, fromName: "Alice", quote: link(5) } });
+    expect(brought(5)).toEqual({ shared_by: { id: String(ALICE), name: "Alice" } });
+    // A forward: its forwarder's (the original sender's id is not kept).
+    say({ from: { id: 2002, name: "Bob", username: "bob" }, text: link(6), forwardedFrom: "Carol" });
+    expect(brought(6)).toEqual({ shared_by: { id: "2002", name: "Bob", username: "bob" } });
+  });
+
+  test("through Telegram's updates: a bot never recorded here (its reply says it is a bot), Telegram's service account, a chat posting are nobody", () => {
+    const p = porch();
+    const l = look();
+    const env = ENV(p, l, { SHUVI_AUTOREAD: "off", SHUVI_PREWARM: "off" });
+    const db = memDb();
+    const g = { id: GROUP, title: "Friends" };
+    const chatOf = { id: GROUP, type: "supergroup", title: "Friends" };
+    const rss = { id: 999, is_bot: true, first_name: "RSS" };
+    const link = (n: number) => `https://news.example.com/feed-${n}`;
+    inbound(
+      db,
+      env,
+      // He asks her to read the link in an unrecorded bot's message, and posts a link replying to that bot.
+      groupUpdate(upd++, g, { id: OWNER, first: "Owner" }, "@shuvi_test_bot read this", { reply_to_message: { message_id: 51, date: 0, chat: chatOf, from: rss, text: `new: ${link(1)}` } }),
+      groupUpdate(upd++, g, { id: OWNER, first: "Owner" }, `@shuvi_test_bot ${link(2)}`, { reply_to_message: { message_id: 52, date: 0, chat: chatOf, from: rss, text: "new post" } }),
+      // A linked channel's post, auto-forwarded by Telegram's service account; an anonymous admin.
+      groupUpdate(upd++, g, { id: 777000, first: "Telegram" }, link(3), { sender_chat: { id: -100999, type: "channel", title: "News" } }),
+      groupUpdate(upd++, g, { id: 1087968824, first: "Group", isBot: true }, link(4), { sender_chat: { id: GROUP, type: "supergroup", title: "Friends" } }),
+      // A friend quotes a link from another chat: she brought it in.
+      groupUpdate(upd++, g, { id: ALICE, first: "Alice" }, "@shuvi_test_bot what is this", {
+        external_reply: { origin: { type: "user", sender_user: { id: 2002, is_bot: false, first_name: "Bob" }, date: 0 }, chat: { id: -100555, type: "supergroup", title: "Elsewhere" }, message_id: 7 },
+        quote: { text: `see ${link(5)}`, position: 0 },
+      }),
+    );
+    const kept = (db.$client.query("select payload from chat_events where kind = 'message' order by seq").all() as { payload: string }[]).map((r) => JSON.parse(r.payload) as MessagePayload);
+    expect(kept[0]!.replyTo).toMatchObject({ fromId: 999, fromIsBot: true });
+    expect(kept.filter((m) => m.senderChat).map((m) => m.from.id)).toEqual([777000, 1087968824]);
+    const s = { fromSeq: 0, toSeq: lastSeq(db) };
+    const brought = (n: number) => whoBrought(db, group(db), s, OWNER, [link(n)]);
+    expect(brought(1)).toEqual({});
+    expect(brought(2)).toEqual({});
+    expect(brought(3)).toEqual({});
+    expect(brought(4)).toEqual({});
+    expect(brought(5)).toEqual({ shared_by: { id: String(ALICE), name: "Alice" } });
+  });
+
+  test("'read the link above': the earliest recent message carrying it, judged as a turn's own; bounded", () => {
+    const db = memDb();
+    saveBotIdentity(db, BOT);
+    const chat = ensureChat(db, { id: GROUP, kind: "group", title: "Friends" });
+    const say = (payload: Record<string, unknown>) => {
+      const tg = upd++;
+      recordInbound(db, { chatId: chat.id, kind: "message", payload: payload as never, tgUpdateId: tg, tgMessageId: tg });
+      return tg;
+    };
+    const owner = { id: OWNER, name: "Owner" };
+    const bob = { id: 2002, name: "Bob" };
+    const taiyue = { id: ALICE, name: "太月", username: "taiyue" };
+    const link = (n: number) => `https://news.example.com/above-${n}`;
+    /** A new turn after what was said, the owner asking for "the link above". */
+    const above = (n: number, now?: number) => {
+      const before = lastSeq(db);
+      say({ from: owner, text: "@shuvi_test_bot read the link above" });
+      const s = { fromSeq: before, toSeq: lastSeq(db) };
+      expect(ownerAsked(db, chat, s, OWNER, [link(n)])).toBe(true);
+      return whoBrought(db, chat, s, OWNER, [link(n)], now);
+    };
+
+    // Bob posted it first, 太月 again: Bob's.
+    say({ from: bob, text: `news ${link(1)}` });
+    say({ from: taiyue, text: `this one ${link(1)}` });
+    say({ from: taiyue, text: "lol" });
+    expect(above(1)).toEqual({ shared_by: { id: "2002", name: "Bob" } });
+    // A day later, too old.
+    expect(above(1, Date.now() + 25 * 60 * 60_000)).toEqual({});
+
+    // Bob posts it, the owner answers his post with it: the earliest is Bob's.
+    const bobs = say({ from: bob, text: link(2) });
+    say({ from: owner, text: `this? ${link(2)}`, replyTo: { tgMessageId: bobs, fromId: 2002, fromName: "Bob" } });
+    expect(above(2)).toEqual({ shared_by: { id: "2002", name: "Bob" } });
+
+    // The owner posted it first, answering 太月: his, prompted by 太月.
+    const hers = say({ from: taiyue, text: "what should I read?" });
+    say({ from: owner, text: link(3), replyTo: { tgMessageId: hers, fromId: ALICE, fromName: "太月" } });
+    expect(above(3)).toEqual({ prompted_by: { id: String(ALICE), name: "太月", username: "taiyue" } });
+    // The owner's own post answering nobody: nobody's.
+    say({ from: owner, text: `mine ${link(4)}` });
+    expect(above(4)).toEqual({});
+
+    // More than LOOK_BACK_MESSAGES messages since: out of reach.
+    say({ from: bob, text: link(5) });
+    for (let i = 0; i < LOOK_BACK_MESSAGES; i++) say({ from: taiyue, text: `chatter ${i}` });
+    expect(above(5)).toEqual({});
+  });
+
+  test("posted as a chat (sender_chat), by someone neither a bot nor Telegram's service account: nobody", () => {
+    const db = memDb();
+    saveBotIdentity(db, BOT);
+    const chat = ensureChat(db, { id: GROUP, kind: "group", title: "Friends" });
+    const say = (payload: Record<string, unknown>) =>
+      recordInbound(db, { chatId: chat.id, kind: "message", payload: payload as never, tgUpdateId: upd++, tgMessageId: upd++ });
+    const link = (n: number) => `https://news.example.com/chat-${n}`;
+    const brought = (n: number) => whoBrought(db, chat, { fromSeq: 0, toSeq: lastSeq(db) }, OWNER, [link(n)]);
+    say({ from: { id: 3005, name: "Carol" }, text: link(1), senderChat: true });
+    expect(brought(1)).toEqual({});
+    say({ from: { id: 3005, name: "Carol" }, text: link(2) });
+    expect(brought(2)).toEqual({ shared_by: { id: "3005", name: "Carol" } }); // the same sender, not as a chat
+    say({ from: { id: OWNER, name: "Owner" }, text: `@shuvi_test_bot ${link(3)}`, replyTo: { tgMessageId: 91, fromId: 3006, fromName: "Dan", fromChat: true } });
+    expect(brought(3)).toEqual({});
+    say({ from: { id: OWNER, name: "Owner" }, text: "@shuvi_test_bot read this", replyTo: { tgMessageId: 92, fromId: 3006, fromName: "Dan", fromChat: true, text: link(4) } });
+    expect(brought(4)).toEqual({});
+    say({ from: { id: OWNER, name: "Owner" }, text: `@shuvi_test_bot ${link(5)}`, replyTo: { tgMessageId: 93, fromId: 3006, fromName: "Dan" } });
+    expect(brought(5)).toEqual({ prompted_by: { id: "3006", name: "Dan" } }); // the same, not as a chat
+  });
+
+  test("keepContact in a private chat with someone else (inbound ignores such chats; this tests the body only): shared by them", () => {
+    const db = memDb();
+    const chat = ensureChat(db, { id: 3003, kind: "private" });
+    recordInbound(db, { chatId: chat.id, kind: "message", payload: { from: { id: 3003, name: "Dave" }, text: `have a look ${LONG_PAGE}` }, tgUpdateId: upd++, tgMessageId: upd++ });
+    const ctx = turnCtx(db, chat);
+    ctx.state = stateOf(chat, 0, lastSeq(db));
+    const b = keepContact(db, OWNER, { via: "read", url: LONG_PAGE, answer: page("x") }, ctx)!;
+    expect(b).toMatchObject({ scope: "owner", chat: "3003", chat_label: "a private chat", shared_by: { id: "3003", name: "Dave" } });
+    expect(b.initiated_by_owner).toBeUndefined();
+  });
+
+  test("a later report of the same thing in the turn keeps who brought it first", () => {
+    const base: ContactBody = { url: LONG_PAGE, via: "read", at: "2026-01-01T00:00:00.000Z", scope: "shared" };
+    const a = { id: "1", name: "A" };
+    const b = { id: "2", name: "B" };
+    expect(merged({ ...base }, { ...base, shared_by: b, prompted_by: b })).toMatchObject({ shared_by: b, prompted_by: b });
+    expect(merged({ ...base, shared_by: a }, { ...base, shared_by: b })).toMatchObject({ shared_by: a });
+  });
+
+  test("scope: owner for any private chat, shared for a group; the chat's id on both", () => {
     const db = memDb();
     const at = new Date().toISOString();
     const c = { via: "read" as const, url: LONG_PAGE, answer: page("x") };
@@ -412,7 +596,7 @@ describe("contacts on use", () => {
     expect(stranger).toMatchObject({ scope: "owner", chat: "3003", chat_label: "a private chat" });
     const g = contactBody(c, { chat: ensureChat(db, { id: GROUP, kind: "group", title: "Friends" }), ownerId: OWNER, initiated: false, at });
     expect(g.scope).toBe("shared");
-    expect("chat" in g).toBe(false);
+    expect(g.chat).toBe(String(GROUP));
     expect(g.chat_label).toBe('group "Friends"');
   });
 
