@@ -948,7 +948,7 @@ describe("lookout's expert", () => {
     // Asked in a group, it is still his request: owner context. But what it says there tells the group nothing of
     // the owner's request: no id, no state, never the expert's reason.
     const g = lookoutTools(db, l, ensureChat(db, { id: GROUP, kind: "group", title: "Friends" }));
-    expect(text(await g.lookout_request!({ ask: "follow", what: "Rack Talk", url: "https://www.youtube.com/@racktalk" }))).toBe("Filed with lookout's expert; it decides at its next daily run.");
+    expect(text(await g.lookout_request!({ ask: "follow", what: "Rack Talk", url: "https://www.youtube.com/@racktalk" }))).toBe("Filed with lookout's expert; it is looking at it now and usually decides within minutes (it may first send him questions).");
     expect(l.of("/v1/requests")[0]!.context).toBe("owner");
     expect(l.of("/v1/requests")[0]!.body).toEqual({ ask: "follow", what: "Rack Talk", url: "https://www.youtube.com/@racktalk" });
     l.requests.get("Rack Talk")!.state = "accepted";
@@ -971,6 +971,25 @@ describe("lookout's expert", () => {
     const dropped = await t.lookout_answer!({ question: "dropped", answer: "no" });
     expect(dropped.isError).toBe(true);
     expect(text(dropped)).toContain("was dropped");
+  });
+
+  test("a request just filed says when the expert looks at it, from lookout's expert_run; none (an older lookout) or an unknown one: soon", async () => {
+    const l = look();
+    const db = memDb();
+    const t = lookoutTools(db, l, ensureChat(db, { id: OWNER, kind: "private" }));
+    const g = lookoutTools(db, l, ensureChat(db, { id: GROUP, kind: "group", title: "Friends" }));
+    const file = async (tools: typeof t, run: string | undefined, what: string) => {
+      l.expertRun = run;
+      return text(await tools.lookout_request!({ ask: "catalogue", what }));
+    };
+    expect(await file(t, "started", "a")).toBe("Filed with lookout's expert (request r1); it is looking at it now and usually decides within minutes (it may first send him questions).");
+    expect(await file(t, "queued", "b")).toBe("Filed with lookout's expert (request r2); it looks at it right after the run under way, usually within minutes (it may first send him questions).");
+    expect(await file(t, "paused", "c")).toBe("Filed with lookout's expert (request r3); the expert's own login has ended, so it looks at it at its next run after the owner renews that login.");
+    expect(await file(t, "off", "d")).toBe("Filed with lookout's expert (request r4); it decides at its next daily run.");
+    expect(await file(t, "scheduled", "e")).toBe("Filed with lookout's expert (request r5); it looks at it soon.");
+    expect(await file(t, undefined, "f")).toBe("Filed with lookout's expert (request r6); it looks at it soon.");
+    // The expert's login state is not his DM's: a group hears the same, only without the request's id.
+    expect(await file(g, "paused", "g")).toBe("Filed with lookout's expert; the expert's own login has ended, so it looks at it at its next run after the owner renews that login.");
   });
 
   test("the expert's login notice: its own route, only with the inbound token, recorded for the login desk", async () => {
