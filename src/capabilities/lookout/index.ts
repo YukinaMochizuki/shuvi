@@ -31,10 +31,10 @@ import { renderAggregate, renderDescribe, renderFind, renderRead, renderTimeline
  *             moved to, in EVERY chat whatever its policy enables (the turn hands every configured keeper its
  *             contacts: types.ts `contactReporter`), one per turn and thing read, queued in shuvi.db and sent by the
  *             server's `lookout-contacts` loop to `POST /v1/contacts`: owner scope for any private chat, shared for a
- *             group (with no chat id), a browser page always the owner's by its address and title only, with whether
- *             the owner asked for it. Best effort: a lookout that fails or is down is logged and retried, row by row,
- *             and never fails a tool or a turn. (Reading stays shared in a private chat with someone else: only the
- *             owner's DM reads as the owner.)
+ *             group (the chat's id on both), a browser page always the owner's by its address and title only, with
+ *             whether the owner asked for it and who brought the link (`shared_by`, `prompted_by`). Best effort: a
+ *             lookout that fails or is down is logged and retried, row by row, and never fails a tool or a turn.
+ *             (Reading stays shared in a private chat with someone else: only the owner's DM reads as the owner.)
  *   section   when to use it (things followed, things read before, people) against search_chats (what was said).
  *   the expert lookout's cataloguing expert (lookout's docs/design.md "The expert") catalogues by judgment; she does not.
  *             On the owner's word only (`ownerOnly`), `lookout_request` files his request with it (catalogue something,

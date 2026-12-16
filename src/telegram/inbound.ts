@@ -211,6 +211,7 @@ export function classify(update: Update, ownerId: number, botUsername?: string, 
   if (attachment) payload.attachment = attachment;
   const fwd = forwardedFrom(m);
   if (fwd) payload.forwardedFrom = fwd;
+  if (m.sender_chat) payload.senderChat = true;
   const mentions = mentionsOf(m);
   if (mentions) payload.mentions = mentions;
   const r = m.reply_to_message;
@@ -219,7 +220,8 @@ export function classify(update: Update, ownerId: number, botUsername?: string, 
   if (r && !(m.is_topic_message && r.forum_topic_created)) {
     payload.replyTo = {
       tgMessageId: r.message_id,
-      ...(r.from ? { fromName: speaker(r).name, fromId: r.from.id } : {}),
+      ...(r.from ? { fromName: speaker(r).name, fromId: r.from.id, ...(r.from.is_bot ? { fromIsBot: true } : {}) } : {}),
+      ...(r.sender_chat ? { fromChat: true } : {}),
       ...(r.text || r.caption ? { text: (r.text ?? r.caption ?? "").slice(0, 200) } : {}),
     };
     const quote = quoteOf(m);
@@ -233,7 +235,9 @@ export function classify(update: Update, ownerId: number, botUsername?: string, 
     const quote = quoteOf(m);
     payload.replyTo = {
       tgMessageId: x.message_id,
-      ...(x.origin.type === "user" ? { fromName: originName(x.origin), fromId: x.origin.sender_user.id } : { fromName: originName(x.origin) }),
+      ...(x.origin.type === "user"
+        ? { fromName: originName(x.origin), fromId: x.origin.sender_user.id, ...(x.origin.sender_user.is_bot ? { fromIsBot: true } : {}) }
+        : { fromName: originName(x.origin), ...(x.origin.type === "chat" || x.origin.type === "channel" ? { fromChat: true } : {}) }),
       ...(quote ? { quote } : {}),
     };
   } else if (x && !payload.replyTo) {

@@ -26,9 +26,11 @@ export interface MessagePayload {
   text: string;
   /**
    * The message replied to, IN THIS CHAT, as Telegram gave it (it may predate anything recorded here). `fromId`: its
-   * sender's user id. `text`: its words (cut short); `quote`: the part of them the sender picked to quote, when they did.
+   * sender's user id; `fromIsBot`: that sender is a bot; `fromChat`: it was posted as a chat (a channel, an anonymous
+   * admin: Telegram's `sender_chat`). `text`: its words (cut short); `quote`: the part of them the sender picked to
+   * quote, when they did.
    */
-  replyTo?: { tgMessageId: number; fromName?: string; fromId?: number; text?: string; quote?: string };
+  replyTo?: { tgMessageId: number; fromName?: string; fromId?: number; fromIsBot?: boolean; fromChat?: boolean; text?: string; quote?: string };
   /**
    * A reply to a message in ANOTHER chat: Telegram's `external_reply` (one into another topic of this same forum is
    * a `replyTo`). Never a message of this chat, so nothing that follows `replyTo` (triggers, deletions) looks at it. `fromName`: who
@@ -47,6 +49,8 @@ export interface MessagePayload {
   caption?: string;
   /** Where a forwarded message came from. */
   forwardedFrom?: string;
+  /** Posted as a chat, not by a person: a channel (its post auto-forwarded, or posting itself), an anonymous admin (Telegram's `sender_chat`). */
+  senderChat?: boolean;
   /** A picture the message carries that the model can be shown (a photo, a sticker). See MessageMedia. */
   media?: MessageMedia;
   /** A file the message carries, to be copied into the chat's computer (`~/inbox/`). See MessageAttachment. */

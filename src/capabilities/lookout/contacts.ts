@@ -1,9 +1,11 @@
 import { createHash } from "node:crypto";
-import { and, asc, count, eq, gte, lt } from "drizzle-orm";
+import { and, asc, count, desc, eq, gte, lt, lte } from "drizzle-orm";
 import type { Post, Probe, ReadAnswer } from "../../porchkit/client.ts";
 import type { Db } from "../../store/db.ts";
-import { kvGet, kvSet, triggersAfter, type Chat, type MessagePayload } from "../../store/events.ts";
-import { kv } from "../../store/schema.ts";
+import { botIdentity } from "../../agent/triggers.ts";
+import { kvGet, kvSet, triggersAfter, type Chat, type MessagePayload, type Speaker } from "../../store/events.ts";
+import { chatEvents, kv } from "../../store/schema.ts";
+import { TELEGRAM_SERVICE_ID } from "../../policy/policy.ts";
 import { isOwnerDm } from "../access.ts";
 import { linksIn, linkTexts, urlKey } from "../media/links.ts";
 import type { Contact, TurnContext } from "../types.ts";
@@ -29,10 +31,21 @@ import { Lookout, LookoutError } from "./client.ts";
  *               and fragment (`pageAddress`) and its title only, owner scope, whatever the chat.
  *   SCOPE       owner for any private chat (the owner's DM, or a private chat with someone else: a private
  *               conversation is not public) and every browser page; shared for a group. `chat` (the chat's Telegram id)
- *               goes on owner-scope contacts only: a shared row never names a person, only the group's label.
+ *               goes on every contact. The owner decided (2026-12-16) that the groups she is in are close friends: what
+ *               comes from a group, who shared it included, is the group's to see. What he says in his DM stays owner.
  *   WHO ASKED   `initiated_by_owner` when the owner sent the message that carried the link (its text, what it quotes
  *               or replies to), or the message the turn answers when the read was made (the newest message so far)
  *               is his. Not a schedule or a job, not any other message of his in the batch.
+ *   WHO BROUGHT `shared_by` / `prompted_by` (`whoBrought`), a person's Telegram account (id, name, username), never
+ *               the owner's, a bot's (hers or another), Telegram's service account's or a chat's posting (a channel,
+ *               an anonymous admin). The carrying message is the turn's first message whose own text carries the
+ *               link, else the message a turn's message replies to (or quotes) when that carries it, else a turn's
+ *               message quoting it from another chat, else the earliest of the chat's recent messages before the
+ *               turn (a bounded look back) whose own text carries it. `shared_by`: the carrying message's sender (a
+ *               forward or a quote from another chat: whoever brought it in, as only the original sender's name is
+ *               kept). `prompted_by`: when the carrying message is the owner's own and replies to someone, that
+ *               someone. Any chat kind. Not for a browser page. A turn's later report of the same thing keeps the
+ *               first's.
  *   THE QUEUE   the hook only writes kv rows (`QUEUE_PREFIX` + time + random: oldest first), synchronously, and never
  *               throws into the tool. The server's loop (`drainContacts`) sends the oldest due rows, a few per pass,
  *               each on its own: answered, the row goes; refused for good (a 4xx but 408 and 429), it goes with a log
@@ -74,8 +87,23 @@ export interface ContactBody {
   at: string;
   scope: "owner" | "shared";
   initiated_by_owner?: boolean;
+  shared_by?: Account;
+  prompted_by?: Account;
   post?: Record<string, unknown>;
   video?: Record<string, unknown>;
+}
+
+/** A person's Telegram account as lookout takes it: the user id (digits), the display name, the @username without @. */
+export interface Account {
+  id: string;
+  name: string;
+  username?: string;
+}
+
+/** Who brought a contact's link (see WHO BROUGHT). */
+export interface Brought {
+  shared_by?: Account;
+  prompted_by?: Account;
 }
 
 interface Queued {
@@ -179,7 +207,7 @@ function ofAnswer(a: ReadAnswer): Pick<ContactBody, "title" | "excerpt" | "post"
   return { excerpt: a.text ?? "" };
 }
 
-/** How a chat is named in lookout (`chat_label`): never her own words for it, never a person's id. */
+/** How a chat is named in lookout (`chat_label`): never her own words for it. The chat's id goes in `chat`. */
 export function chatName(chat: Chat, ownerId: number | null): string {
   if (isOwnerDm(chat, ownerId)) return "the owner's DM";
   if (chat.kind === "private") return "a private chat";
@@ -202,23 +230,27 @@ export function pageAddress(url: string): string {
 }
 
 /** The contact lookout is sent for `c`, reported in `x.chat`. */
-export function contactBody(c: Contact, x: { chat: Chat; ownerId: number | null; initiated: boolean; at: string }): ContactBody {
+export function contactBody(c: Contact, x: { chat: Chat; ownerId: number | null; initiated: boolean; at: string; brought?: Brought }): ContactBody {
   const scope = c.via === "browser" ? "owner" : scopeOf(x.chat);
   const base = {
-    // A shared row never names a person: the chat's id only where the owner alone reads it.
-    ...(scope === "owner" ? { chat: String(x.chat.tgChatId) } : {}),
+    chat: String(x.chat.tgChatId),
     chat_label: chatName(x.chat, x.ownerId),
     at: x.at,
     scope,
     ...(x.initiated ? { initiated_by_owner: true } : {}),
   };
   if (c.via === "browser") return { ...base, url: pageAddress(c.url), ...(str(c.title) ? { title: c.title!.trim() } : {}), via: "browser" };
+  const read = {
+    ...base,
+    ...(x.brought?.shared_by ? { shared_by: x.brought.shared_by } : {}),
+    ...(x.brought?.prompted_by ? { prompted_by: x.brought.prompted_by } : {}),
+  };
   if (c.via === "probe") {
     const probe = c.answer as unknown as Probe;
     const video = videoOf(probe);
     const excerpt = cutBytes(str(probe.description) ?? "");
     return {
-      ...base,
+      ...read,
       url: c.url,
       ...(str(probe.canonical_url) ? { canonical_url: probe.canonical_url } : {}),
       ...(str(probe.title) ? { title: probe.title! } : {}),
@@ -230,7 +262,7 @@ export function contactBody(c: Contact, x: { chat: Chat; ownerId: number | null;
   const answer = c.answer as unknown as ReadAnswer;
   const { excerpt, ...rest } = ofAnswer(answer);
   const cut = cutBytes(excerpt ?? "");
-  return { ...base, url: c.url, ...(str(answer.canonical_url) ? { canonical_url: answer.canonical_url } : {}), ...rest, ...(cut ? { excerpt: cut } : {}), via: "read" };
+  return { ...read, url: c.url, ...(str(answer.canonical_url) ? { canonical_url: answer.canonical_url } : {}), ...rest, ...(cut ? { excerpt: cut } : {}), via: "read" };
 }
 
 /** What a contact is a read of, for one contact per turn and thing: the video, else the post, else the page. */
@@ -243,11 +275,18 @@ export function identity(b: ContactBody): string {
 
 const bytes = (s: string | undefined) => (s ? enc.encode(s).length : 0);
 
-/** Two reports of one thing in one turn as one contact: the first's `at`, `via` and url; what it lacked; the longer excerpt. */
+/**
+ * Two reports of one thing in one turn as one contact: the first's `at`, `via` and url; what it lacked; the longer
+ * excerpt; the first `shared_by` / `prompted_by` there is.
+ */
 export function merged(first: ContactBody, next: ContactBody): ContactBody {
   const out: ContactBody = { ...next, ...first };
   if (bytes(next.excerpt) > bytes(first.excerpt)) out.excerpt = next.excerpt;
   if (first.initiated_by_owner || next.initiated_by_owner) out.initiated_by_owner = true;
+  const sharedBy = first.shared_by ?? next.shared_by;
+  if (sharedBy) out.shared_by = sharedBy;
+  const promptedBy = first.prompted_by ?? next.prompted_by;
+  if (promptedBy) out.prompted_by = promptedBy;
   return out;
 }
 
@@ -256,6 +295,81 @@ const sorted = (v: unknown): unknown =>
   Array.isArray(v) ? v.map(sorted) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted((v as Record<string, unknown>)[k])])) : v;
 const same = (a: ContactBody, b: ContactBody) => JSON.stringify(sorted(a)) === JSON.stringify(sorted(b));
 
+/** The turn's messages: what `ownerAsked` and `whoBrought` read. */
+const turnMessages = (db: Db, chat: Chat, s: { fromSeq: number; toSeq: number }) =>
+  triggersAfter(db, chat.id, s.fromSeq).filter((e) => e.seq <= s.toSeq && e.kind === "message");
+
+const carries = (text: string | undefined, keys: Set<string>) => !!text && linksIn(text).some((u) => keys.has(urlKey(u)));
+
+/** How far back, before the turn, `whoBrought` looks for the message that posted a link: at most this many messages… */
+export const LOOK_BACK_MESSAGES = 200;
+/** …none older than this… */
+export const LOOK_BACK_MS = 24 * 60 * 60_000;
+/** …within the chat's last this many rows of any kind (one range of the (chat, seq) index, whatever the history). */
+export const LOOK_BACK_ROWS = 400;
+
+/**
+ * Who brought `urls` into the turn (see WHO BROUGHT): `shared_by`, the carrying message's sender, and `prompted_by`,
+ * whom the owner's carrying message replies to; never the owner, a bot, Telegram's service account or a chat posting
+ * (a channel, an anonymous admin). The carrying message, the first that applies: a turn's first message whose own
+ * text carries a link; the message a turn's message replies to or quotes, when that carries it; a turn's message
+ * quoting it from another chat (`externalReply`: its sender brought it in, as for a forward); before the turn, the
+ * EARLIEST message of the chat whose own text carries it, among its last `LOOK_BACK_MESSAGES` messages no older than
+ * `LOOK_BACK_MS` within its last `LOOK_BACK_ROWS` rows ("read the link above": whoever posted it first brought it).
+ */
+export function whoBrought(db: Db, chat: Chat, s: { fromSeq: number; toSeq: number }, ownerId: number | null, urls: readonly string[], now = Date.now()): Brought {
+  const keys = new Set(urls.map(urlKey));
+  const messages = turnMessages(db, chat, s);
+  const bot = botIdentity(db);
+  const person = (who: Speaker | undefined, asChat?: boolean): Account | undefined => {
+    if (!who || !who.id || asChat || who.isBot || who.id === ownerId || who.id === bot?.id || who.id === TELEGRAM_SERVICE_ID || !who.name?.trim()) return undefined;
+    return { id: String(who.id), name: who.name, ...(who.username ? { username: who.username } : {}) };
+  };
+  const author = (p: MessagePayload) => person(p.from, p.senderChat);
+  /** Whom a message replies to: the recorded message when there is one (its username), else what Telegram's reply says. */
+  const repliedTo = (p: MessagePayload): Account | undefined => {
+    const r = p.replyTo;
+    if (!r || r.fromId === undefined || r.fromIsBot || r.fromChat) return undefined;
+    const recorded = db
+      .select()
+      .from(chatEvents)
+      .where(and(eq(chatEvents.chatId, chat.id), eq(chatEvents.tgMessageId, r.tgMessageId)))
+      .all()
+      .find((e) => e.kind === "message" || e.kind === "bot_message");
+    if (recorded?.kind === "bot_message") return undefined;
+    const rp = recorded ? (recorded.payload as unknown as MessagePayload) : undefined;
+    return rp && rp.from.id === r.fromId ? author(rp) : person({ id: r.fromId, name: r.fromName ?? "" });
+  };
+  /** A message whose own text carries the link: its sender's, or, the owner's, whom it replies to prompted it. */
+  const fromCarrier = (p: MessagePayload): Brought => {
+    const sharedBy = author(p);
+    const promptedBy = ownerId !== null && p.from?.id === ownerId ? repliedTo(p) : undefined;
+    return { ...(sharedBy ? { shared_by: sharedBy } : {}), ...(promptedBy ? { prompted_by: promptedBy } : {}) };
+  };
+  const payloads = messages.map((e) => e.payload as unknown as MessagePayload);
+  const own = payloads.find((p) => carries(p.text, keys));
+  if (own) return fromCarrier(own);
+  const sharedBy = (a: Account | undefined): Brought => (a ? { shared_by: a } : {});
+  const replying = payloads.find((p) => carries(p.replyTo?.quote, keys) || carries(p.replyTo?.text, keys));
+  if (replying) return sharedBy(repliedTo(replying));
+  const external = payloads.find((p) => carries(p.externalReply?.text, keys));
+  if (external) return sharedBy(author(external));
+  const since = new Date(now - LOOK_BACK_MS).toISOString();
+  const earliest = db
+    .select()
+    .from(chatEvents)
+    .where(and(eq(chatEvents.chatId, chat.id), lte(chatEvents.seq, s.fromSeq)))
+    .orderBy(desc(chatEvents.seq))
+    .limit(LOOK_BACK_ROWS)
+    .all()
+    .filter((e) => e.kind === "message" && e.at >= since)
+    .slice(0, LOOK_BACK_MESSAGES)
+    .reverse()
+    .map((e) => e.payload as unknown as MessagePayload)
+    .find((p) => carries(p.text, keys));
+  return earliest ? fromCarrier(earliest) : {};
+}
+
 /**
  * Did the owner ask for this read? He sent the message that carried `url` (in its text, or what it quotes or replies
  * to), or the message the turn answers now (the newest so far) is his. Schedules and jobs do not count.
@@ -263,7 +377,7 @@ const same = (a: ContactBody, b: ContactBody) => JSON.stringify(sorted(a)) === J
 export function ownerAsked(db: Db, chat: Chat, s: { fromSeq: number; toSeq: number }, ownerId: number | null, urls: readonly string[]): boolean {
   if (ownerId === null) return false;
   const keys = new Set(urls.map(urlKey));
-  const messages = triggersAfter(db, chat.id, s.fromSeq).filter((e) => e.seq <= s.toSeq && e.kind === "message");
+  const messages = turnMessages(db, chat, s);
   const fromOwner = (p: MessagePayload) => p.from?.id === ownerId;
   for (const e of messages) {
     const p = e.payload as unknown as MessagePayload;
@@ -291,7 +405,8 @@ export function keepContact(db: Db, ownerId: number | null, c: Contact, ctx: Pic
   }
   const urls = [c.url, ...(c.via !== "browser" && typeof c.answer.canonical_url === "string" ? [c.answer.canonical_url] : [])];
   const initiated = ownerAsked(db, chat, ctx.state, ownerId, urls);
-  const body = contactBody(c, { chat, ownerId, initiated, at: new Date(now).toISOString() });
+  const brought = c.via === "browser" ? undefined : whoBrought(db, chat, ctx.state, ownerId, urls, now);
+  const body = contactBody(c, { chat, ownerId, initiated, at: new Date(now).toISOString(), brought });
   if (c.via === "browser") {
     kvSet(db, queueKey(now), JSON.stringify({ body, tries: 0 } satisfies Queued));
     return body;
