@@ -39,12 +39,14 @@ import { renderAggregate, renderDescribe, renderFind, renderRead, renderTimeline
  *   section   when to use it (things followed, things read before, people) against search_chats (what was said).
  *   the expert lookout's cataloguing expert (lookout's docs/design.md "The expert") catalogues by judgment; she does not.
  *             On the owner's word only (`ownerOnly`), `lookout_request` files his request with it (catalogue something,
- *             follow a source: POST /v1/requests; one it declined before is refused with its reason) and
+ *             follow a source: POST /v1/requests; one it declined before is refused with its reason; a new one
+ *             starts the expert at once, and lookout's `expert_run` says when it looks: `whenExpertLooks`) and
  *             `lookout_answer` writes his answer to a question it asked him (POST /v1/questions/<id>/answer). A
  *             request and its decision are his: outside his DM the tools say only "filed", "already filed" or
  *             "declined before", never its state or the expert's reason (those only in his DM). Its
- *             questions reach his DM as ONE message a day through the inbound source `lookout` (home/inbound.yaml:
- *             `lookout: {chat: dm}`; its token SHUVI_INBOUND_LOOKOUT_TOKEN), which names each question's id. Both write in
+ *             questions reach his DM as ONE message per expert run (its daily run, or the run a request started)
+ *             through the inbound source `lookout` (home/inbound.yaml: `lookout: {chat: dm}`; its token
+ *             SHUVI_INBOUND_LOOKOUT_TOKEN), which names each question's id. Both write in
  *             lookout's owner context, whatever the chat: they are his.
  *   its login the expert runs on its own Claude login; when it ends, the expert's notice comes in on the hook route
  *             `/lookout/expert-login` (with the same inbound token) and the control bot's login card renews it
@@ -160,7 +162,7 @@ ${
       : "Here you see only what lookout holds as shared: what was read in group chats and what the owner made public. What he keeps for himself is not shown here, so never say whether it exists."
 } Links you read are recorded by the framework; you never write to lookout.
 
-lookout's cataloguing expert decides what becomes a person, a topic, a followed source. When the owner asks for something to be catalogued or followed, file it with \`lookout_request\`: the expert decides at its next daily run. The expert's questions to him arrive as one message from lookout with each question's id; put them to him, and write each answer he gives with \`lookout_answer\`, in his own words. Both are only for the owner's own word.`;
+lookout's cataloguing expert decides what becomes a person, a topic, a followed source. When the owner asks for something to be catalogued or followed, file it with \`lookout_request\`: the expert starts on it right away and usually decides within minutes (after the run under way, if one is; when its own login has ended, at its next run after the owner renews that login), and the tool's answer says which. The expert's questions to him (about a request, right after it looks at it; others with its daily run) arrive as one message from lookout with each question's id; put them to him, and write each answer he gives with \`lookout_answer\`, in his own words. Both are only for the owner's own word.`;
 }
 
 function tools(ctx: TurnContext, cfg: LookoutConfig): ToolDef[] {
@@ -249,7 +251,7 @@ function tools(ctx: TurnContext, cfg: LookoutConfig): ToolDef[] {
   const request: ToolDef<{ ask: "catalogue" | "follow"; what: string; url?: string; why?: string }> = {
     name: "lookout_request",
     description:
-      "File the owner's request with lookout's cataloguing expert: catalogue something (a person, an account, a topic, an org) or follow a source (a channel). Only on his word. The expert decides at its next daily run; a request it declined before is refused with its reason.",
+      "File the owner's request with lookout's cataloguing expert: catalogue something (a person, an account, a topic, an org) or follow a source (a channel). Only on his word. The expert starts on it right away and usually decides within minutes (it may first send him questions); the answer says when. A request it declined before is refused with its reason.",
     inputSchema: {
       ask: z.enum(["catalogue", "follow"]),
       what: z.string().min(1).describe("What, in words: who or what to catalogue, or which source to follow"),
@@ -258,12 +260,12 @@ function tools(ctx: TurnContext, cfg: LookoutConfig): ToolDef[] {
     },
     // A request, its state and the expert's reason are the owner's: outside his DM only that it is filed.
     handler: (a) =>
-      write<{ id: string; created: boolean; attrs: { state?: string; reason?: string } }>(
+      write<{ id: string; created: boolean; attrs: { state?: string; reason?: string }; expert_run?: string }>(
         "/v1/requests",
         clean({ ask: a.ask, what: a.what, url: a.url, why: a.why }),
         (r) =>
           r.created
-            ? `Filed with lookout's expert${owner ? ` (request ${r.id})` : ""}; it decides at its next daily run.`
+            ? `Filed with lookout's expert${owner ? ` (request ${r.id})` : ""}; ${whenExpertLooks(r.expert_run)}`
             : owner
               ? `Already filed (request ${r.id}, ${r.attrs.state ?? "open"}${r.attrs.reason ? `: ${r.attrs.reason}` : ""}).`
               : "Already filed with lookout's expert.",
@@ -291,6 +293,27 @@ function tools(ctx: TurnContext, cfg: LookoutConfig): ToolDef[] {
   };
 
   return [describe, find, aggregate, read, timeline, request, answer] as ToolDef[];
+}
+
+/**
+ * When the expert looks at a request just filed, from lookout's `expert_run` (POST /v1/requests): `started` now,
+ * `queued` after the run under way, `paused` (its login ended) at the next run after the owner renews it, `off` (no
+ * expert running on demand) at its next daily run; anything else, or none (an older lookout): soon. The same in every
+ * chat: the expert's login state is not something the owner said in his DM.
+ */
+export function whenExpertLooks(run: string | undefined): string {
+  switch (run) {
+    case "started":
+      return "it is looking at it now and usually decides within minutes (it may first send him questions).";
+    case "queued":
+      return "it looks at it right after the run under way, usually within minutes (it may first send him questions).";
+    case "paused":
+      return "the expert's own login has ended, so it looks at it at its next run after the owner renews that login.";
+    case "off":
+      return "it decides at its next daily run.";
+    default:
+      return "it looks at it soon.";
+  }
 }
 
 /** The tools that act for the owner: they write his requests and answers. */

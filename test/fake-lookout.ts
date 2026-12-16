@@ -31,6 +31,8 @@ export class FakeLookout {
   readonly contacts = new Map<string, { body: Record<string, unknown>; posts: number }>();
   /** Requests filed, by what was asked (a declined one answers 409 with its reason). */
   readonly requests = new Map<string, { id: string; state: string; reason?: string }>();
+  /** What a new request's answer says of the expert's run (`expert_run`); undefined: none, as an older lookout. */
+  expertRun: string | undefined = "started";
   /** Answers written, by question id. */
   readonly answers = new Map<string, string>();
   /** The expert's login relay, as lookout forwards it: its state, and every code it was handed. */
@@ -130,7 +132,7 @@ export class FakeLookout {
       if (had) return Response.json({ id: had.id, created: false, attrs: { state: had.state } });
       const r = { id: `r${this.requests.size + 1}`, state: "open" };
       this.requests.set(what, r);
-      return Response.json({ id: r.id, created: true, attrs: { ...body, state: "open" } }, { status: 201 });
+      return Response.json({ id: r.id, created: true, attrs: { ...body, state: "open" }, ...(this.expertRun === undefined ? {} : { expert_run: this.expertRun }) }, { status: 201 });
     }
     const answered = /^POST \/v1\/questions\/([^/]+)\/answer$/.exec(route);
     if (answered) {
