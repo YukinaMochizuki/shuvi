@@ -22,7 +22,7 @@ import { allChats, ensureChat, kvGet, kvSet, recordInbound, type Chat, type Mess
 import { claimTurn } from "../src/store/turns.ts";
 import { FakeHangar } from "./fake-hangar.ts";
 import { FakeLookout, LOOKOUT_TOKEN, VIDEO_ID } from "./fake-lookout.ts";
-import { FakePorchkit, LONG_PAGE, REDDIT_POST, SHOP, SHOP_ITEM, SHORT_PAGE, X_POST } from "./fake-porchkit.ts";
+import { FakePorchkit, LONG_PAGE, REDDIT_POST, SHOP, SHOP_ITEM, SHORT_PAGE, TIKTOK_BARE, TIKTOK_PROFILE, X_POST } from "./fake-porchkit.ts";
 import { dmUpdate, groupUpdate, memDb, OWNER, ownerChatId, ScriptedAdapter, type Step } from "./helpers.ts";
 
 /**
@@ -294,6 +294,24 @@ describe("contacts on use", () => {
     expect(queued(db)).toHaveLength(0);
     expect(await drainContacts(db, lookoutOf(lookout.enable(env)!))).toEqual({ sent: 0, ok: true });
     expect(l.contacts.size).toBe(1);
+  });
+
+  test("an account's profile: titled '<name> (@handle) on <site>', its bio the excerpt, no field lookout's contact does not take", async () => {
+    const p = porch();
+    const l = look();
+    const env = ENV(p, l, { SHUVI_AUTOREAD: "off" });
+    const db = memDb();
+    inbound(db, env, dmUpdate(upd++, `who are these ${TIKTOK_PROFILE} ${TIKTOK_BARE}`));
+    await prewarmed(db, lastSeq(db));
+    await turnIn(db, dm(db), env, [{ tool: "read_link", args: { url: TIKTOK_PROFILE } }, { tool: "read_link", args: { url: TIKTOK_BARE } }, { tool: "pass" }]);
+    const [full, bare, ...rest] = bodies(db);
+    expect(rest).toHaveLength(0);
+    expect(full).toMatchObject({ url: TIKTOK_PROFILE, canonical_url: TIKTOK_PROFILE, via: "read", scope: "owner", initiated_by_owner: true, title: "Example Dancer (@example_dancer) on TikTok", excerpt: "Dancing, made up for tests.\nBookings: see link" });
+    expect(bare).toMatchObject({ url: TIKTOK_BARE, title: "@example_quiet on TikTok" });
+    expect(bare!.excerpt).toBeUndefined();
+    for (const b of [full!, bare!]) expect(Object.keys(b).filter((k) => ["post", "video", "uid", "sec_uid", "account", "counts"].includes(k))).toEqual([]);
+    expect(await drainContacts(db, lookoutOf(lookout.enable(env)!))).toEqual({ sent: 2, ok: true });
+    expect(l.contacts.size).toBe(2);
   });
 
   test("only a link a chat message carried is a contact: not search hits for his question, not a page linked from the one he pasted", async () => {

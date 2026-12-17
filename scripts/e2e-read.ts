@@ -30,6 +30,9 @@
  *      browser_send queues it and the sender sends it to the DM as a photo, exactly once; then a canvas game: the
  *      answer's hint says it is drawn, a grid screenshot, and browser_pointer at the Start button, which the model
  *      sees hit (the situation, the target, the screenshot and close-up as images)
+ *   3b. a TikTok profile's link (porchkit's `account` answer): auto-read hands the model the profile (name, handle,
+ *      counts, bio) and its avatar as an image; then a page that is only a JavaScript shell (502 `upstream_shell`):
+ *      read_link's error says so and points to browser_open (the DM has her browser), never a page
  *
  *   bun scripts/e2e-read.ts
  */
@@ -38,7 +41,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb } from "../src/store/db.ts";
 import { FakeHangar } from "../test/fake-hangar.ts";
-import { CANVAS, FakePorchkit, LONG_HTML, LONG_MARKDOWN, LONG_PAGE, SHOP, SHOP_ITEM, X_POST } from "../test/fake-porchkit.ts";
+import { CANVAS, FakePorchkit, LONG_HTML, LONG_MARKDOWN, LONG_PAGE, SHELL_PAGE, SHOP, SHOP_ITEM, TIKTOK_PROFILE, X_POST } from "../test/fake-porchkit.ts";
 import { dmUpdate, FakeTelegram, OWNER } from "../test/helpers.ts";
 
 const t0 = Date.now();
@@ -100,6 +103,9 @@ let modelDelayMs = 0;
 
 /** [what the newest user message contains, what the model does]: the first match wins (matched as JSON). */
 const SCRIPT: Array<[RegExp, (text: string) => Response]> = [
+  [/sent only an empty shell/, (t) => say(`Shell: ${t.includes("browser_open") ? "try the browser" : "no hint"}.`)],
+  [/what is on this page/, () => use("read_link", { url: SHELL_PAGE })],
+  [/Account on TikTok: Example Dancer \(@example_dancer\)/, (t) => say(`Profile: ${t.includes("12,345 followers") && t.includes("Dancing, made up for tests.") ? "had it" : "did not have it"}, ${t.split('"type":"image"').length - 1} image(s).`)],
   [/Under the pointer: canvas/, (t) => ((pointerResult = t), say("Started the game."))],
   [/Screenshot of Canvas game/, () => use("browser_pointer", { action: "click", x: 150, y: 125 })],
   [/Hint: page: canvas-heavy/, () => use("browser_screenshot", { grid: true })],
@@ -367,6 +373,19 @@ check(porch.browse.canvasHits === 1, "it hit the canvas's Start button");
 check(porch.browse.screenshots.some((s) => s.grid), "the screenshot before it had a grid");
 check(pointerResult.includes('Changed: canvas \\"\\" (+1') && pointerResult.includes("12.5% of it changed") && pointerResult.includes("settled in 120 ms"), "the model read the situation, what changed and that the page settled");
 check((pointerResult.match(/"type":"image"/g) ?? []).length === 2, "the pointer's screenshot and close-up reached the model as images");
+await until("the turn to close", turnsIdle);
+
+// ---- 3b. a TikTok profile (an `account` answer), then a JavaScript shell (`upstream_shell`) ---------------
+const readsBeforeProfile = porch.of("/read").length;
+tg.updates.push(dmUpdate(9, `who is this? ${TIKTOK_PROFILE}`));
+await replied("Profile: had it, 1 image(s).", "auto-read handed the model the profile, counts and bio, and its avatar as an image");
+check(!bodies.some((b) => b.includes('\\"kind\\":\\"account\\"') || b.includes('"kind":"account"')), "porchkit's JSON did not reach the model");
+await until("the turn to close", turnsIdle);
+tg.updates.push(dmUpdate(10, `what is on this page ${SHELL_PAGE}`));
+await replied("Shell: try the browser.", "a JavaScript shell is an error saying so, pointing to browser_open");
+const shellReads = porch.of("/read").slice(readsBeforeProfile).map((c) => c.body);
+check(shellReads.some((b) => b.url === SHELL_PAGE && b.speculative === undefined), `read_link asked porchkit for the shell page (${JSON.stringify(shellReads)})`);
+check(seen.some((s) => s.includes("sent only an empty shell") && s.includes('"is_error":true')), "the shell reached the model as read_link's error, never as a page");
 await until("the turn to close", turnsIdle);
 
 // ---- 4. the token: nowhere on disk under the data dir, nor in the server's log ---------------------------

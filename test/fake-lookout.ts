@@ -1,8 +1,12 @@
 /**
  * A fake lookout (the world model, src/capabilities/lookout/) for the tests: the five read primitives answer canned
  * nodes, and `POST /v1/contacts` keeps each contact by lookout's own key (`url:<canonical url>#<at, to the ms>`),
- * so a test can tell a retry from a second contact. Every call is recorded with its context header and body.
+ * so a test can tell a retry from a second contact; a field lookout's contact does not take is 400, as lookout's
+ * decoder refuses unknown fields (`CONTACT_FIELDS`). Every call is recorded with its context header and body.
  */
+
+/** The fields of lookout's `POST /v1/contacts` (its store.ContactInput). */
+export const CONTACT_FIELDS = new Set(["url", "canonical_url", "title", "excerpt", "via", "chat", "chat_label", "at", "scope", "initiated_by_owner", "post", "video", "shared_by", "prompted_by"]);
 
 export const LOOKOUT_TOKEN = "lookout-fake-token-0123456789";
 /** The control bot's own token: lookout's `login` role, the expert's login endpoints and nothing else. */
@@ -113,6 +117,8 @@ export class FakeLookout {
     }
     if (route === "POST /v1/contacts") {
       const b = body!;
+      const unknown = Object.keys(b).filter((k) => !CONTACT_FIELDS.has(k));
+      if (unknown.length) return Response.json({ error: `body: json: unknown field "${unknown[0]}"` }, { status: 400 });
       const canonical = (b.canonical_url as string | undefined) ?? (b.url as string);
       const key = `url:${canonical}#${new Date(b.at as string).toISOString()}`;
       const had = this.contacts.get(key);
