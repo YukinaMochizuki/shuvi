@@ -293,7 +293,27 @@ describe("contacts on use", () => {
     const [c, ...rest] = bodies(db);
     expect(rest).toHaveLength(0);
     expect(c).toMatchObject({ url: X_POST, via: "read", chat: String(OWNER), chat_label: "the owner's DM", scope: "shared", initiated_by_owner: true, title: "Post on X by Example Person" });
-    expect(c!.post).toMatchObject({ source: "x", id: "x:1234567890", author: { name: "Example Person", handle: "@example" }, quoted: { id: "x:1234567000", author: { name: "Other Example", handle: "@other" } } });
+    // porchkit's answer goes as `read`, never as a `post` or a `video` beside it: lookout keys the post, its author and
+    // its video (has_video) from it.
+    expect(c!.post).toBeUndefined();
+    expect(c!.video).toBeUndefined();
+    expect(c!.read).toMatchObject({
+      kind: "post",
+      source: "x",
+      canonical_url: X_POST,
+      id: "x:1234567890",
+      author: { name: "Example Person", handle: "@example", url: "https://x.com/example" },
+      created_at: "2026-11-14T09:30:00Z",
+      text: "The full text of the post, links expanded: https://example.com/article",
+      lang: "en",
+      quoted: { kind: "post", id: "x:1234567000", author: { name: "Other Example", handle: "@other" }, text: "The quoted post's text." },
+    });
+    // Every media item, so lookout counts them (a reel is a post whose one media is its video); a video with its probe.
+    const media = (c!.read as { media: Record<string, unknown>[] }).media;
+    expect(media.map((m) => m.type)).toEqual(["image", "image", "video"]);
+    expect(media[2]).toMatchObject({ media_url: `${X_POST}/video/1`, probe: { extractor: "twitter", video_id: "1234567890", title: "Example Person - a short clip", duration: 42.5 } });
+    // Only what lookout reads: no metrics, poster, transcript, sheet, song, the probe's tracks and formats.
+    expect(JSON.stringify(c!.read)).not.toMatch(/metrics|poster|transcript|sheet|song|subtitles|formats|chapters|"links"|"notes"|"via"|cached|"key"/);
     expect(c!.excerpt).toContain("Quoted, by Other Example: The quoted post's text.");
 
     expect(await drainContacts(db, lookoutOf(lookout.enable(env)!))).toEqual({ sent: 1, ok: true });
@@ -317,6 +337,10 @@ describe("contacts on use", () => {
     expect(bare).toMatchObject({ url: TIKTOK_BARE, title: "@example_quiet on TikTok" });
     expect(bare!.excerpt).toBeUndefined();
     for (const b of [full!, bare!]) expect(Object.keys(b).filter((k) => ["post", "video", "uid", "sec_uid", "account", "counts"].includes(k))).toEqual([]);
+    // Its read goes as `read` (lookout writes nothing for a profile; the contact keeps its URL and title), without
+    // what lookout does not read of it.
+    expect(full!.read).toMatchObject({ kind: "account", canonical_url: TIKTOK_PROFILE });
+    expect(Object.keys(full!.read!).filter((k) => ["uid", "sec_uid", "counts", "bio", "avatar", "handle", "name"].includes(k))).toEqual([]);
     expect(await drainContacts(db, lookoutOf(lookout.enable(env)!))).toEqual({ sent: 2, ok: true });
     expect(l.contacts.size).toBe(2);
   });
@@ -535,7 +559,11 @@ describe("contacts on use", () => {
     await turnIn(db, group(db), env, [{ tool: "read_link", args: { url: "https://youtu.be/abc123def45" } }, { tool: "video_probe", args: { url: "https://youtu.be/abc123def45" } }, { tool: "pass" }]);
     const got = bodies(db);
     expect(got).toHaveLength(1);
-    expect(got[0]).toMatchObject({ via: "read", chat: String(GROUP), chat_label: 'group "Friends"', scope: "shared", title: "Example talk", video: { extractor: "youtube", video_id: "abc123def45" } });
+    // The video site's read, carrying the probe, wins over the probe's `video`: exactly one of them goes.
+    expect(got[0]).toMatchObject({ via: "read", chat: String(GROUP), chat_label: 'group "Friends"', scope: "shared", title: "Example talk" });
+    expect(got[0]!.video).toBeUndefined();
+    expect(got[0]!.read).toMatchObject({ kind: "post", source: "youtube", id: "youtube:abc123def45", media: [{ type: "video", probe: { extractor: "youtube", video_id: "abc123def45", title: "Example talk" } }] });
+    expect(JSON.stringify(got[0]!.read)).not.toMatch(/description|poster|formats|chapters/);
     expect(got[0]!.shared_by).toEqual({ id: String(ALICE), name: "Alice", username: "alice" });
     expect(got[0]!.prompted_by).toBeUndefined();
     expect(got[0]!.initiated_by_owner).toBeUndefined();
@@ -825,6 +853,108 @@ describe("contacts on use", () => {
     expect(() => reportContact(ctx, { via: "read", url: X_POST, answer: { kind: "raw", text: "x" } })).not.toThrow();
     const reading = readTools({ db, chat, turnId: 1, porch: new Porchkit(porchkitConfig(p.env())!), computer: null, browser: false, joinWaitMs: 10, report: (c) => reportContact(ctx, c) })[0]!;
     expect(((await reading.handler({ url: X_POST })) as ToolResult).isError ?? false).toBe(false);
+  });
+});
+
+describe("a read as lookout takes it (`read`)", () => {
+  const at = "2026-12-17T09:00:00.000Z";
+  const dmOf = (db: Db) => ensureChat(db, { id: OWNER, kind: "private" });
+  const bodyOf = (db: Db, answer: Record<string, unknown>, url = LONG_PAGE) => contactBody({ via: "read", url, answer }, { chat: dmOf(db), ownerId: OWNER, initiated: true, at });
+  const YT = "https://www.youtube.com/watch?v=abc123def45";
+  const probeOf = (extra: Record<string, unknown> = {}) => ({ id: "youtube:abc123def45", video_id: "abc123def45", extractor: "youtube", extractor_key: "Youtube", canonical_url: YT, title: "Example talk", description: "d".repeat(50_000), duration: 90, channel: "Example Channel", channel_id: "UCexample", uploader: "Example Channel", uploader_id: "@examplechannel", upload_date: "20260101", timestamp: 1767225600, chapters: [{ start: 0, title: "Intro" }], subtitles: ["en"], formats: { count: 9 }, ...extra });
+  const ytRead = (probe: Record<string, unknown> | null = probeOf()) => ({ kind: "post", source: "video", canonical_url: YT, id: "youtube:abc123def45", author: { name: "Example Channel", handle: "@examplechannel", url: null }, text: "the description", media: [{ type: "video", media_url: YT, duration: 90, poster: { key: "p" }, transcript: { lang: "en", kind: "manual", text: "t".repeat(100_000) }, probe }], metrics: { views: 9 }, comments: [], cached: true });
+
+  test("a page: `read` with what keys and describes it, never its markdown; title and excerpt as before", () => {
+    const db = memDb();
+    const md = "a paragraph of the page\n".repeat(20_000);
+    const b = bodyOf(db, { kind: "page", source: "generic", via: "http", canonical_url: LONG_PAGE, title: " A page ", byline: "Someone", site_name: "Example News", lang: "en", markdown: md, truncated: true, next_offset: 20000, full: { key: "k" }, links: ["https://a.example"], images: [{ url: "https://i.example/1.png" }], videos: [{ media_url: YT }], notes: [] });
+    expect(b.read).toEqual({ kind: "page", source: "generic", canonical_url: LONG_PAGE, title: " A page ", site_name: "Example News", lang: "en" });
+    expect(b).toMatchObject({ via: "read", canonical_url: LONG_PAGE, title: "A page" });
+    expect(b.post).toBeUndefined();
+    expect(b.video).toBeUndefined();
+    expect(b.excerpt!.startsWith("a paragraph of the page")).toBe(true);
+    expect(new TextEncoder().encode(b.excerpt!).length).toBeLessThanOrEqual(MAX_EXCERPT);
+    expect(JSON.stringify(b).length).toBeLessThan(MAX_EXCERPT + 2_000);
+  });
+
+  test("raw text: `read` without its text; a torrent: `read` with its hash and what describes it, never its description", () => {
+    const db = memDb();
+    const raw = bodyOf(db, { kind: "raw", source: "generic", canonical_url: LONG_PAGE, content_type: "text/plain", text: "x".repeat(200_000) });
+    expect(raw.read).toEqual({ kind: "raw", source: "generic", canonical_url: LONG_PAGE });
+    const NYAA = "https://nyaa.si/view/1234567";
+    const t = bodyOf(db, { kind: "torrent", source: "nyaa", canonical_url: NYAA, id: "nyaa:1234567", title: "A made-up release", submitter: "porch maker", submitter_url: "https://nyaa.si/user/x", created_at: "2026-01-01T00:00:00Z", timestamp: 1767225600, category: "Anime - English-translated", info_hash: "0123456789abcdef0123456789abcdef01234567", size: "1.4 GiB", description: "## notes\n".repeat(10_000), information: "https://porch.example.org/", torrent_url: "https://nyaa.si/download/1234567.torrent" }, NYAA);
+    expect(t.read).toEqual({ kind: "torrent", source: "nyaa", canonical_url: NYAA, id: "nyaa:1234567", title: "A made-up release", submitter: "porch maker", created_at: "2026-01-01T00:00:00Z", category: "Anime - English-translated", info_hash: "0123456789abcdef0123456789abcdef01234567", size: "1.4 GiB" });
+    expect(t.post).toBeUndefined();
+    expect(t.video).toBeUndefined();
+  });
+
+  test("a video site's post: `read` carrying its probe (what lookout keys a video by, no description or tracks), title and excerpt from the probe", () => {
+    const db = memDb();
+    const b = bodyOf(db, ytRead(), YT);
+    expect(b.video).toBeUndefined();
+    expect(b.post).toBeUndefined();
+    expect(b).toMatchObject({ title: "Example talk", canonical_url: YT });
+    expect(b.read).toEqual({
+      kind: "post",
+      source: "video",
+      canonical_url: YT,
+      id: "youtube:abc123def45",
+      author: { name: "Example Channel", handle: "@examplechannel" },
+      media: [{ type: "video", media_url: YT, probe: { id: "youtube:abc123def45", video_id: "abc123def45", extractor: "youtube", extractor_key: "Youtube", canonical_url: YT, title: "Example talk", duration: 90, channel: "Example Channel", channel_id: "UCexample", uploader: "Example Channel", uploader_id: "@examplechannel", upload_date: "20260101", timestamp: 1767225600 } }],
+      text: "the description",
+    });
+    // A probe without porchkit's video_id: the id after `<extractor>:`, as a probe contact's video has it.
+    const older = bodyOf(db, ytRead(probeOf({ video_id: undefined })), YT);
+    expect((older.read as { media: { probe: Record<string, unknown> }[] }).media[0]!.probe.video_id).toBe("abc123def45");
+    // No probe (porchkit could not reach the video): the media item without one.
+    const bare = bodyOf(db, ytRead(null), YT);
+    expect((bare.read as { media: Record<string, unknown>[] }).media).toEqual([{ type: "video", media_url: YT }]);
+  });
+
+  test("a read and a probe of one video in a turn: one contact carrying exactly one of read and video (the read)", () => {
+    const db = memDb();
+    const chat = dmOf(db);
+    const read = bodyOf(db, ytRead(), YT);
+    const probe = contactBody({ via: "probe", url: YT, answer: probeOf() }, { chat, ownerId: OWNER, initiated: true, at });
+    expect(probe.video).toMatchObject({ extractor: "youtube", video_id: "abc123def45" });
+    expect(probe.read).toBeUndefined();
+    // Both orders: the read wins, and it carries the probe.
+    for (const m of [merged(read, probe), merged(probe, read)]) {
+      expect(["post", "video", "read"].filter((k) => m[k as keyof ContactBody] !== undefined)).toEqual(["read"]);
+      expect((m.read as { media: { probe: Record<string, unknown> }[] }).media[0]!.probe).toMatchObject({ extractor: "youtube", video_id: "abc123def45" });
+    }
+    // A row queued before this change (a `post` or a `video`) merged with a new read: the read alone.
+    const legacy: ContactBody = { url: X_POST, via: "read", at, scope: "shared", post: { id: "x:1234567890" } };
+    expect(merged(legacy, bodyOf(db, { kind: "post", source: "x", id: "x:1234567890", media: [] }, X_POST)).post).toBeUndefined();
+  });
+
+  test("a probe after auto-read merges into the read's contact, which goes as the read alone; lookout takes it", async () => {
+    const l = look();
+    const db = memDb();
+    saveBotIdentity(db, BOT);
+    const chat = dmOf(db);
+    recordInbound(db, { chatId: chat.id, kind: "message", payload: { from: { id: OWNER, name: "Owner" }, text: `look https://youtu.be/abc123def45` }, tgUpdateId: upd++, tgMessageId: upd++ });
+    const ctx = { chat, state: stateOf(chat, 0, lastSeq(db)), turnId: upd++ };
+    keepContact(db, OWNER, { via: "read", url: "https://youtu.be/abc123def45", answer: ytRead(probeOf({ description: "short" })) }, ctx);
+    // The probe, by the video's own page nobody posted, with a longer description: the same video, one contact.
+    const after = keepContact(db, OWNER, { via: "probe", url: YT, answer: probeOf() }, ctx)!;
+    expect(bodies(db)).toHaveLength(1);
+    expect(after.video).toBeUndefined();
+    expect(after.read).toBeDefined();
+    expect(after).toMatchObject({ via: "read", url: "https://youtu.be/abc123def45" });
+    const cfg = lookout.enable(l.env({ SHUVI_OWNER_ID: String(OWNER) }))!;
+    expect(await drainContacts(db, lookoutOf(cfg))).toEqual({ sent: 1, ok: true });
+  });
+
+  test("a huge post (its text, its quoted post's) never makes a body lookout refuses for size", async () => {
+    const l = look();
+    const db = memDb();
+    const big = "長".repeat(3_000_000); // 9 MB of UTF-8
+    const b = bodyOf(db, { kind: "post", source: "reddit", id: "reddit:abc", text: big, quoted: { kind: "post", id: "reddit:q", text: big, quoted: { kind: "post", id: "reddit:qq", text: big } }, media: Array.from({ length: 5000 }, () => ({ type: "image", key: "k", alt: big.slice(0, 10) })) }, REDDIT_POST);
+    expect(new TextEncoder().encode(JSON.stringify(b)).length).toBeLessThan(1 << 20);
+    expect((b.read as { quoted: Record<string, unknown> }).quoted.quoted).toBeUndefined();
+    const cfg = lookout.enable(l.env({ SHUVI_OWNER_ID: String(OWNER) }))!;
+    expect(await lookoutOf(cfg).call("POST", "/v1/contacts", b, false)).toMatchObject({ created: true });
   });
 });
 

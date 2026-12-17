@@ -2,11 +2,15 @@
  * A fake lookout (the world model, src/capabilities/lookout/) for the tests: the five read primitives answer canned
  * nodes, and `POST /v1/contacts` keeps each contact by lookout's own key (`url:<canonical url>#<at, to the ms>`),
  * so a test can tell a retry from a second contact; a field lookout's contact does not take is 400, as lookout's
- * decoder refuses unknown fields (`CONTACT_FIELDS`). Every call is recorded with its context header and body.
+ * decoder refuses unknown fields (`CONTACT_FIELDS`; inside `read`, porchkit's answer, it reads leniently), as is a
+ * contact carrying more than one of `post`, `video` and `read`, a browser visit carrying any of them, and a body over
+ * lookout's limit (`CONTACT_MAX_BYTES`). Every call is recorded with its context header and body.
  */
 
 /** The fields of lookout's `POST /v1/contacts` (its store.ContactInput). */
-export const CONTACT_FIELDS = new Set(["url", "canonical_url", "title", "excerpt", "via", "chat", "chat_label", "at", "scope", "initiated_by_owner", "post", "video", "shared_by", "prompted_by"]);
+export const CONTACT_FIELDS = new Set(["url", "canonical_url", "title", "excerpt", "via", "chat", "chat_label", "at", "scope", "initiated_by_owner", "post", "video", "read", "shared_by", "prompted_by"]);
+/** The most of a request body lookout's decoder reads (its api.decode: 4 MiB); a longer one fails to decode. */
+export const CONTACT_MAX_BYTES = 4 << 20;
 
 export const LOOKOUT_TOKEN = "lookout-fake-token-0123456789";
 /** The control bot's own token: lookout's `login` role, the expert's login endpoints and nothing else. */
@@ -139,6 +143,10 @@ export class FakeLookout {
       const b = body!;
       const unknown = Object.keys(b).filter((k) => !CONTACT_FIELDS.has(k));
       if (unknown.length) return Response.json({ error: `body: json: unknown field "${unknown[0]}"` }, { status: 400 });
+      if (new TextEncoder().encode(text).length > CONTACT_MAX_BYTES) return Response.json({ error: "body: unexpected EOF" }, { status: 400 });
+      const things = ["post", "video", "read"].filter((k) => b[k] != null);
+      if (things.length > 1) return Response.json({ error: "a contact carries one of post, video and read" }, { status: 400 });
+      if (b.via === "browser" && things.length) return Response.json({ error: "a browser visit carries the URL and the title only" }, { status: 400 });
       const canonical = (b.canonical_url as string | undefined) ?? (b.url as string);
       const key = `url:${canonical}#${new Date(b.at as string).toISOString()}`;
       const had = this.contacts.get(key);
