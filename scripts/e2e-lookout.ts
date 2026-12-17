@@ -166,7 +166,7 @@ const posts = lookout.of("/v1/contacts");
 check(lookout.contacts.size === 1 && posts.length === 1, `one contact, sent once (${lookout.contacts.size} contact(s), ${posts.length} post(s))`);
 const c = [...lookout.contacts.values()][0]!.body;
 check(c.scope === "shared" && c.chat === String(OWNER) && c.chat_label === "the owner's DM" && c.initiated_by_owner === true && c.via === "read", `shared scope, the DM, his: ${JSON.stringify({ scope: c.scope, chat: c.chat, label: c.chat_label, initiated: c.initiated_by_owner, via: c.via })}`);
-check((c.post as { id?: string } | undefined)?.id === "x:1234567890", "it carries the post's id");
+check((c.read as { id?: string } | undefined)?.id === "x:1234567890" && c.post === undefined && c.video === undefined, "it carries porchkit's answer as `read`, with the post's id, and no `post` or `video`");
 check(posts[0]!.context === null && posts[0]!.authed, "it went in the shared context, with the token");
 
 // ---- 1b. a page she found herself: read, and no contact -------------------------------------------------------

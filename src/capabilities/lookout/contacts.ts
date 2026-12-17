@@ -28,18 +28,27 @@ import { messageSaysPrivate, scopeFor } from "./private.ts";
  *               was asked to open or the one it landed on is a link a chat message carried, never a page she passes
  *               through on a task (a login's redirects); and of those, when the action opened it or its address is
  *               new for the chat (`PAGE_KEY`, the last address seen). A prewarm is never reported.
- *   ONE PER     turn and thing read (`identity`: the video's key, else the post's id, else the canonical URL): auto-read
- *               then read_link with an offset, read_link twice, read_link then save_link, a video's read then its
- *               probe are one contact (`TURN_PREFIX` maps a turn's identities to their queued row). The first report
- *               gives its `at` (so its key in lookout) and `via`; a later one adds what the first lacked and a longer
- *               excerpt wins. One already sent goes again, richer, under the same `at`: lookout updates the contact.
+ *   ONE PER     turn and thing read (`identity`: the video's key (a probe's, or a video site's read's probe), else
+ *               the post's id, else the canonical URL): auto-read then read_link with an offset, read_link twice,
+ *               read_link then save_link, a video's read then its probe are one contact (`TURN_PREFIX` maps a turn's
+ *               identities to their queued row). The first report gives its `at` (so its key in lookout) and `via`; a
+ *               later one adds what the first lacked and a longer excerpt wins. One already sent goes again, richer,
+ *               under the same `at`: lookout updates the contact. lookout takes at most one of `post`, `video` and
+ *               `read` (a 400 otherwise): when a turn's read and probe of one video meet, the read goes and the
+ *               probe's `video` does not (`merged`), as the read carries that probe in its media and says more (the
+ *               post, its author).
  *   WHAT        url, canonical_url, title, an excerpt of what was read (`MAX_EXCERPT` bytes: a post's text and its
  *               quoted post's, a page's markdown window, raw text, a video's description, an account's bio), via (read | probe |
- *               browser), chat_label, at (when it was first reported), and for a post or a video the fields of
- *               porchkit's answer lookout keys it by (`postOf`, `videoOf`). An account's profile (porchkit's `account`)
- *               is a title ("<name> (@handle) on <site>") and its bio only: lookout's contact takes no account identity
- *               (it refuses unknown fields), so the profile's ids stay out until it does. A browser page: its address without query
- *               and fragment (`pageAddress`) and its title only.
+ *               browser), chat_label, at (when it was first reported), and what the thing is: for a read, porchkit's
+ *               `/read` answer as `read` (lookout docs/api.md, `POST /v1/contacts`: it keys and writes the post with its
+ *               author and its videos, or the video a reel is, the page, the torrent; nothing for an account's profile),
+ *               of which only what lookout reads goes (`readOf`): never a page's markdown, raw text, a torrent's
+ *               description, a video's transcript, poster or probe tracks, metrics or replies; a post's text and its
+ *               quoted post's cut to `MAX_READ_TEXT`, one quoted level, so a body stays far under lookout's 4 MiB; for a
+ *               probe, the fields lookout keys a video by as `video` (`videoOf`). An account's profile (porchkit's
+ *               `account`) is a title ("<name> (@handle) on <site>"), its bio, and a `read` saying its kind, site and
+ *               URL: lookout's contact takes no account identity, so the profile's ids stay out until it does. A browser
+ *               page: its address without query and fragment (`pageAddress`) and its title only.
  *   SCOPE       shared, in every chat (his DM, a private chat, a group) and for a browser page alike; owner only when
  *               the owner said it is private (private.ts: the cues, in his message that carried the link or in his
  *               messages of the turn; `Linked.private`). The owner decided (2026-12-17, "Shared by default
@@ -72,6 +81,8 @@ import { messageSaysPrivate, scopeFor } from "./private.ts";
  */
 
 export const MAX_EXCERPT = 8 * 1024;
+/** The most of a post's text (and of its quoted post's) a contact's `read` carries. */
+export const MAX_READ_TEXT = 64 * 1024;
 export const QUEUE_PREFIX = "lookout_contact:";
 /** A turn's contacts by identity: `lookout_turn:<turn id, 12 digits>:<identity's key>` -> the row and its body. */
 export const TURN_PREFIX = "lookout_turn:";
@@ -104,8 +115,11 @@ export interface ContactBody {
   initiated_by_owner?: boolean;
   shared_by?: Account;
   prompted_by?: Account;
+  /** Only from a row queued before contacts sent `read`; a read sends `read` now. */
   post?: Record<string, unknown>;
   video?: Record<string, unknown>;
+  /** porchkit's `/read` answer, what lookout reads of it (`readOf`). */
+  read?: Record<string, unknown>;
 }
 
 /** A person's Telegram account as lookout takes it: the user id (digits), the display name, the @username without @. */
@@ -184,19 +198,42 @@ function authorOf(a: Post["author"]): Record<string, unknown> | undefined {
   return Object.keys(out).length ? out : undefined;
 }
 
-/** A post as lookout keys it (porchkit's id, `<platform>:<id>`), or null without one. */
-export function postOf(p: Post): Record<string, unknown> | null {
-  if (!str(p.id) || !p.id!.includes(":")) return null;
-  const out: Record<string, unknown> = pick(p as unknown as Record<string, unknown>, ["source", "id", "canonical_url", "created_at", "text", "lang"]);
-  const author = authorOf(p.author);
+const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+
+/**
+ * porchkit's `/read` answer as a contact's `read`: only what lookout reads of it (its store.ReadAnswer), each of the
+ * type it reads. Any kind: `kind`, `source`, `canonical_url`, and a page's `title`, `site_name`, `lang`, a torrent's
+ * `id`, `title`, `created_at`, `info_hash`, `size`, `category`, `submitter`. A post's also its `id`, `author`,
+ * `created_at`, `lang`, its text (cut to `MAX_READ_TEXT`), every media item (its `type` and `media_url`, so lookout
+ * counts them: a reel is a post whose one media is its video), a video's probe as `videoOf` keys it (with yt-dlp's
+ * `extractor_key`), and its quoted post, one level. Never a page's markdown, raw text, a torrent's description, a
+ * profile's ids and counts, a video's transcript, poster, sheet or song, metrics, replies, links or notes.
+ */
+export function readOf(a: Record<string, unknown>, quoted = false): Record<string, unknown> {
+  const out = pick(a, ["kind", "source", "canonical_url", "id", "created_at", "lang", "title", "site_name", "info_hash", "size", "category", "submitter"]);
+  if (a.kind !== "post") return out;
+  if (str(a.text)) out.text = cutBytes(a.text as string, MAX_READ_TEXT);
+  const author = authorOf(a.author as Post["author"]);
   if (author) out.author = author;
-  if (p.quoted && str(p.quoted.id) && p.quoted.id!.includes(":")) {
-    const q: Record<string, unknown> = { id: p.quoted.id };
-    const qa = authorOf(p.quoted.author);
-    if (qa) q.author = qa;
-    out.quoted = q;
-  }
+  if (Array.isArray(a.media))
+    out.media = a.media.filter(isObject).map((m) => {
+      const item = pick(m, ["type", "media_url"]);
+      const probe = m.type === "video" && isObject(m.probe) ? videoOf(m.probe) : null;
+      if (probe) item.probe = { ...probe, ...pick(m.probe as Record<string, unknown>, ["extractor_key"]) };
+      return item;
+    });
+  if (!quoted && isObject(a.quoted)) out.quoted = readOf(a.quoted, true);
   return out;
+}
+
+/** A read of a video site's link: its identity is its video's, never its post id (as `video` was before `read`). */
+const readVideoSite = (r: Record<string, unknown>) => r.kind === "post" && typeof r.source === "string" && VIDEO_SOURCES.has(r.source);
+
+/** The video a read is (a video site's post: its first video's probe), as `videoOf` keys it; null when none. */
+function readVideo(r: Record<string, unknown>): Record<string, unknown> | null {
+  if (!readVideoSite(r) || !Array.isArray(r.media)) return null;
+  const probe = (r.media as unknown[]).filter(isObject).find((m) => m.type === "video")?.probe;
+  return isObject(probe) ? videoOf(probe) : null;
 }
 
 const SITES: Record<string, string> = { x: "X", reddit: "Reddit", bluesky: "Bluesky", threads: "Threads", instagram: "Instagram", facebook: "Facebook", youtube: "YouTube", tiktok: "TikTok", dcard: "Dcard", ptt: "PTT", mastodon: "Mastodon" };
@@ -221,22 +258,19 @@ export function canonicalOf(a: ReadAnswer | Record<string, unknown>): string | u
   return str(o.canonical_url) ?? (o.kind === "account" ? str(o.url) : undefined);
 }
 
-/** What a read contact says: its title, excerpt, and the post or video lookout keys. */
-function ofAnswer(a: ReadAnswer): Pick<ContactBody, "title" | "excerpt" | "post" | "video"> {
+/** What a read contact says: its title, excerpt, and what lookout reads of the answer (`read`). */
+function ofAnswer(a: ReadAnswer): Pick<ContactBody, "title" | "excerpt" | "read"> {
+  const read = readOf(a as unknown as Record<string, unknown>);
   if (a.kind === "post") {
     const probe = (a.media ?? []).find((m) => m.type === "video")?.probe;
-    if (a.source && VIDEO_SOURCES.has(a.source)) {
-      const video = videoOf(probe);
-      return { ...(str(probe?.title) ? { title: probe!.title! } : {}), excerpt: str(probe?.description) ?? str(a.text) ?? "", ...(video ? { video } : {}) };
-    }
+    if (a.source && VIDEO_SOURCES.has(a.source)) return { ...(str(probe?.title) ? { title: probe!.title! } : {}), excerpt: str(probe?.description) ?? str(a.text) ?? "", read };
     const site = a.source ? (SITES[a.source] ?? a.source) : undefined;
     const quoted = a.quoted?.text?.trim() ? `\n\nQuoted, by ${who(a.quoted)}: ${a.quoted.text.trim()}` : "";
-    const post = postOf(a);
-    return { title: `Post${site ? ` on ${site}` : ""} by ${who(a)}`, excerpt: `${a.text?.trim() ?? ""}${quoted}`.trim(), ...(post ? { post } : {}) };
+    return { title: `Post${site ? ` on ${site}` : ""} by ${who(a)}`, excerpt: `${a.text?.trim() ?? ""}${quoted}`.trim(), read };
   }
-  if (a.kind === "page") return { ...(str(a.title) ? { title: a.title!.trim() } : {}), excerpt: a.markdown ?? "" };
-  if (a.kind === "account") return { title: accountTitle(a), excerpt: str(a.bio)?.trim() ?? "" };
-  return { excerpt: a.text ?? "" };
+  if (a.kind === "page") return { ...(str(a.title) ? { title: a.title!.trim() } : {}), excerpt: a.markdown ?? "", read };
+  if (a.kind === "account") return { title: accountTitle(a), excerpt: str(a.bio)?.trim() ?? "", read };
+  return { excerpt: (a as { text?: string }).text ?? "", read };
 }
 
 /** How a chat is named in lookout (`chat_label`): never her own words for it. The chat's id goes in `chat`. */
@@ -298,11 +332,15 @@ export function contactBody(c: Contact, x: { chat: Chat; ownerId: number | null;
   return { ...read, url: c.url, ...(canonical ? { canonical_url: canonical } : {}), ...rest, ...(cut ? { excerpt: cut } : {}), via: "read" };
 }
 
-/** What a contact is a read of, for one contact per turn and thing: the video, else the post, else the page. */
+/**
+ * What a contact is a read of, for one contact per turn and thing: the video (a probe's, or a video site's read's
+ * probe), else the post (a read's, porchkit's `<platform>:<id>`; never a video site's), else the page.
+ */
 export function identity(b: ContactBody): string {
-  const v = b.video;
+  const v = b.video ?? (b.read ? readVideo(b.read) : null);
   if (v && typeof v.extractor === "string" && typeof v.video_id === "string") return `video:${v.extractor.toLowerCase()}:${v.video_id}`;
-  if (b.post && typeof b.post.id === "string") return `post:${b.post.id}`;
+  const post = b.post ?? (b.read?.kind === "post" && !readVideoSite(b.read) ? b.read : undefined);
+  if (post && typeof post.id === "string" && post.id.includes(":")) return `post:${post.id}`;
   return `url:${urlKey(b.canonical_url ?? b.url)}`;
 }
 
@@ -310,10 +348,16 @@ const bytes = (s: string | undefined) => (s ? enc.encode(s).length : 0);
 
 /**
  * Two reports of one thing in one turn as one contact: the first's `at`, `via` and url; what it lacked; the longer
- * excerpt; the first `shared_by` / `prompted_by` there is; owner scope when either is (he said it is private).
+ * excerpt; the first `shared_by` / `prompted_by` there is; owner scope when either is (he said it is private). A
+ * `read` in either goes alone, without the other's `video` (or an older row's `post`): lookout takes one of them, and
+ * the read carries the probe in its media and says more (the post, its author).
  */
 export function merged(first: ContactBody, next: ContactBody): ContactBody {
   const out: ContactBody = { ...next, ...first };
+  if (out.read) {
+    delete out.post;
+    delete out.video;
+  }
   if (bytes(next.excerpt) > bytes(first.excerpt)) out.excerpt = next.excerpt;
   if (first.initiated_by_owner || next.initiated_by_owner) out.initiated_by_owner = true;
   // He said it is private in either report's turn so far: it is.
