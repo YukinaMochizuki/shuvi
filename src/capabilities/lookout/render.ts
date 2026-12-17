@@ -4,12 +4,17 @@ import { formatTime } from "../../agent/render.ts";
  * lookout's answers as the model reads them: compact text, never its JSON. Every node is named by its id (what
  * lookout_read, `id` and `linked.to` take), its kind, its time and a snippet of its title, name or text; a read adds
  * its links grouped by rel, its provenance and why it is as close to the owner as it is (the tier's path).
+ *
+ * A node lookout merged (its docs/merge.md) holds several keys, and an old id reads as the node it was merged
+ * into: a line names the other keys, and a read says which id it was merged from and what was merged into it.
  */
 
 export interface NodeOut {
   id: string;
   kind: string;
   ext_key?: string | null;
+  /** Every key the node holds, its own (ext_key) first: several once nodes were merged into it. */
+  keys?: string[] | null;
   scope: string;
   attrs?: Record<string, unknown> | null;
   first_seen: string;
@@ -62,6 +67,10 @@ export interface ReadAnswer {
   provenance?: { writer: string; scope: string; first_at: string; last_at: string }[];
   tier_path?: { rel: string; dir: string; node: NodeRef }[];
   changes?: { field: string; before: unknown; after: unknown; by: string; at: string }[];
+  /** The id asked for, when it was merged into this node. */
+  redirected_from?: string | null;
+  /** The nodes merged into this one. */
+  merged?: { id: string; kind: string; keys?: string[] | null; at: string; by: string; merge: string }[] | null;
 }
 
 export interface TimelineAnswer {
@@ -104,11 +113,17 @@ function nodeTime(n: NodeOut, tz: string): string {
   return `seen ${n.first_seen.slice(0, 4)} ${when(n.first_seen, tz)}`;
 }
 
-/** A node as one line: id, kind, time, label, key, tier. */
+/** The keys a node holds besides its own (ext_key): those merges brought. */
+export function otherKeys(n: NodeOut): string[] {
+  return (n.keys ?? []).filter((k) => k !== n.ext_key);
+}
+
+/** A node as one line: id, kind, time, label, key (and the others merges brought), tier. */
 export function nodeLine(n: NodeOut, tz: string): string {
   const label = labelOf(n.attrs);
   const parts = [n.id, n.kind, nodeTime(n, tz)];
-  const tail = [n.ext_key ? `key ${n.ext_key}` : undefined, n.tier ? `tier ${n.tier}` : undefined, n.status && n.status !== "happened" ? n.status : undefined].filter(Boolean).join(", ");
+  const others = otherKeys(n);
+  const tail = [n.ext_key ? `key ${n.ext_key}` : undefined, others.length ? `also ${others.join(", ")}` : undefined, n.tier ? `tier ${n.tier}` : undefined, n.status && n.status !== "happened" ? n.status : undefined].filter(Boolean).join(", ");
   return `- ${parts.join(" · ")}${label ? ` · ${JSON.stringify(label)}` : ""}${tail ? ` (${tail})` : ""}`;
 }
 
@@ -166,6 +181,10 @@ function attrText(v: unknown): string {
 export function renderRead(a: ReadAnswer, tz: string): string {
   const n = a.node;
   const out = [`${n.kind} ${n.id}${n.ext_key ? ` (key ${n.ext_key})` : ""}, ${n.scope} scope${n.tier ? `, tier ${n.tier}` : ""}`];
+  if (a.redirected_from) out.push(`Merged from ${a.redirected_from}: that id was merged into this node and now reads as it.`);
+  const others = otherKeys(n);
+  if (others.length) out.push(`Also keyed: ${others.join(", ")}`);
+  if (a.merged?.length) out.push(`Merged into it: ${a.merged.map((m) => `${m.id} ${m.kind}${m.keys?.length ? ` (${m.keys.join(", ")})` : ""}, ${m.at.slice(0, 10)} by ${m.by}`).join("; ")}`);
   const times = [n.occurred_at ? `occurred ${n.occurred_at}` : undefined, n.expected_at ? `expected ${n.expected_at}` : undefined, `first seen ${n.first_seen}`, n.status ? `status ${n.status}` : undefined].filter(Boolean);
   out.push(times.join(" · "));
   const attrs = Object.entries(n.attrs ?? {});
