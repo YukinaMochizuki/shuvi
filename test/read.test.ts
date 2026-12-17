@@ -16,7 +16,7 @@ import { recordBatch } from "../src/server/poller.ts";
 import type { Db } from "../src/store/db.ts";
 import { claimTurn } from "../src/store/turns.ts";
 import { FakeHangar } from "./fake-hangar.ts";
-import { FakePorchkit, LONG_HTML, LONG_MARKDOWN, LONG_PAGE, RAW_JSON, REDDIT_POST, SHELL_PAGE, SHORT_PAGE, TIKTOK_BARE, TIKTOK_PROFILE, TINY_JPEG, X_POST } from "./fake-porchkit.ts";
+import { FakePorchkit, LONG_HTML, LONG_MARKDOWN, LONG_PAGE, RAW_JSON, REDDIT_POST, SHELL_PAGE, SHELL_TEXT_PAGE, SHORT_PAGE, TIKTOK_BARE, TIKTOK_PROFILE, TINY_JPEG, X_POST } from "./fake-porchkit.ts";
 import { dmUpdate, memDb, OWNER, ownerChatId, ownerSays, ScriptedAdapter, type Step } from "./helpers.ts";
 
 const fakes: { stop(): void }[] = [];
@@ -317,6 +317,17 @@ describe("porchkit's errors, as the model reads them", () => {
     expect(a.toolResults[0]!.result.isError).toBe(true);
     expect(text(a.toolResults[0]!.result)).toStartWith(READ_UNAVAILABLE_ANON); // the DM has her browser
     expect(a.toolResults[1]!.result.isError).toBe(true);
+  });
+
+  test("a page whose text is only a JavaScript shell is an error in read_link, never a page (agent-runtime's guard)", async () => {
+    const p = porch();
+    const db = memDb();
+    ownerSays(db, "read this");
+    const a = await dmTurn(db, p.env({ SHUVI_WEB: "off" }), [{ tool: "read_link", args: { url: SHELL_TEXT_PAGE } }, { tool: "pass" }]);
+    const r = a.toolResults[0]!.result;
+    expect(r.isError).toBe(true);
+    expect(text(r)).toBe(`${READ_SHELL} ${READ_BROWSER_HINT}`); // the DM has her browser
+    expect(text(r)).not.toContain("Please wait");
   });
 });
 
