@@ -7,6 +7,7 @@ import { describeLookout, Lookout, LookoutError, type LookoutConfig } from "./cl
 import { drainContacts, keepContact } from "./contacts.ts";
 import { scopeFor, turnSaysPrivate } from "./private.ts";
 import { noticeRoute } from "./expert-login.ts";
+import { expertJobKind, expertTool, wakeRoute } from "./expert.ts";
 import { inboundTokenVar } from "../jobs/inbound.ts";
 import { renderAggregate, renderDescribe, renderFind, renderRead, renderTimeline, type AggregateAnswer, type DescribeAnswer, type FindAnswer, type ReadAnswer, type TimelineAnswer } from "./render.ts";
 
@@ -48,12 +49,18 @@ import { renderAggregate, renderDescribe, renderFind, renderRead, renderTimeline
  *             `lookout_answer` writes his answer to a question it asked him (POST /v1/questions/<id>/answer). Both
  *             send `scope`: shared, owner only when he said it is private in the turn (private.ts), and answer with
  *             the request's id, state and the expert's reason in every chat, but for one he said is private outside
- *             his DM (then only "filed", "already filed" or "declined before"). Its
- *             questions reach his DM as ONE message per expert run (its daily run, or the run a request started)
- *             through the inbound source `lookout` (home/inbound.yaml: `lookout: {chat: dm}`; its token
- *             SHUVI_INBOUND_LOOKOUT_TOKEN), which names each question's id. Both write in
+ *             his DM (then only "filed", "already filed" or "declined before"). Both write in
  *             lookout's owner context, whatever the chat: they are his word, and the owner context may write
  *             either scope.
+ *             `lookout_expert` (ownerOnly too, owner context) talks with the expert for him: it opens a conversation
+ *             or continues a session, returns at once, and the expert's reply comes back to the asking chat as a
+ *             job event; the expert's wake (`/lookout/expert-wake`) makes the poll immediate (expert.ts).
+ *             The expert reaches his DM through the inbound source `lookout` (home/inbound.yaml: `lookout: {chat:
+ *             dm}`; its token SHUVI_INBOUND_LOOKOUT_TOKEN): the questions of its runs in ONE message a day, each with
+ *             its question id and session id; and, while he is away from lookout's web page, a turn's reply in a
+ *             conversation he opened, with the session id and that turn's questions. The section tells her to pass
+ *             that session id to lookout_expert when he replies to such a message, and to answer a question with
+ *             lookout_answer (lookout routes the answer to the session that asked).
  *   its login the expert runs on its own Claude login; when it ends, the expert's notice comes in on the hook route
  *             `/lookout/expert-login` (with the same inbound token) and the control bot's login card renews it
  *             (expert-login.ts, control/login-cards.ts): the code never reaches her or a chat.
@@ -67,6 +74,11 @@ import { renderAggregate, renderDescribe, renderFind, renderRead, renderTimeline
  *                         notice is checked against. Unset: no notice route, and no expert login card.
  *   SHUVI_LOOKOUT_LOGIN_TOKEN  the control bot's own token at lookout (its `login` role): it renews the expert's login
  *                         and calls nothing else; the tools never hold it. Unset: no expert login card.
+ *   SHUVI_LOOKOUT_UI_URL  lookout's web UI, e.g. https://lookout.example.ts.net: the expert's reply links its session's
+ *                         page there. Unset: no link
+ *   SHUVI_LOOKOUT_EXPERT_POLL_SEC      how often a message to the expert is polled for its reply (default 20)
+ *   SHUVI_LOOKOUT_EXPERT_DEADLINE_MIN  how long the reply may take before the job expires (default 60)
+ *   The expert's wake (`/lookout/expert-wake`) is served with SHUVI_INBOUND_LOOKOUT_TOKEN, as the login notice.
  */
 
 export const DEFAULT_LIMIT = 30;
@@ -75,13 +87,29 @@ export const MAX_LIMIT = 200;
 export const DRAIN_EVERY_MS = 10_000;
 export const RETRY_MS = 60_000;
 
+function positive(v: string | undefined, fallback: number): number {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
 export function lookoutConfig(env: Record<string, string | undefined>): LookoutConfig | null {
   const url = env.SHUVI_LOOKOUT_URL?.trim();
   const token = env.SHUVI_LOOKOUT_TOKEN?.trim();
   if (!url || !token) return null;
   const noticeToken = env[inboundTokenVar("lookout")]?.trim() || null;
   const loginToken = env.SHUVI_LOOKOUT_LOGIN_TOKEN?.trim() || null;
-  return { url: url.replace(/\/+$/, ""), token, ownerId: ownerIdFrom(env), timeoutMs: 30_000, noticeToken, loginToken };
+  const uiUrl = env.SHUVI_LOOKOUT_UI_URL?.trim().replace(/\/+$/, "") || null;
+  return {
+    url: url.replace(/\/+$/, ""),
+    token,
+    ownerId: ownerIdFrom(env),
+    timeoutMs: 30_000,
+    noticeToken,
+    loginToken,
+    expertPollEveryMs: positive(env.SHUVI_LOOKOUT_EXPERT_POLL_SEC, 20) * 1000,
+    expertDeadlineMs: positive(env.SHUVI_LOOKOUT_EXPERT_DEADLINE_MIN, 60) * 60_000,
+    uiUrl,
+  };
 }
 
 /**
@@ -168,7 +196,9 @@ ${
       : "Here you see what lookout holds as shared: almost everything (what was read in any chat, his DM included), but what the owner said is private. That is not shown here, so never say whether it exists."
 } Links you read are recorded by the framework; you never write to lookout.
 
-lookout's cataloguing expert decides what becomes a person, a topic, a followed source. When the owner asks for something to be catalogued or followed, file it with \`lookout_request\`: the expert starts on it right away and usually decides within minutes (after the run under way, if one is; when its own login has ended, at its next run after the owner renews that login), and the tool's answer says which. The expert's questions to him (about a request, right after it looks at it; others with its daily run) arrive as one message from lookout with each question's id; put them to him, and write each answer he gives with \`lookout_answer\`, in his own words. Both are only for the owner's own word.`;
+lookout's cataloguing expert decides what becomes a person, a topic, a followed source. When the owner asks for something to be catalogued or followed, file it with \`lookout_request\`: the expert starts on it right away and usually decides within minutes (after the run under way, if one is; when its own login has ended, at its next run after the owner renews that login), and the tool's answer says which. The expert's questions to him from its runs arrive as one message from lookout a day, each with its question id and session id; put them to him, and write each answer he gives with \`lookout_answer\`, in his own words (lookout takes it to the session that asked).
+
+When the owner wants to talk with the expert himself (ask it something, tell it something, discuss a judgment), use \`lookout_expert\`: without a session it opens a new conversation; it returns at once, and the expert's reply arrives later in this chat as a job event, so tell him briefly that you sent it and end your turn. While he is away from lookout's web page, the expert's reply in a conversation he opened comes to him as a message from lookout naming its session (and that turn's questions, each with its id). When he replies to such a message, or to a reply that came back here, pass that session id as \`session\` so it continues the same conversation; when he answers one of its questions, use \`lookout_answer\` with the question's id as before. All three are only for the owner's own word.`;
 }
 
 function tools(ctx: TurnContext, cfg: LookoutConfig): ToolDef[] {
@@ -290,7 +320,7 @@ function tools(ctx: TurnContext, cfg: LookoutConfig): ToolDef[] {
 
   const answer: ToolDef<{ question: string; answer: string }> = {
     name: "lookout_answer",
-    description: "Write the owner's answer to a question lookout's expert asked him (its id is in the expert's message). His own words, only what he said; it acts on it at its next run.",
+    description: "Write the owner's answer to a question lookout's expert asked him (its id is in the expert's message). His own words, only what he said. The expert takes it up at once in the session that asked; its reply comes to his DM when he is not on lookout's web page.",
     inputSchema: {
       question: z.string().min(1).describe("The question's id, from the expert's message"),
       answer: z.string().min(1).describe("The owner's answer, in his words"),
@@ -300,13 +330,13 @@ function tools(ctx: TurnContext, cfg: LookoutConfig): ToolDef[] {
       return write<{ id: string }>(
         `/v1/questions/${encodeURIComponent(a.question)}/answer`,
         { answer: a.answer, scope: scopeFor(priv) },
-        () => "Written; the expert acts on it at its next run.",
+        () => "Written; the expert takes it up now in the session that asked. Its reply comes to the owner's DM from lookout when he is not on lookout's web page.",
         (detail) => (shows(priv) ? `lookout refused the answer: ${detail}.` : "lookout refused the answer: that question no longer takes one."),
       );
     },
   };
 
-  return [describe, find, aggregate, read, timeline, request, answer] as ToolDef[];
+  return [describe, find, aggregate, read, timeline, request, answer, expertTool(ctx, cfg, client)] as ToolDef[];
 }
 
 /**
@@ -330,8 +360,8 @@ export function whenExpertLooks(run: string | undefined): string {
   }
 }
 
-/** The tools that act for the owner: they write his requests and answers. */
-export const LOOKOUT_OWNER_TOOLS = ["lookout_request", "lookout_answer"] as const;
+/** The tools that act for the owner: they write his requests and answers, and his messages to the expert. */
+export const LOOKOUT_OWNER_TOOLS = ["lookout_request", "lookout_answer", "lookout_expert"] as const;
 
 export const lookout = defineCapability<LookoutConfig>({
   id: "lookout",
@@ -343,8 +373,10 @@ export const lookout = defineCapability<LookoutConfig>({
   ownerOnlyNote: {
     lookout_request: "Only the owner files requests with lookout's expert; someone else's wish is not his.",
     lookout_answer: "Only the owner answers the expert's questions.",
+    lookout_expert: "Only the owner talks with lookout's expert through her.",
   },
-  hookRoutes: (cfg) => (cfg.noticeToken ? [noticeRoute(cfg.noticeToken)] : []),
+  jobKinds: (cfg) => [expertJobKind(cfg, lookoutOf(cfg))],
+  hookRoutes: (cfg) => (cfg.noticeToken ? [noticeRoute(cfg.noticeToken), wakeRoute(cfg.noticeToken)] : []),
   section: (ctx, cfg) => section(isOwnerDm(ctx.chat, cfg.ownerId) ? "dm" : ctx.chat.kind === "group" ? "group" : "other"),
   contact(c, ctx, cfg) {
     keepContact(ctx.db, cfg.ownerId, c, ctx);

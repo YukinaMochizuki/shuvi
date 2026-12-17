@@ -201,6 +201,15 @@ and title only, shared the same way. A prewarm nobody used is not recorded. Cont
 `shuvi.db` until lookout has them, each retried on its own, so a lookout that is down never fails a tool or a turn. The token (owner-flagged, of lookout's
 `contact` role) is redacted from turn transcripts.
 
+On the owner's word she also talks with lookout's cataloguing expert (`src/capabilities/lookout/expert.ts`):
+`lookout_expert` opens a conversation with it, or continues a session by its id, and returns at once; the
+expert's reply comes back to the asking chat as a job event (a `lookout-expert` poll job, every
+`SHUVI_LOOKOUT_EXPERT_POLL_SEC`, default 20, for up to `SHUVI_LOOKOUT_EXPERT_DEADLINE_MIN`, default 60). The
+expert wakes the job when its turn ends (`POST /lookout/expert-wake` on the hooks, with
+`SHUVI_INBOUND_LOOKOUT_TOKEN`), so the reply is read at once. With `SHUVI_LOOKOUT_UI_URL` set, the reply links
+the session's page in lookout's web UI. The expert's own messages (its questions, once a day; a reply while the
+owner is away from lookout's web page) come in through the inbound source `lookout` and name their session.
+
 ## Each chat's computer
 
 With `SHUVI_HANGAR_API`, `SHUVI_HANGAR_PROJECT`, `SHUVI_HANGAR_TOKEN` (a Hangar service token, `hgr_…`,
