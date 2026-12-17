@@ -4,7 +4,10 @@
  * so a test can tell a retry from a second contact; a field lookout's contact does not take is 400, as lookout's
  * decoder refuses unknown fields (`CONTACT_FIELDS`; inside `read`, porchkit's answer, it reads leniently), as is a
  * contact carrying more than one of `post`, `video` and `read`, a browser visit carrying any of them, and a body over
- * lookout's limit (`CONTACT_MAX_BYTES`). Every call is recorded with its context header and body.
+ * lookout's limit (`CONTACT_MAX_BYTES`). `POST /v1/nodes/{id}/cellar-link` signs a link to a kept video's cellar copy
+ * (`kept`) as lookout does for the contact role: in the call's context, an owner-scope one only in the owner context
+ * (404 otherwise), the link naming the asset and the context (`keptLink`). Every call is recorded with its context
+ * header and body.
  */
 
 /** The fields of lookout's `POST /v1/contacts` (its store.ContactInput). */
@@ -30,6 +33,11 @@ export interface LookoutCall {
 export const ME = "00000000-0000-4000-8000-000000000001";
 export const VIDEO_ID = "00000000-0000-4000-8000-0000000000a1";
 export const CHANNEL_ID = "00000000-0000-4000-8000-0000000000c1";
+/** Saved nodes cellar keeps a video of: one owner-scope, one shared (`FakeLookout.kept`). */
+export const KEPT_OWNER = "00000000-0000-4000-8000-0000000000b1";
+export const KEPT_SHARED = "00000000-0000-4000-8000-0000000000b2";
+/** The link the fake signs for a kept video in a context, as lookout answers it (cellar's base, `/s/<token>/`). */
+export const keptLink = (id: string, context: "owner" | "shared") => `https://cellar.example.ts.net/s/fake-${id}-${context}/`;
 
 const video = { id: VIDEO_ID, kind: "video", ext_key: "youtube:video:a1", scope: "owner", attrs: { title: "Alpha short", duration: 30 }, first_seen: "2026-12-01T00:00:00Z", occurred_at: "2026-12-14T09:00:00Z", status: "happened", tier: "indirect" };
 
@@ -51,6 +59,11 @@ export class FakeLookout {
   readonly messages = new Map<string, { id: string; session: string; by: string; text: string; state: string; reply: string | null; error: string | null }>();
   /** What a message's answer says of the expert's turn (`expert_turn`). */
   expertTurn = "started";
+  /** The saved nodes whose kept video cellar signs a link to, with their scope. */
+  readonly kept = new Map<string, "owner" | "shared">([
+    [KEPT_OWNER, "owner"],
+    [KEPT_SHARED, "shared"],
+  ]);
   private readonly failures: { status: number; error: string }[] = [];
   private readonly server: ReturnType<typeof Bun.serve>;
 
@@ -138,6 +151,13 @@ export class FakeLookout {
         ],
         changes: [],
       });
+    }
+    const link = req.method === "POST" ? u.pathname.match(/^\/v1\/nodes\/([^/]+)\/cellar-link$/) : null;
+    if (link) {
+      // As lookout: read in the call's context (an owner-scope node is not there in the shared one), signed in it.
+      const scope = this.kept.get(decodeURIComponent(link[1]!));
+      if (!scope || (scope === "owner" && !owner)) return Response.json({ error: "not found" }, { status: 404 });
+      return Response.json({ url: keptLink(decodeURIComponent(link[1]!), owner ? "owner" : "shared"), expires_at: new Date(Date.now() + 1_800_000).toISOString() });
     }
     if (route === "POST /v1/contacts") {
       const b = body!;

@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { err, ok, type ToolContent, type ToolDef, type ToolResult } from "agent-runtime";
-import { linkSchema, porchkitTools, songResult as sharedSongResult, type CallSource } from "agent-runtime/tools/porchkit";
+import { linkSchema, porchkitTools, songResult as sharedSongResult, type CallSource, type SignedLink } from "agent-runtime/tools/porchkit";
 import { describe, describeSong, describeSongPreview, Porchkit, porchkitConfig, SHUVI_WORDING, SONG_UPLOAD_MAX_BYTES, type PorchkitConfig, type SongAnswer, type SongPreview } from "../../porchkit/client.ts";
 import { dataDirFrom } from "../../env.ts";
 import type { Db } from "../../store/db.ts";
@@ -13,8 +13,10 @@ import { ComputerError } from "../computer/computer.ts";
 import { computerConfig, type ComputerConfig } from "../computer/config.ts";
 import { readFromComputer, safeName } from "../computer/files.ts";
 import { computersFor, localSheet, SHEET_DESCRIPTION, SHEET_FILE_NOTE } from "../computer/index.ts";
-import { sheetActsForOwner, type SheetArgs } from "../computer/media.ts";
+import { savedOnly, sheetActsForOwner, type SheetArgs } from "../computer/media.ts";
 import { actingFor, authorisation } from "../../agent/acting.ts";
+import type { LookoutConfig } from "../lookout/client.ts";
+import { keptVideoLink, lookoutConfig } from "../lookout/index.ts";
 import { defineCapability, policyDelegates, policyEnables, reportContact, type Contact } from "../types.ts";
 import { AUTOREAD_HOLD_MS, AUTOREAD_READ_MS, autoread, autoreadHolds, autoreadParts, notesWithout, WHY_NOT, type Autoread, type AutoreadConfig } from "./autoread.ts";
 import { FETCH_JOB_KIND, fetchJobKind, startFetch } from "./fetch.ts";
@@ -35,6 +37,13 @@ import { readTools, SAVE_NOTE } from "./read.ts";
  * resolves to it instead and keeps the tool's own path: agent-runtime's `UrlSource`, `signedLink`). Everything else
  * here is shuvi's: save_link, video_fetch, song_preview, the prewarm, auto-read, who may ask (ownerOnly), the prompt
  * sections.
+ *
+ * A KEPT VIDEO (one lookout keeps a copy of in cellar) is looked at from that copy: where lookout's read tools are
+ * offered (lookout configured and the chat's policy enabling it), the four video tools take `saved` (a lookout saved
+ * node id, found with those tools) instead of `url`, agent-runtime's `signedLink`: lookout signs a short-lived link to
+ * the kept copy in the context the turn reads in (lookout/index.ts `keptVideoLink`, the read tools' `contextOf`), so a
+ * group's turn without the owner gets no link to an owner-scope copy, and porchkit reads through that link alone.
+ * Such a look is no contact (the link is not a link anyone brought): `onAnswer` reports none.
  *
  * WHY READING IS HERE (and not a capability of its own): reading a link and looking at a video are one
  * service, one token and one prewarm. The prewarm reads every link through `/read` (which probes a video
@@ -133,6 +142,8 @@ export interface MediaConfig {
   dataDir: string;
   /** How long video_song waits for the server to fetch a sent file (SHUVI_MEDIA_ATTACH_WAIT_SEC). */
   attachWaitMs: number;
+  /** lookout's configuration, when it is on: the video tools' `saved` (a kept video, looked at from cellar's copy). */
+  lookout: LookoutConfig | null;
 }
 
 /** What a refusal of video_fetch adds (the boundary's, agent/turn.ts): why only the owner, and what instead. */
@@ -144,19 +155,25 @@ export const SONG_FILE_NOTE =
   "A file on the computer is the owner's to have listened to. With the video's link (url), or a file someone sent in this chat (message), video_song works for anyone; otherwise tell them only the owner can have that file's song recognised.";
 
 /**
- * video_song acts for the owner unless the call is a link alone (`url`) or a sent file alone (`message`): a `path` (a
- * file on his computer), or anything unclear, is his.
+ * video_song acts for the owner unless the call is a link alone (`url`), a sent file alone (`message`) or a kept video
+ * alone (`saved`): a `path` (a file on his computer), or anything unclear, is his.
  */
 export const songActsForOwner = (a: Record<string, unknown>): boolean => {
   // Fail closed, as `sheetActsForOwner`: anyone's only when the call is clearly a link alone or a message alone.
   const urlOnly = typeof a.url === "string" && a.message === undefined && a.path === undefined;
   const messageOnly = typeof a.message === "number" && a.url === undefined && a.path === undefined;
-  return !(urlOnly || messageOnly);
+  return !(urlOnly || messageOnly || savedOnly(a));
 };
 
 /** The sentence the video section adds about songs; `computer`: a file there too. */
 export const songSentence = (computer: boolean) =>
   `A short video's song comes with read_link; \`video_song\` recognises the song a video's link, a file sent here (a voice message, audio, a video)${computer ? " or a file on your computer" : ""} plays.`;
+
+/** The sentence the video section adds where lookout is configured: a kept video is looked at from its copy. */
+export const KEPT_SENTENCE = "A video lookout keeps is looked at by its saved node id (`saved`, found with lookout's read tools) rather than its site URL.";
+
+/** The `saved` argument's description on every video tool. */
+export const SAVED_DESCRIBE = "Or: the lookout saved node id of a kept video, looked at from the kept copy";
 
 /** The sentence the video section adds about previews. */
 export const PREVIEW_SENTENCE = "A song line ends with its track key: `song_preview` with it sends the song's 30-second preview here, to be played in the chat.";
@@ -187,17 +204,17 @@ ${browser ? READ_ANON_BROWSER_SENTENCE : READ_ANON_SENTENCE}`;
 
 /**
  * The capability's prompt section; `computer`: the chat has a computer (video_fetch, save_link, sheets of files);
- * `browser`: the chat's policy enables her browser.
+ * `browser`: the chat's policy enables her browser; `kept`: lookout is configured (the video tools' `saved`).
  */
-export function mediaSection(computer: boolean, delegated = false, autoread = false, browser = false): string {
-  return `${readSection(computer, computer && delegated, autoread, browser)}\n\n${videoSection(computer, delegated)}`;
+export function mediaSection(computer: boolean, delegated = false, autoread = false, browser = false, kept = false): string {
+  return `${readSection(computer, computer && delegated, autoread, browser)}\n\n${videoSection(computer, delegated, kept)}`;
 }
 
-function videoSection(computer: boolean, delegated = false): string {
-  if (computer && delegated) return videoSectionDelegated();
+function videoSection(computer: boolean, delegated = false, kept = false): string {
+  if (computer && delegated) return videoSectionDelegated(kept);
   return `## Videos
 
-Anyone here may ask you to look at a video, and you can, from its link. \`video_probe\` says what it is (title, length, chapters, which subtitles exist); \`video_subs\` gives what is said, with times; \`video_sheet\` with the \`url\` shows you frames from it, tiled in order with each one's time under it. Start with video_probe. ${songSentence(computer)} ${PREVIEW_SENTENCE}
+Anyone here may ask you to look at a video, and you can, from its link. \`video_probe\` says what it is (title, length, chapters, which subtitles exist); \`video_subs\` gives what is said, with times; \`video_sheet\` with the \`url\` shows you frames from it, tiled in order with each one's time under it. Start with video_probe.${kept ? ` ${KEPT_SENTENCE}` : ""} ${songSentence(computer)} ${PREVIEW_SENTENCE}
 
 Looking never needs a download: what a sheet needs is fetched by itself. ${
     computer
@@ -209,8 +226,8 @@ Videos come through the owner's home connection, which has a request budget for 
 }
 
 /** The section in a group whose operators may ask for video_fetch too (policy `delegate: [media]`). */
-function videoSectionDelegated(): string {
-  return videoSection(true)
+function videoSectionDelegated(kept: boolean): string {
+  return videoSection(true, false, kept)
     .replace("and only the owner can ask for it. ", "and here the owner or this group's operators can ask for it. ")
     .replace(
       "When someone else asks you to download a video, tell them plainly you can't do that for them without the owner's say-so, and offer to look at it and tell them what's in it instead.",
@@ -249,6 +266,7 @@ export function mediaConfig(env: Record<string, string | undefined>): MediaConfi
     autoread,
     dataDir: dataDirFrom(env),
     attachWaitMs: positive(env.SHUVI_MEDIA_ATTACH_WAIT_SEC, 30) * 1000,
+    lookout: lookoutConfig(env),
   };
 }
 
@@ -455,6 +473,18 @@ export const media = defineCapability<MediaConfig>({
         }
       : noComputer("a video's link (url) or a message's #number");
 
+    // A kept video, by its lookout saved node id: lookout signs a link to cellar's copy in the turn's context. Offered
+    // where lookout's read tools are (its id is found with them): lookout configured, and the chat's policy enabling it.
+    const lookoutCfg = cfg.lookout && policyEnables(chatPolicy, "lookout") ? cfg.lookout : null;
+    const signedLink: SignedLink | undefined = lookoutCfg
+      ? { argument: "saved", describe: SAVED_DESCRIBE, sign: (id, c) => keptVideoLink(lookoutCfg, ctx, c.tool, id) }
+      : undefined;
+    /** The arguments a one-of refusal names: "a, b or c"; a kept video's `saved` last, where it is offered. */
+    const oneOf = (...args: string[]) => {
+      const all = [...args, ...(signedLink ? ["saved (a kept video's id)"] : [])];
+      return all.length === 1 ? all[0]! : `${all.slice(0, -1).join(", ")} or ${all.at(-1)}`;
+    };
+
     // agent-runtime's video tools (`agent-runtime/tools/porchkit`), with shuvi's wording, the prewarm's join for
     // video_probe, its contacts, and its own sources for video_sheet and video_song.
     const [probe, subs, sheet, song] = porchkitTools({
@@ -463,7 +493,9 @@ export const media = defineCapability<MediaConfig>({
       wording: SHUVI_WORDING,
       sheetWaitMs: cfg.sheetWaitMs,
       join: { probe: async (url) => (await joinedProbe(db, porch, chat.id, turnId, url, { waitMs: cfg.joinWaitMs })).probe },
-      onAnswer: (c) => report({ via: c.via, url: c.url, answer: c.answer as unknown as Record<string, unknown> }),
+      // A kept video's look (`saved`) is no contact: its URL is a signed link to the kept copy, not one anyone brought.
+      onAnswer: (c) => void (c.source ? undefined : report({ via: c.via, url: c.url, answer: c.answer as unknown as Record<string, unknown> })),
+      ...(signedLink ? { signedLink } : {}),
       video: {
         video_sheet: {
           description:
@@ -473,7 +505,7 @@ export const media = defineCapability<MediaConfig>({
               ? ', or the `path` of a file on your computer (only for the owner; in the background by default, the sheets coming back with the job\'s result; background: false waits). '
               : ". ") +
             'For a link, `source` picks where frames come from: "storyboard" (the site\'s low-resolution previews: seconds, no download), "file" (the downloaded video: sharp), or "auto" (the default).',
-          oneOf: computer ? "Give one of url (a link) or path (a file on your computer)." : "Give the video's url.",
+          oneOf: computer || signedLink ? `Give one of ${oneOf("url (a link)", ...(computer ? ["path (a file on your computer)"] : []))}.` : "Give the video's url.",
           sources: [sheetPath],
         },
         video_song: {
@@ -482,7 +514,7 @@ export const media = defineCapability<MediaConfig>({
             `Give exactly one: \`url\`, a video's link (anyone may ask); \`message\`, the #number of a message carrying a voice message, audio, a video, a video note or a file (up to ${SENT_FILE_LIMIT})` +
             (computer ? `; or \`path\`, a file on your computer (up to ${SONG_FILE_LIMIT}; only for the owner)` : "") +
             ". `at`: where in it to listen (default: the middle).",
-          oneOf: computer ? "Give exactly one of url (a video's link), message (a #number) or path (a file on your computer)." : "Give exactly one of url (a video's link) or message (a #number).",
+          oneOf: `Give exactly one of ${oneOf("url (a video's link)", "message (a #number)", ...(computer ? ["path (a file on your computer)"] : []))}.`,
           sources: [songMessage, songPath],
         },
       },
@@ -527,7 +559,7 @@ export const media = defineCapability<MediaConfig>({
     return [{ serverName: "shuvi", tools: [...reading, probe, subs, sheet, ...(computer ? [fetchTool] : []), song, preview] as ToolDef[] }];
   },
   section: (ctx, cfg) =>
-    mediaSection(!!cfg.computer && policyEnables(ctx.chatPolicy, "computer"), policyDelegates(ctx.chatPolicy, "media"), !!cfg.autoread, policyEnables(ctx.chatPolicy, "browser")),
+    mediaSection(!!cfg.computer && policyEnables(ctx.chatPolicy, "computer"), policyDelegates(ctx.chatPolicy, "media"), !!cfg.autoread, policyEnables(ctx.chatPolicy, "browser"), !!cfg.lookout && policyEnables(ctx.chatPolicy, "lookout")),
   jobKinds: (cfg) => [fetchJobKind(porchkitOf(cfg), cfg.computer)],
   inbound(event, { db, chatPolicy, wake }, cfg) {
     void startPrewarms(db, porchkitOf(cfg), event, chatPolicy, Date.now(), wake);

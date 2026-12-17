@@ -35,10 +35,17 @@ const HEREDOC = "SHUVI_VIDEO_SHEET_EOF";
 if (SHEET_SCRIPT.includes(HEREDOC)) throw new Error(`video-sheet.sh must not contain ${HEREDOC}`);
 
 /**
- * Does this video_sheet call act for the owner? On a file of the computer, yes (`ownerOnlyWhen`, for this
- * capability's video_sheet and media's alike); on a link alone (media's `url`), no: anyone may look at a link.
+ * A kept video alone (media's `saved`, a lookout saved node id; no `url`, `message` or `path`): anyone may look at it,
+ * as at a link; what the chat may see of it is lookout's to decide, in the turn's context (lookout's `keptVideoLink`).
  */
-export const sheetActsForOwner = (a: Record<string, unknown>): boolean => typeof a.url !== "string" || a.path !== undefined;
+export const savedOnly = (a: Record<string, unknown>): boolean => typeof a.saved === "string" && a.url === undefined && a.message === undefined && a.path === undefined;
+
+/**
+ * Does this video_sheet call act for the owner? On a file of the computer, yes (`ownerOnlyWhen`, for this
+ * capability's video_sheet and media's alike); on a link alone (media's `url`) or a kept video alone (media's
+ * `saved`), no: anyone may look at a link.
+ */
+export const sheetActsForOwner = (a: Record<string, unknown>): boolean => !savedOnly(a) && (typeof a.url !== "string" || a.path !== undefined);
 
 export type SheetPlan = { ok: true; options: string[]; title: string } | { ok: false; error: string };
 

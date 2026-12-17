@@ -73,6 +73,15 @@ export class Lookout {
     }
     return (text ? JSON.parse(text) : {}) as T;
   }
+
+  /**
+   * A short-lived link to the cellar copy a `saved` node keeps (`POST /v1/nodes/{id}/cellar-link`), signed in the
+   * context `owner` says: lookout reads the node and cellar signs in that context, so the shared context gets no link
+   * to an owner-scope asset (404). Throws LookoutError as `call`.
+   */
+  async cellarLink(saved: string, owner: boolean, signal?: AbortSignal): Promise<{ url: string; expires_at: string }> {
+    return this.call("POST", `/v1/nodes/${encodeURIComponent(saved)}/cellar-link`, {}, owner, signal);
+  }
 }
 
 /** An error as a sentence for the model. */

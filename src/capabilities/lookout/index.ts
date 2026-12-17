@@ -129,6 +129,23 @@ export function lookoutOf(cfg: LookoutConfig): Lookout {
   return c;
 }
 
+/**
+ * The short-lived link porchkit looks at a kept video through, for media's video tools' `saved` argument (a saved node
+ * id): lookout signs it (`cellarLink`) in the context the turn reads in, decided as for the read tools (`contextOf`,
+ * the boundary asked for `tool`), never by the model; so a group's turn without the owner gets no link to an
+ * owner-scope asset. Throws an Error whose message the model reads (agent-runtime's `signedLink`).
+ */
+export async function keptVideoLink(cfg: LookoutConfig, ctx: TurnContext, tool: string, saved: string): Promise<string> {
+  const owner = contextOf(ctx.chat, cfg.ownerId, ctx.chat.kind === "group" && ownerInTurn(ctx, tool)) === "owner";
+  try {
+    return (await lookoutOf(cfg).cellarLink(saved, owner)).url;
+  } catch (e) {
+    if (e instanceof LookoutError && e.status === 404) throw new Error("lookout keeps no copy by that saved node id that this chat may see");
+    if (e instanceof LookoutError && e.status === 503) throw new Error("lookout has no cellar to sign a link with");
+    throw new Error(describeLookout(e));
+  }
+}
+
 const ids = z.array(z.string().min(1)).min(1);
 const tier = z.enum(["owner", "direct", "indirect", "ambient"]);
 

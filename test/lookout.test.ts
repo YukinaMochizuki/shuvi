@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { z } from "zod";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,6 +13,8 @@ import { contextOf, lookout, lookoutConfig, lookoutOf } from "../src/capabilitie
 import { backoffMs, contactBody, drainContacts, keepContact, LOOK_BACK_MESSAGES, MAX_EXCERPT, MAX_ROWS, MAX_TRIES, linkedBy, linkKey, merged, ownerAsked, PAGE_KEY, queued, whoBrought, type ContactBody } from "../src/capabilities/lookout/contacts.ts";
 import { PRIVATE_CUES, saysPrivate } from "../src/capabilities/lookout/private.ts";
 import { readTools } from "../src/capabilities/media/read.ts";
+import { KEPT_SENTENCE, media, mediaSection, SAVED_DESCRIBE, songActsForOwner } from "../src/capabilities/media/index.ts";
+import { sheetActsForOwner } from "../src/capabilities/computer/media.ts";
 import { prewarmsOf } from "../src/capabilities/media/prewarm.ts";
 import { capabilityInbound, capabilityOwnerOnly, contactReporter, defineCapability, reportContact, type Contact, type EnabledCapability, type TurnContext } from "../src/capabilities/types.ts";
 import { expertNotice } from "../src/capabilities/lookout/expert-login.ts";
@@ -25,7 +28,7 @@ import { jobWatchPass } from "../src/capabilities/jobs/watch.ts";
 import { getJob, runningJobs } from "../src/store/jobs.ts";
 import type { JobDonePayload } from "../src/store/events.ts";
 import { FakeHangar } from "./fake-hangar.ts";
-import { FakeLookout, LOOKOUT_TOKEN, VIDEO_ID } from "./fake-lookout.ts";
+import { FakeLookout, KEPT_OWNER, KEPT_SHARED, keptLink, LOOKOUT_TOKEN, VIDEO_ID } from "./fake-lookout.ts";
 import { FakePorchkit, LONG_PAGE, REDDIT_POST, SHOP, SHOP_ITEM, SHORT_PAGE, TIKTOK_BARE, TIKTOK_PROFILE, X_POST } from "./fake-porchkit.ts";
 import { dmUpdate, groupUpdate, memDb, OWNER, ownerChatId, ownerSays, ScriptedAdapter, type Step } from "./helpers.ts";
 
@@ -1127,6 +1130,135 @@ describe("browser visits", () => {
     // The same page with another code is not a new address.
     expect(keepContact(db, OWNER, { via: "browser", url: "https://login.example.com/callback?code=OTHER", title: "Signed in", action: "click" }, ctx)).toBeNull();
     expect(JSON.stringify(rows(db))).not.toContain("SECRET123");
+  });
+});
+
+// ---- a kept video: media's video tools on cellar's copy, signed by lookout in the turn's context ------------
+
+describe("a kept video (media's `saved`)", () => {
+  const result = (a: ScriptedAdapter, i: number) => a.toolResults[i]!.result;
+  /** A group whose policy gives media and lookout's read tools. */
+  const WITH_LOOKOUT = policyOf(`
+chats:
+  dm:
+    tools: all
+  "${GROUP}":
+    title: Friends
+    trigger: [mention]
+    tools:
+      media: {}
+      lookout: {}
+`);
+
+  test("the owner's DM: its owner-scope copy is signed in the owner context and looked at through that link; no contact", async () => {
+    const p = porch();
+    const l = look();
+    p.videos.set(keptLink(KEPT_OWNER, "owner"), { title: "A kept clip", duration: 42 });
+    const env = ENV(p, l, { SHUVI_AUTOREAD: "off" });
+    const db = memDb();
+    inbound(db, env, dmUpdate(upd++, "what is in the clip I kept?"));
+    const a = await turnIn(db, dm(db), env, [{ tool: "video_probe", args: { saved: KEPT_OWNER } }, { tool: "pass" }]);
+    expect(l.of("/v1/nodes/").map((c) => `${c.method} ${c.path} ${c.context}`)).toEqual([`POST /v1/nodes/${KEPT_OWNER}/cellar-link owner`]);
+    expect(p.of("/media/probe").map((c) => c.body.url)).toEqual([keptLink(KEPT_OWNER, "owner")]);
+    expect(result(a, 0).isError).toBeFalsy();
+    expect(text(result(a, 0))).toContain("A kept clip");
+    // A look at a kept copy is no contact: its link is a signed one to cellar, not one anyone brought.
+    expect(bodies(db)).toEqual([]);
+    expect(a.calls[0]!.systemPrompt).toContain(KEPT_SENTENCE);
+  });
+
+  test("a group's turn without the owner reads shared: an owner-scope copy is refused (nothing looked at), a shared one is looked at; the owner in the turn reads his", async () => {
+    const p = porch();
+    const l = look();
+    p.videos.set(keptLink(KEPT_SHARED, "shared"), { title: "A shared clip", duration: 42 });
+    p.videos.set(keptLink(KEPT_OWNER, "owner"), { title: "A kept clip", duration: 42 });
+    const env = ENV(p, l, { SHUVI_AUTOREAD: "off" });
+    const db = memDb();
+    inboundUnder(WITH_LOOKOUT, db, env, groupUpdate(upd++, { id: GROUP, title: "Friends" }, { id: ALICE, first: "Alice" }, "@shuvi_test_bot what is in those clips?"));
+    const hers = await turnIn(
+      db,
+      group(db),
+      env,
+      [
+        { tool: "video_probe", args: { saved: KEPT_OWNER } },
+        { tool: "video_sheet", args: { saved: KEPT_OWNER } },
+        { tool: "video_probe", args: { saved: KEPT_SHARED } },
+        { tool: "pass" },
+      ],
+      WITH_LOOKOUT,
+    );
+    expect(l.of("/v1/nodes/").map((c) => `${c.path} ${c.context}`)).toEqual([`/v1/nodes/${KEPT_OWNER}/cellar-link null`, `/v1/nodes/${KEPT_OWNER}/cellar-link null`, `/v1/nodes/${KEPT_SHARED}/cellar-link null`]);
+    for (const i of [0, 1]) {
+      // lookout refused it (the shared context), not the boundary: anyone may look at a kept video.
+      expect(result(hers, i).isError).toBe(true);
+      expect(text(result(hers, i))).toBe("No link could be had for that saved (lookout keeps no copy by that saved node id that this chat may see), so nothing was looked at.");
+    }
+    expect(text(result(hers, 2))).toContain("A shared clip");
+    expect(p.of("/media/probe").map((c) => c.body.url)).toEqual([keptLink(KEPT_SHARED, "shared")]);
+    expect(p.of("/media/sheet")).toEqual([]);
+    expect(hers.calls[0]!.systemPrompt).toContain(KEPT_SENTENCE);
+
+    // The owner asks in the group himself: his context, his copy.
+    inboundUnder(WITH_LOOKOUT, db, env, groupUpdate(upd++, { id: GROUP, title: "Friends" }, { id: OWNER, first: "Owner" }, "@shuvi_test_bot and the one I kept?"));
+    const his = await turnIn(db, group(db), env, [{ tool: "video_probe", args: { saved: KEPT_OWNER } }, { tool: "pass" }], WITH_LOOKOUT);
+    expect(l.of("/v1/nodes/").at(-1)!.context).toBe("owner");
+    expect(text(result(his, 0))).toContain("A kept clip");
+  });
+
+  test("a chat whose policy leaves lookout out (lookout configured): no `saved` on any video tool, no sentence about kept videos", async () => {
+    const p = porch();
+    const l = look();
+    const env = ENV(p, l, { SHUVI_AUTOREAD: "off" });
+    const db = memDb();
+    // POLICY's group gives media only.
+    inbound(db, env, groupUpdate(upd++, { id: GROUP, title: "Friends" }, { id: ALICE, first: "Alice" }, "@shuvi_test_bot what is in it?"));
+    const a = await turnIn(db, group(db), env, [{ tool: "pass" }]);
+    expect(a.calls[0]!.tools).toContain("video_probe");
+    expect(a.calls[0]!.tools).not.toContain("lookout_find");
+    expect(a.calls[0]!.systemPrompt).toContain("## Videos");
+    expect(a.calls[0]!.systemPrompt).not.toContain(KEPT_SENTENCE);
+    const ctx = { ...turnCtx(db, group(db)), chatPolicy: resolveChat(POLICY, group(db))! };
+    const defs = media.tools!(ctx, media.enable(env)!).flatMap((b) => b.tools as ToolDef[]);
+    for (const name of ["video_probe", "video_subs", "video_sheet", "video_song"]) {
+      const d = defs.find((t) => t.name === name)!;
+      expect(Object.keys(d.inputSchema as object)).toContain("url");
+      expect(Object.keys(d.inputSchema as object)).not.toContain("saved");
+    }
+    expect(l.of("/v1/nodes/")).toEqual([]);
+  });
+  test("a kept video alone is anyone's to look at, as a link is; with a file on the computer it is the owner's", () => {
+    expect(sheetActsForOwner({ saved: KEPT_SHARED })).toBe(false);
+    expect(songActsForOwner({ saved: KEPT_SHARED, at: 30 })).toBe(false);
+    expect(sheetActsForOwner({ saved: KEPT_SHARED, path: "~/inbox/a.mp4" })).toBe(true);
+    expect(songActsForOwner({ saved: KEPT_SHARED, path: "~/inbox/a.mp4" })).toBe(true);
+  });
+
+  test("offered only with lookout configured: the tools differ from those without it only by `saved` on the four video tools; the section by one sentence", () => {
+    const p = porch();
+    const l = look();
+    const db = memDb();
+    ownerSays(db, "hi");
+    const dump = (env: Record<string, string>) => {
+      const defs = media.tools!(turnCtx(db, dm(db)), media.enable(env)!).flatMap((b) => b.tools as ToolDef[]);
+      return Object.fromEntries(defs.map((d) => [d.name, { description: d.description, schema: z.toJSONSchema(z.object(d.inputSchema as z.ZodRawShape)) as { properties: Record<string, unknown>; required?: string[] } }]));
+    };
+    const without = dump(p.env({ SHUVI_WEB: "off", SHUVI_OWNER_ID: String(OWNER) }));
+    const withLookout = dump(ENV(p, l));
+    expect(Object.keys(withLookout)).toEqual(Object.keys(without));
+    const video = ["video_probe", "video_subs", "video_sheet", "video_song"];
+    for (const name of Object.keys(without)) {
+      const w = withLookout[name]!;
+      if (video.includes(name)) {
+        expect(w.schema.properties.saved).toEqual({ type: "string", minLength: 1, description: SAVED_DESCRIBE });
+        delete w.schema.properties.saved;
+        // `url` is one of two now, so no longer required where it was the only source (video_probe, video_subs).
+        expect(w.schema.required ?? []).not.toContain("url");
+        if (JSON.stringify(without[name]!.schema.required) === '["url"]') delete without[name]!.schema.required;
+      } else expect(w.schema.properties.saved).toBeUndefined();
+      expect(w).toEqual(without[name]!);
+    }
+    expect(mediaSection(true, false, false, false, true)).toBe(mediaSection(true).replace("Start with video_probe.", `Start with video_probe. ${KEPT_SENTENCE}`));
+    expect(mediaSection(true)).not.toContain("saved");
   });
 });
 
