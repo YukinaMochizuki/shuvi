@@ -5,6 +5,7 @@ import { isOwnerDm, ownerIdFrom } from "../access.ts";
 import { defineCapability, type TurnContext } from "../types.ts";
 import { describeLookout, Lookout, LookoutError, type LookoutConfig } from "./client.ts";
 import { drainContacts, keepContact } from "./contacts.ts";
+import { scopeFor, turnSaysPrivate } from "./private.ts";
 import { noticeRoute } from "./expert-login.ts";
 import { inboundTokenVar } from "../jobs/inbound.ts";
 import { renderAggregate, renderDescribe, renderFind, renderRead, renderTimeline, type AggregateAnswer, type DescribeAnswer, type FindAnswer, type ReadAnswer, type TimelineAnswer } from "./render.ts";
@@ -21,33 +22,38 @@ import { renderAggregate, renderDescribe, renderFind, renderRead, renderTimeline
  *             (access.ts `isOwnerDm`); a GROUP reads in it call by call when the owner himself is in the turn so far,
  *             the same rule the boundary decides owner-only calls by (agent/turn.ts `ownerAuthority`, asked through
  *             TurnState `acting`; none of these tools is delegable, so an operator never gets it), and in the shared
- *             context otherwise, where lookout answers only what is shared (what was read in a group, what the owner
- *             made public); a tool called outside a turn (no `acting`) reads shared there. Any other private chat reads
- *             shared. The group's section says that what she reads in the owner context is his, not said in the
- *             group unless he asks for it there (as info_read's). lookout enforces the context: shuvi's token may
- *             claim the owner context, and only these tools decide to.
+ *             context otherwise, where lookout answers only what is shared (everything but what the owner said is
+ *             private); a tool called outside a turn (no `acting`) reads shared there. Any other private chat reads
+ *             shared. Shared is everything but what the owner said is private (private.ts): what he read or asked
+ *             for in his DM is the groups' to see too (the owner, 2026-12-17: "Shared by default everywhere"). The
+ *             group's section says only that what is owner scope (he said it is private) is not said in the group
+ *             unless he asks for it there. lookout enforces the context: shuvi's token may claim the owner context,
+ *             and only these tools decide to.
  *   contacts  the `contact` hook (capabilities/types.ts `Contact`; contacts.ts): every porchkit read a turn used
  *             (media's read_link, save_link, video_probe, auto-read included) and every page her browser opened or
  *             moved to, of a link a chat message carried (not what she found or passed through herself), in EVERY
  *             chat whatever its policy enables (the turn hands every configured keeper its
  *             contacts: types.ts `contactReporter`), one per turn and thing read, queued in shuvi.db and sent by the
- *             server's `lookout-contacts` loop to `POST /v1/contacts`: owner scope for any private chat, shared for a
- *             group (the chat's id on both), a browser page always the owner's by its address and title only, with
- *             whether the owner asked for it and who brought the link (`shared_by`, `prompted_by`). Best effort: a
- *             lookout that fails or is down is logged and retried, row by row, and never fails a tool or a turn.
- *             (Reading stays shared in a private chat with someone else: only the owner's DM reads as the owner.)
+ *             server's `lookout-contacts` loop to `POST /v1/contacts`: shared in every chat, owner only when the
+ *             owner said it is private (private.ts), the chat's id on every one, a browser page by its address and
+ *             title only, with whether the owner asked for it and who brought the link (`shared_by`, `prompted_by`).
+ *             Best effort: a lookout that fails or is down is logged and retried, row by row, and never fails a tool
+ *             or a turn. (Reading stays shared in a private chat with someone else: only the owner's DM reads as the
+ *             owner.)
  *   section   when to use it (things followed, things read before, people) against search_chats (what was said).
  *   the expert lookout's cataloguing expert (lookout's docs/design.md "The expert") catalogues by judgment; she does not.
  *             On the owner's word only (`ownerOnly`), `lookout_request` files his request with it (catalogue something,
  *             follow a source: POST /v1/requests; one it declined before is refused with its reason; a new one
  *             starts the expert at once, and lookout's `expert_run` says when it looks: `whenExpertLooks`) and
- *             `lookout_answer` writes his answer to a question it asked him (POST /v1/questions/<id>/answer). A
- *             request and its decision are his: outside his DM the tools say only "filed", "already filed" or
- *             "declined before", never its state or the expert's reason (those only in his DM). Its
+ *             `lookout_answer` writes his answer to a question it asked him (POST /v1/questions/<id>/answer). Both
+ *             send `scope`: shared, owner only when he said it is private in the turn (private.ts), and answer with
+ *             the request's id, state and the expert's reason in every chat, but for one he said is private outside
+ *             his DM (then only "filed", "already filed" or "declined before"). Its
  *             questions reach his DM as ONE message per expert run (its daily run, or the run a request started)
  *             through the inbound source `lookout` (home/inbound.yaml: `lookout: {chat: dm}`; its token
  *             SHUVI_INBOUND_LOOKOUT_TOKEN), which names each question's id. Both write in
- *             lookout's owner context, whatever the chat: they are his.
+ *             lookout's owner context, whatever the chat: they are his word, and the owner context may write
+ *             either scope.
  *   its login the expert runs on its own Claude login; when it ends, the expert's notice comes in on the hook route
  *             `/lookout/expert-login` (with the same inbound token) and the control bot's login card renews it
  *             (expert-login.ts, control/login-cards.ts): the code never reaches her or a chat.
@@ -158,8 +164,8 @@ ${
   where === "dm"
     ? "Here you see everything lookout holds, the owner's own things included."
     : where === "group"
-      ? "In this group, while the owner himself is in the turn, you see everything lookout holds, his own things included; that is his, so do not say it in the group unless he asks for it here. In turns without him you see only what lookout holds as shared (what was read in group chats, what he made public): what he keeps for himself is not shown then, so never say whether it exists."
-      : "Here you see only what lookout holds as shared: what was read in group chats and what the owner made public. What he keeps for himself is not shown here, so never say whether it exists."
+      ? "Almost everything in lookout is shared (what was read in any chat, his DM included, and what he asked for), and you may use it here. While the owner himself is in the turn you also see what he said is private (owner scope): do not say that in the group unless he asks for it here. In turns without him it is not shown, so never say whether it exists."
+      : "Here you see what lookout holds as shared: almost everything (what was read in any chat, his DM included), but what the owner said is private. That is not shown here, so never say whether it exists."
 } Links you read are recorded by the framework; you never write to lookout.
 
 lookout's cataloguing expert decides what becomes a person, a topic, a followed source. When the owner asks for something to be catalogued or followed, file it with \`lookout_request\`: the expert starts on it right away and usually decides within minutes (after the run under way, if one is; when its own login has ended, at its next run after the owner renews that login), and the tool's answer says which. The expert's questions to him (about a request, right after it looks at it; others with its daily run) arrive as one message from lookout with each question's id; put them to him, and write each answer he gives with \`lookout_answer\`, in his own words. Both are only for the owner's own word.`;
@@ -167,8 +173,11 @@ lookout's cataloguing expert decides what becomes a person, a topic, a followed 
 
 function tools(ctx: TurnContext, cfg: LookoutConfig): ToolDef[] {
   const client = lookoutOf(cfg);
-  // The owner's DM: what the expert's tools may show of his requests (their state, its reasons); never a group's.
-  const owner = isOwnerDm(ctx.chat, cfg.ownerId);
+  // A write's scope: shared, owner when he said it is private in the turn so far (private.ts), decided at the call.
+  const saidPrivate = () => turnSaysPrivate(ctx.db, ctx.chat, ctx.state, cfg.ownerId);
+  // What the expert's tools may show of a request (its id, state, the expert's reason): everything, but for one he
+  // said is private, outside his DM.
+  const shows = (priv: boolean) => !priv || isOwnerDm(ctx.chat, cfg.ownerId);
   const tz = ctx.timeZone;
   // A read's context, decided at each call over the turn as it is then (`contextOf`).
   const run = async <T>(tool: string, method: "GET" | "POST", path: string, body: unknown, render: (a: T) => string): Promise<ToolResult> => {
@@ -258,11 +267,13 @@ function tools(ctx: TurnContext, cfg: LookoutConfig): ToolDef[] {
       url: z.string().url().optional().describe("Its link, when there is one (a profile, a channel)"),
       why: z.string().optional().describe("Why he wants it, in a line, if he said"),
     },
-    // A request, its state and the expert's reason are the owner's: outside his DM only that it is filed.
-    handler: (a) =>
-      write<{ id: string; created: boolean; attrs: { state?: string; reason?: string }; expert_run?: string }>(
+    // Shared unless he said it is private; a private one's state and the expert's reason only in his DM.
+    handler: (a) => {
+      const priv = saidPrivate();
+      const owner = shows(priv);
+      return write<{ id: string; created: boolean; attrs: { state?: string; reason?: string }; expert_run?: string }>(
         "/v1/requests",
-        clean({ ask: a.ask, what: a.what, url: a.url, why: a.why }),
+        clean({ ask: a.ask, what: a.what, url: a.url, why: a.why, scope: scopeFor(priv) }),
         (r) =>
           r.created
             ? `Filed with lookout's expert${owner ? ` (request ${r.id})` : ""}; ${whenExpertLooks(r.expert_run)}`
@@ -273,7 +284,8 @@ function tools(ctx: TurnContext, cfg: LookoutConfig): ToolDef[] {
           owner
             ? `lookout's expert declined this before: ${detail}. Tell the owner; filing it again changes nothing.`
             : "lookout's expert declined this before; filing it again changes nothing. The owner can see why in his DM with you.",
-      ),
+      );
+    },
   };
 
   const answer: ToolDef<{ question: string; answer: string }> = {
@@ -283,13 +295,15 @@ function tools(ctx: TurnContext, cfg: LookoutConfig): ToolDef[] {
       question: z.string().min(1).describe("The question's id, from the expert's message"),
       answer: z.string().min(1).describe("The owner's answer, in his words"),
     },
-    handler: (a) =>
-      write<{ id: string }>(
+    handler: (a) => {
+      const priv = saidPrivate();
+      return write<{ id: string }>(
         `/v1/questions/${encodeURIComponent(a.question)}/answer`,
-        { answer: a.answer },
+        { answer: a.answer, scope: scopeFor(priv) },
         () => "Written; the expert acts on it at its next run.",
-        (detail) => (owner ? `lookout refused the answer: ${detail}.` : "lookout refused the answer: that question no longer takes one."),
-      ),
+        (detail) => (shows(priv) ? `lookout refused the answer: ${detail}.` : "lookout refused the answer: that question no longer takes one."),
+      );
+    },
   };
 
   return [describe, find, aggregate, read, timeline, request, answer] as ToolDef[];
@@ -322,7 +336,7 @@ export const LOOKOUT_OWNER_TOOLS = ["lookout_request", "lookout_answer"] as cons
 export const lookout = defineCapability<LookoutConfig>({
   id: "lookout",
   label: "the world model (lookout)",
-  gives: "reading lookout, the world model: what the owner follows and what was published there, links read before (in the owner's DM all of it, in a group all of it while the owner himself is in the turn, elsewhere only what is shared), people and accounts; links read in every chat, and pages her browser opened (address and title, the owner's only), are recorded there by the framework.",
+  gives: "reading lookout, the world model: what the owner follows and what was published there, links read before (shared from every chat, his DM included; what he said is private only in his DM, and in a group while he himself is in the turn), people and accounts; links read in every chat, and pages her browser opened (address and title), are recorded there by the framework, shared unless he says it is private.",
   enable: lookoutConfig,
   tools: (ctx, cfg) => [{ serverName: "shuvi", tools: tools(ctx, cfg) }],
   ownerOnly: [...LOOKOUT_OWNER_TOOLS],

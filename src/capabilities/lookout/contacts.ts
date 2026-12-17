@@ -10,6 +10,7 @@ import { isOwnerDm } from "../access.ts";
 import { linksIn, urlKey } from "../media/links.ts";
 import type { Contact, TurnContext } from "../types.ts";
 import { Lookout, LookoutError } from "./client.ts";
+import { messageSaysPrivate, scopeFor } from "./private.ts";
 
 /**
  * CONTACTS (docs: index.ts): what a turn read, as lookout's `POST /v1/contacts` takes it, kept in shuvi.db until
@@ -38,11 +39,12 @@ import { Lookout, LookoutError } from "./client.ts";
  *               porchkit's answer lookout keys it by (`postOf`, `videoOf`). An account's profile (porchkit's `account`)
  *               is a title ("<name> (@handle) on <site>") and its bio only: lookout's contact takes no account identity
  *               (it refuses unknown fields), so the profile's ids stay out until it does. A browser page: its address without query
- *               and fragment (`pageAddress`) and its title only, owner scope, whatever the chat.
- *   SCOPE       owner for any private chat (the owner's DM, or a private chat with someone else: a private
- *               conversation is not public) and every browser page; shared for a group. `chat` (the chat's Telegram id)
- *               goes on every contact. The owner decided (2026-12-16) that the groups she is in are close friends: what
- *               comes from a group, who shared it included, is the group's to see. What he says in his DM stays owner.
+ *               and fragment (`pageAddress`) and its title only.
+ *   SCOPE       shared, in every chat (his DM, a private chat, a group) and for a browser page alike; owner only when
+ *               the owner said it is private (private.ts: the cues, in his message that carried the link or in his
+ *               messages of the turn; `Linked.private`). The owner decided (2026-12-17, "Shared by default
+ *               everywhere"): nothing is owner because of where it was read, and what he read in his DM is not kept
+ *               from the groups. `chat` (the chat's Telegram id) goes on every contact.
  *   WHO ASKED   `initiated_by_owner` on a read when the message that carried its link is the owner's, or a message
  *               of his in the turn replies to that message or quotes or replies to the link, or no message of the
  *               turn carries it, the look-back found it and the turn's newest message is his ("read the link above":
@@ -244,8 +246,8 @@ export function chatName(chat: Chat, ownerId: number | null): string {
   return `group "${chat.title ?? "untitled"}"`;
 }
 
-/** A contact's scope: owner for any private chat, shared for a group. A browser page is always the owner's. */
-export const scopeOf = (chat: Chat): ContactBody["scope"] => (chat.kind === "private" ? "owner" : "shared");
+/** A contact's scope: shared, whatever the chat and the kind of contact; owner only when he said it is private. */
+export const scopeOf = (saidPrivate: boolean): ContactBody["scope"] => scopeFor(saidPrivate);
 
 /** A page's address as lookout keeps it: without its query and fragment (one-time tokens, OAuth codes). */
 export function pageAddress(url: string): string {
@@ -260,8 +262,8 @@ export function pageAddress(url: string): string {
 }
 
 /** The contact lookout is sent for `c`, reported in `x.chat`. */
-export function contactBody(c: Contact, x: { chat: Chat; ownerId: number | null; initiated: boolean; at: string; brought?: Brought }): ContactBody {
-  const scope = c.via === "browser" ? "owner" : scopeOf(x.chat);
+export function contactBody(c: Contact, x: { chat: Chat; ownerId: number | null; initiated: boolean; at: string; brought?: Brought; private?: boolean }): ContactBody {
+  const scope = scopeOf(x.private ?? false);
   const base = {
     chat: String(x.chat.tgChatId),
     chat_label: chatName(x.chat, x.ownerId),
@@ -308,12 +310,14 @@ const bytes = (s: string | undefined) => (s ? enc.encode(s).length : 0);
 
 /**
  * Two reports of one thing in one turn as one contact: the first's `at`, `via` and url; what it lacked; the longer
- * excerpt; the first `shared_by` / `prompted_by` there is.
+ * excerpt; the first `shared_by` / `prompted_by` there is; owner scope when either is (he said it is private).
  */
 export function merged(first: ContactBody, next: ContactBody): ContactBody {
   const out: ContactBody = { ...next, ...first };
   if (bytes(next.excerpt) > bytes(first.excerpt)) out.excerpt = next.excerpt;
   if (first.initiated_by_owner || next.initiated_by_owner) out.initiated_by_owner = true;
+  // He said it is private in either report's turn so far: it is.
+  if (next.scope === "owner") out.scope = "owner";
   const sharedBy = first.shared_by ?? next.shared_by;
   if (sharedBy) out.shared_by = sharedBy;
   const promptedBy = first.prompted_by ?? next.prompted_by;
@@ -386,6 +390,8 @@ export const LOOK_BACK_ROWS = 400;
 export interface Linked {
   initiated: boolean;
   brought: Brought;
+  /** The owner said it is private (private.ts): in the carrying message when it is his, or in his messages of the turn. */
+  private?: true;
 }
 
 /**
@@ -404,6 +410,7 @@ export interface Linked {
  * replies to the link; or the look-back found it and the turn's newest message is his (he pointed at it). `brought`:
  * `shared_by`, the carrying message's sender, and `prompted_by`, whom the owner's carrying message replies to; never
  * the owner, a bot (she included), Telegram's service account or a chat posting (a channel, an anonymous admin).
+ * `private`: the carrying message is his and says it is private, or one of his messages in the turn does (SCOPE).
  */
 export function linkedBy(db: Db, chat: Chat, s: { fromSeq: number; toSeq: number }, ownerId: number | null, urls: readonly string[], now = Date.now()): Linked | null {
   const keys = new Set(urls.map(linkKey));
@@ -445,6 +452,8 @@ export function linkedBy(db: Db, chat: Chat, s: { fromSeq: number; toSeq: number
     return rp && rp.from.id === r.fromId ? author(rp) : person({ id: r.fromId, name: r.fromName ?? "" });
   };
   const owners = messages.filter((m) => isOwner(m.p)).map((m) => m.p);
+  /** He said it is private: in a message of his in the turn, or in the carrying message `p` when it is his. */
+  const priv = (p?: MessagePayload): { private?: true } => (owners.some(messageSaysPrivate) || (!!p && isOwner(p) && messageSaysPrivate(p)) ? { private: true } : {});
   /** He pointed at the carrying message (`tg`) or its link: a message of his in the turn replies to it, or quotes the link. */
   const pointed = (tg: number | null | undefined) =>
     owners.some((p) => (tg != null && p.replyTo?.tgMessageId === tg) || repliesWith(p) || carries(p.externalReply?.text));
@@ -452,16 +461,16 @@ export function linkedBy(db: Db, chat: Chat, s: { fromSeq: number; toSeq: number
   const fromCarrier = (p: MessagePayload, tg: number | null | undefined): Linked => {
     const sharedBy = author(p);
     const promptedBy = isOwner(p) ? repliedTo(p) : undefined;
-    return { initiated: isOwner(p) || pointed(tg), brought: { ...(sharedBy ? { shared_by: sharedBy } : {}), ...(promptedBy ? { prompted_by: promptedBy } : {}) } };
+    return { initiated: isOwner(p) || pointed(tg), brought: { ...(sharedBy ? { shared_by: sharedBy } : {}), ...(promptedBy ? { prompted_by: promptedBy } : {}) }, ...priv(p) };
   };
   const sharedBy = (a: Account | undefined): Brought => (a ? { shared_by: a } : {});
   const own = messages.find((m) => carries(m.p.text));
   if (own) return fromCarrier(own.p, own.tg);
   // Her own message carries a link only when the owner points at it (replies to or quotes it): never a friend's reply.
   const replying = messages.find((m) => repliesWith(m.p) && (isOwner(m.p) || !repliesToHer(m.p)));
-  if (replying) return { initiated: isOwner(replying.p) || pointed(replying.p.replyTo!.tgMessageId), brought: sharedBy(repliedTo(replying.p)) };
+  if (replying) return { initiated: isOwner(replying.p) || pointed(replying.p.replyTo!.tgMessageId), brought: sharedBy(repliedTo(replying.p)), ...priv() };
   const external = messages.find((m) => carries(m.p.externalReply?.text));
-  if (external) return { initiated: isOwner(external.p) || pointed(undefined), brought: sharedBy(author(external.p)) };
+  if (external) return { initiated: isOwner(external.p) || pointed(undefined), brought: sharedBy(author(external.p)), ...priv() };
   const since = new Date(now - LOOK_BACK_MS).toISOString();
   const earliest = db
     .select()
@@ -510,7 +519,7 @@ export function keepContact(db: Db, ownerId: number | null, c: Contact, ctx: Pic
   // thing spelled two ways matches). A page matches by the address she was asked to open or the one she landed on.
   const linked = linkedBy(db, chat, ctx.state, ownerId, urls, now);
   if (!linked && c.via === "browser") return null;
-  const body = contactBody(c, { chat, ownerId, initiated: linked?.initiated ?? false, at: new Date(now).toISOString(), brought: c.via === "browser" ? undefined : linked?.brought });
+  const body = contactBody(c, { chat, ownerId, initiated: linked?.initiated ?? false, at: new Date(now).toISOString(), brought: c.via === "browser" ? undefined : linked?.brought, private: linked?.private ?? false });
   if (c.via === "browser") {
     kvSet(db, queueKey(now), JSON.stringify({ body, tries: 0 } satisfies Queued));
     return body;

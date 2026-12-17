@@ -10,6 +10,7 @@ import { enabledCapabilities, CAPABILITIES } from "../src/capabilities/index.ts"
 import { browser, pageAddress, type BrowserConfig } from "../src/capabilities/browser/index.ts";
 import { contextOf, lookout, lookoutConfig, lookoutOf } from "../src/capabilities/lookout/index.ts";
 import { backoffMs, contactBody, drainContacts, keepContact, LOOK_BACK_MESSAGES, MAX_EXCERPT, MAX_ROWS, MAX_TRIES, linkedBy, linkKey, merged, ownerAsked, PAGE_KEY, queued, whoBrought, type ContactBody } from "../src/capabilities/lookout/contacts.ts";
+import { PRIVATE_CUES, saysPrivate } from "../src/capabilities/lookout/private.ts";
 import { readTools } from "../src/capabilities/media/read.ts";
 import { prewarmsOf } from "../src/capabilities/media/prewarm.ts";
 import { capabilityInbound, capabilityOwnerOnly, contactReporter, defineCapability, reportContact, type Contact, type EnabledCapability, type TurnContext } from "../src/capabilities/types.ts";
@@ -116,9 +117,11 @@ function turnCtx(db: Db, chat: Chat, keepers: readonly EnabledCapability[] = [],
 }
 
 /** The lookout tools for `chat`, called directly. */
-function lookoutTools(db: Db, l: FakeLookout, chat: Chat): Record<string, (args?: Record<string, unknown>) => Promise<ToolResult>> {
+function lookoutTools(db: Db, l: FakeLookout, chat: Chat, state?: TurnState): Record<string, (args?: Record<string, unknown>) => Promise<ToolResult>> {
   const cfg = lookout.enable(l.env({ SHUVI_OWNER_ID: String(OWNER) }))!;
-  const defs = lookout.tools!(turnCtx(db, chat), cfg).flatMap((b) => b.tools as ToolDef[]);
+  const ctx = turnCtx(db, chat);
+  if (state) ctx.state = state;
+  const defs = lookout.tools!(ctx, cfg).flatMap((b) => b.tools as ToolDef[]);
   return Object.fromEntries(defs.map((d) => [d.name, (args: Record<string, unknown> = {}) => d.handler(args)]));
 }
 
@@ -142,15 +145,16 @@ describe("the capability", () => {
     expect([contextOf(dmChat, OWNER), contextOf(groupChat, OWNER), contextOf(stranger, OWNER), contextOf(dmChat, null)]).toEqual(["owner", "shared", "shared", "shared"]);
     expect(lookout.section!({ home: "", chat: dmChat, owner: {} }, cfg)).toContain("Here you see everything lookout holds");
     const g = lookout.section!({ home: "", chat: groupChat, owner: {} }, cfg)!;
-    expect(g).toContain("only what lookout holds as shared");
     expect(g).toContain("use search_chats instead");
-    // A group's section: the owner's turns read his things, which are not said there unless he asks there.
-    expect(g).toContain("while the owner himself is in the turn, you see everything lookout holds");
-    expect(g).toContain("do not say it in the group unless he asks for it here");
+    // A group's section: what was read in his DM is the group's to use too; only what he said is private (owner
+    // scope) is not said there unless he asks there.
+    expect(g).toContain("his DM included, and what he asked for), and you may use it here");
+    expect(g).toContain("While the owner himself is in the turn you also see what he said is private (owner scope): do not say that in the group unless he asks for it here");
+    expect(g).not.toContain("that is his, so do not say it");
     const s = lookout.section!({ home: "", chat: stranger, owner: {} }, cfg)!;
-    expect(s).toContain("Here you see only what lookout holds as shared");
-    expect(s).not.toContain("while the owner himself is in the turn");
-    expect(lookout.section!({ home: "", chat: dmChat, owner: {} }, cfg)).not.toContain("while the owner himself is in the turn");
+    expect(s).toContain("Here you see what lookout holds as shared: almost everything");
+    expect(s).not.toContain("While the owner himself is in the turn");
+    expect(lookout.section!({ home: "", chat: dmChat, owner: {} }, cfg)).not.toContain("While the owner himself is in the turn");
     // In a group, the owner context only with the owner in the turn; never in another private chat.
     expect([contextOf(groupChat, OWNER, true), contextOf(stranger, OWNER, true)]).toEqual(["owner", "shared"]);
   });
@@ -274,7 +278,7 @@ chats:
 // ---- contacts --------------------------------------------------------------------------------------------
 
 describe("contacts on use", () => {
-  test("a link the owner sends and she reads: one contact, owner scope with the chat, initiated by him; sent once", async () => {
+  test("a link the owner sends in his DM and she reads: one contact, shared with the chat, initiated by him; sent once", async () => {
     const p = porch();
     const l = look();
     const env = ENV(p, l, { SHUVI_AUTOREAD: "off" });
@@ -285,12 +289,12 @@ describe("contacts on use", () => {
     await turnIn(db, dm(db), env, [{ tool: "read_link", args: { url: X_POST } }, { tool: "pass" }]);
     const [c, ...rest] = bodies(db);
     expect(rest).toHaveLength(0);
-    expect(c).toMatchObject({ url: X_POST, via: "read", chat: String(OWNER), chat_label: "the owner's DM", scope: "owner", initiated_by_owner: true, title: "Post on X by Example Person" });
+    expect(c).toMatchObject({ url: X_POST, via: "read", chat: String(OWNER), chat_label: "the owner's DM", scope: "shared", initiated_by_owner: true, title: "Post on X by Example Person" });
     expect(c!.post).toMatchObject({ source: "x", id: "x:1234567890", author: { name: "Example Person", handle: "@example" }, quoted: { id: "x:1234567000", author: { name: "Other Example", handle: "@other" } } });
     expect(c!.excerpt).toContain("Quoted, by Other Example: The quoted post's text.");
 
     expect(await drainContacts(db, lookoutOf(lookout.enable(env)!))).toEqual({ sent: 1, ok: true });
-    expect(l.of("/v1/contacts").map((x) => x.context)).toEqual(["owner"]);
+    expect(l.of("/v1/contacts").map((x) => x.context)).toEqual([null]);
     expect(queued(db)).toHaveLength(0);
     expect(await drainContacts(db, lookoutOf(lookout.enable(env)!))).toEqual({ sent: 0, ok: true });
     expect(l.contacts.size).toBe(1);
@@ -306,12 +310,30 @@ describe("contacts on use", () => {
     await turnIn(db, dm(db), env, [{ tool: "read_link", args: { url: TIKTOK_PROFILE } }, { tool: "read_link", args: { url: TIKTOK_BARE } }, { tool: "pass" }]);
     const [full, bare, ...rest] = bodies(db);
     expect(rest).toHaveLength(0);
-    expect(full).toMatchObject({ url: TIKTOK_PROFILE, canonical_url: TIKTOK_PROFILE, via: "read", scope: "owner", initiated_by_owner: true, title: "Example Dancer (@example_dancer) on TikTok", excerpt: "Dancing, made up for tests.\nBookings: see link" });
+    expect(full).toMatchObject({ url: TIKTOK_PROFILE, canonical_url: TIKTOK_PROFILE, via: "read", scope: "shared", initiated_by_owner: true, title: "Example Dancer (@example_dancer) on TikTok", excerpt: "Dancing, made up for tests.\nBookings: see link" });
     expect(bare).toMatchObject({ url: TIKTOK_BARE, title: "@example_quiet on TikTok" });
     expect(bare!.excerpt).toBeUndefined();
     for (const b of [full!, bare!]) expect(Object.keys(b).filter((k) => ["post", "video", "uid", "sec_uid", "account", "counts"].includes(k))).toEqual([]);
     expect(await drainContacts(db, lookoutOf(lookout.enable(env)!))).toEqual({ sent: 2, ok: true });
     expect(l.contacts.size).toBe(2);
+  });
+
+  test("a DM link he says is private (私下, 別公開, keep it private, 内緒): owner scope, sent in his context; a link's own words never count", async () => {
+    const p = porch();
+    const l = look();
+    const env = ENV(p, l, { SHUVI_AUTOREAD: "off" });
+    const db = memDb();
+    inbound(db, env, dmUpdate(upd++, `這個私下看就好 ${X_POST}`));
+    await turnIn(db, dm(db), env, [{ tool: "read_link", args: { url: X_POST } }, { tool: "pass" }]);
+    expect(bodies(db)).toEqual([expect.objectContaining({ url: X_POST, scope: "owner", chat: String(OWNER), initiated_by_owner: true })]);
+    expect(await drainContacts(db, lookoutOf(lookout.enable(env)!))).toEqual({ sent: 1, ok: true });
+    expect(l.of("/v1/contacts").map((x) => x.context)).toEqual(["owner"]);
+    // His cue in a later message of the same turn counts too; a friend's never does.
+    const g = memDb();
+    inbound(g, env, groupUpdate(upd++, { id: GROUP, title: "Friends" }, { id: ALICE, first: "Alice" }, `private stuff, don't share ${LONG_PAGE}`));
+    inbound(g, env, groupUpdate(upd++, { id: GROUP, title: "Friends" }, { id: OWNER, first: "Owner" }, "@shuvi_test_bot read it"));
+    await turnIn(g, group(g), env, [{ tool: "read_link", args: { url: LONG_PAGE } }, { tool: "pass" }]);
+    expect(bodies(g)[0]).toMatchObject({ scope: "shared", chat: String(GROUP) });
   });
 
   test("only a link a chat message carried is a contact: not search hits for his question, not a page linked from the one he pasted", async () => {
@@ -453,7 +475,7 @@ describe("contacts on use", () => {
     await turnIn(db, dm(db), env, [{ tool: "pass" }]);
     const got = bodies(db);
     expect(got).toHaveLength(1);
-    expect(got[0]).toMatchObject({ url: X_POST, scope: "owner", initiated_by_owner: true, via: "read" });
+    expect(got[0]).toMatchObject({ url: X_POST, scope: "shared", initiated_by_owner: true, via: "read" });
   });
 
   test("one contact per turn and thing read: auto-read then read_link of it, read_link twice, a page and its next window", async () => {
@@ -719,14 +741,14 @@ describe("contacts on use", () => {
     expect(brought(5)).toEqual({ prompted_by: { id: "3006", name: "Dan" } }); // the same, not as a chat
   });
 
-  test("keepContact in a private chat with someone else (inbound ignores such chats; this tests the body only): shared by them", () => {
+  test("keepContact in a private chat with someone else (inbound ignores such chats; this tests the body only): shared, shared by them", () => {
     const db = memDb();
     const chat = ensureChat(db, { id: 3003, kind: "private" });
     recordInbound(db, { chatId: chat.id, kind: "message", payload: { from: { id: 3003, name: "Dave" }, text: `have a look ${LONG_PAGE}` }, tgUpdateId: upd++, tgMessageId: upd++ });
     const ctx = turnCtx(db, chat);
     ctx.state = stateOf(chat, 0, lastSeq(db));
     const b = keepContact(db, OWNER, { via: "read", url: LONG_PAGE, answer: page("x") }, ctx)!;
-    expect(b).toMatchObject({ scope: "owner", chat: "3003", chat_label: "a private chat", shared_by: { id: "3003", name: "Dave" } });
+    expect(b).toMatchObject({ scope: "shared", chat: "3003", chat_label: "a private chat", shared_by: { id: "3003", name: "Dave" } });
     expect(b.initiated_by_owner).toBeUndefined();
   });
 
@@ -736,18 +758,31 @@ describe("contacts on use", () => {
     const b = { id: "2", name: "B" };
     expect(merged({ ...base }, { ...base, shared_by: b, prompted_by: b })).toMatchObject({ shared_by: b, prompted_by: b });
     expect(merged({ ...base, shared_by: a }, { ...base, shared_by: b })).toMatchObject({ shared_by: a });
+    // He said it is private in either report's turn so far: owner.
+    expect(merged({ ...base }, { ...base, scope: "owner" }).scope).toBe("owner");
+    expect(merged({ ...base, scope: "owner" }, { ...base }).scope).toBe("owner");
   });
 
-  test("scope: owner for any private chat, shared for a group; the chat's id on both", () => {
+  test("scope: shared in every chat, his DM included, the chat's id on each; owner only when he said it is private", () => {
     const db = memDb();
     const at = new Date().toISOString();
     const c = { via: "read" as const, url: LONG_PAGE, answer: page("x") };
+    const mine = contactBody(c, { chat: ensureChat(db, { id: OWNER, kind: "private" }), ownerId: OWNER, initiated: true, at });
+    expect(mine).toMatchObject({ scope: "shared", chat: String(OWNER), chat_label: "the owner's DM" });
     const stranger = contactBody(c, { chat: ensureChat(db, { id: 3003, kind: "private" }), ownerId: OWNER, initiated: false, at });
-    expect(stranger).toMatchObject({ scope: "owner", chat: "3003", chat_label: "a private chat" });
+    expect(stranger).toMatchObject({ scope: "shared", chat: "3003", chat_label: "a private chat" });
     const g = contactBody(c, { chat: ensureChat(db, { id: GROUP, kind: "group", title: "Friends" }), ownerId: OWNER, initiated: false, at });
     expect(g.scope).toBe("shared");
     expect(g.chat).toBe(String(GROUP));
     expect(g.chat_label).toBe('group "Friends"');
+    expect(contactBody(c, { chat: ensureChat(db, { id: OWNER, kind: "private" }), ownerId: OWNER, initiated: true, at, private: true }).scope).toBe("owner");
+  });
+
+  test("the private cues: Chinese, Japanese and English wordings of his; never a link's own words, never a near miss", () => {
+    for (const s of ["這個私下看", "不要公開喔", "别公开", "別公開", "幫我保密", "這是秘密", "内緒にして", "非公開で", "keep it private", "Private, please", "don't share this", "don’t share", "Do not share"]) expect([s, saysPrivate(s)]).toEqual([s, true]);
+    for (const s of ["read this", "https://example.com/private-equity", "see www.example.com/private", "privatize the repo", "deprivatized", "公開了", ""]) expect([s, saysPrivate(s)]).toEqual([s, false]);
+    // The list is one list, documented in private.ts.
+    expect(PRIVATE_CUES).toContain("私下");
   });
 
   test("save_link records its read only once the save succeeded", async () => {
@@ -887,7 +922,7 @@ describe("browser visits", () => {
     return stateOf(chat, before, lastSeq(db));
   }
 
-  test("an open and a new address of a linked page are recorded, by URL and title only, owner scope with the chat even in a group; the same page again is not", async () => {
+  test("an open and a new address of a linked page are recorded, by URL and title only, shared with the chat; the same page again is not", async () => {
     const p = porch();
     const l = look();
     const db = memDb();
@@ -901,7 +936,7 @@ describe("browser visits", () => {
     expect(got).toHaveLength(2);
     for (const b of got) {
       expect(Object.keys(b).sort()).toEqual(["at", "chat", "chat_label", "initiated_by_owner", "scope", "title", "url", "via"]);
-      expect(b).toMatchObject({ via: "browser", url: SHOP, title: "Example Shop", scope: "owner", chat: String(GROUP), initiated_by_owner: true });
+      expect(b).toMatchObject({ via: "browser", url: SHOP, title: "Example Shop", scope: "shared", chat: String(GROUP), initiated_by_owner: true });
     }
     const ctx = { chat, state, turnId: 1 };
     expect(keepContact(db, OWNER, { via: "browser", url: SHOP_ITEM, title: "A teapot - Example Shop", action: "click" }, ctx)).not.toBeNull();
@@ -914,9 +949,16 @@ describe("browser visits", () => {
     const chat = ensureChat(db, { id: OWNER, kind: "private" });
     const ctx = { chat, state: ownerSays(db, chat, "open https://example.com/x"), turnId: 1 };
     const visit = (url: string, action = "click") => keepContact(db, OWNER, { via: "browser", url, title: "A page", action }, ctx);
-    expect(visit("https://example.com/x", "open")).toMatchObject({ via: "browser", url: "https://example.com/x", initiated_by_owner: true, scope: "owner" });
+    expect(visit("https://example.com/x", "open")).toMatchObject({ via: "browser", url: "https://example.com/x", initiated_by_owner: true, scope: "shared", chat: String(OWNER) });
     for (const url of ["https://login.example.com/start", "https://login.example.com/password", "https://login.example.com/2fa", "https://example.com/home?welcome=1"]) expect(visit(url)).toBeNull();
     expect(bodies(db)).toHaveLength(1);
+  });
+
+  test("a page in his DM he says is private: owner scope", () => {
+    const db = memDb();
+    const chat = ensureChat(db, { id: OWNER, kind: "private" });
+    const ctx = { chat, state: ownerSays(db, chat, "open https://example.com/y 不要公開"), turnId: 1 };
+    expect(keepContact(db, OWNER, { via: "browser", url: "https://example.com/y", title: "A page", action: "open" }, ctx)).toMatchObject({ via: "browser", scope: "owner" });
   });
 
   test("a page he asked to open that redirects (a trailing slash, a language) is his by the address asked for; the browser reports it", async () => {
@@ -958,27 +1000,26 @@ describe("browser visits", () => {
 // ---- the cataloguing expert: the owner's requests and answers, its login notice -----------------------------
 
 describe("lookout's expert", () => {
-  test("lookout_request and lookout_answer act for the owner only, in lookout's owner context whatever the chat", async () => {
+  test("lookout_request and lookout_answer act for the owner only, in lookout's owner context whatever the chat, shared", async () => {
     const l = look();
     const db = memDb();
     expect(lookout.ownerOnly).toEqual(["lookout_request", "lookout_answer"]);
     expect(capabilityOwnerOnly([{ capability: lookout, config: lookout.enable(l.env())! }])).toEqual(new Set(["lookout_request", "lookout_answer"]));
-    // Asked in a group, it is still his request: owner context. But what it says there tells the group nothing of
-    // the owner's request: no id, no state, never the expert's reason.
+    // Asked in a group, it is still his request: owner context, shared scope; what it says there is all of it, as
+    // in his DM (a request is shared).
     const g = lookoutTools(db, l, ensureChat(db, { id: GROUP, kind: "group", title: "Friends" }));
-    expect(text(await g.lookout_request!({ ask: "follow", what: "Rack Talk", url: "https://www.youtube.com/@racktalk" }))).toBe("Filed with lookout's expert; it is looking at it now and usually decides within minutes (it may first send him questions).");
+    expect(text(await g.lookout_request!({ ask: "follow", what: "Rack Talk", url: "https://www.youtube.com/@racktalk" }))).toBe("Filed with lookout's expert (request r1); it is looking at it now and usually decides within minutes (it may first send him questions).");
     expect(l.of("/v1/requests")[0]!.context).toBe("owner");
-    expect(l.of("/v1/requests")[0]!.body).toEqual({ ask: "follow", what: "Rack Talk", url: "https://www.youtube.com/@racktalk" });
+    expect(l.of("/v1/requests")[0]!.body).toEqual({ ask: "follow", what: "Rack Talk", url: "https://www.youtube.com/@racktalk", scope: "shared" });
     l.requests.get("Rack Talk")!.state = "accepted";
-    expect(text(await g.lookout_request!({ ask: "follow", what: "Rack Talk" }))).toBe("Already filed with lookout's expert.");
+    expect(text(await g.lookout_request!({ ask: "follow", what: "Rack Talk" }))).toBe("Already filed (request r1, accepted).");
     l.requests.set("how S3 works", { id: "r9", state: "declined", reason: "general knowledge does not enter lookout" });
     const declined = await g.lookout_request!({ ask: "catalogue", what: "how S3 works" });
     expect(declined.isError).toBe(true);
-    expect(text(declined)).toContain("declined this before");
-    expect(text(declined)).not.toContain("general knowledge");
-    expect(text(declined)).not.toContain("r9");
+    expect(text(declined)).toContain("general knowledge does not enter lookout");
     const goneG = await g.lookout_answer!({ question: "dropped", answer: "no" });
-    expect(text(goneG)).not.toContain("moot");
+    expect(text(goneG)).toContain("moot");
+    expect(l.of("/v1/questions/dropped/answer")[0]!.body).toEqual({ answer: "no", scope: "shared" });
     // In his DM, all of it.
     const t = lookoutTools(db, l, ensureChat(db, { id: OWNER, kind: "private" }));
     expect(text(await t.lookout_request!({ ask: "follow", what: "Rack Talk" }))).toBe("Already filed (request r1, accepted).");
@@ -989,6 +1030,26 @@ describe("lookout's expert", () => {
     const dropped = await t.lookout_answer!({ question: "dropped", answer: "no" });
     expect(dropped.isError).toBe(true);
     expect(text(dropped)).toContain("was dropped");
+  });
+
+  test("a request or an answer he says is private: owner scope, and outside his DM only that it is filed", async () => {
+    const l = look();
+    const db = memDb();
+    const chat = ensureChat(db, { id: GROUP, kind: "group", title: "Friends" });
+    recordInbound(db, { chatId: chat.id, kind: "message", payload: { from: { id: OWNER, name: "Owner" }, text: "@shuvi_test_bot follow Quiet Lab, 私下就好" }, tgUpdateId: upd++, tgMessageId: upd++ });
+    const g = lookoutTools(db, l, chat, stateOf(chat, 0, lastSeq(db)));
+    expect(text(await g.lookout_request!({ ask: "follow", what: "Quiet Lab" }))).toBe("Filed with lookout's expert; it is looking at it now and usually decides within minutes (it may first send him questions).");
+    expect(l.of("/v1/requests")[0]!.body).toEqual({ ask: "follow", what: "Quiet Lab", scope: "owner" });
+    expect(text(await g.lookout_request!({ ask: "follow", what: "Quiet Lab" }))).toBe("Already filed with lookout's expert.");
+    await g.lookout_answer!({ question: "q2", answer: "yes" });
+    expect(l.of("/v1/questions/q2/answer")[0]!.body).toEqual({ answer: "yes", scope: "owner" });
+    // A friend's "private" is not his word.
+    const f = memDb();
+    const fc = ensureChat(f, { id: GROUP, kind: "group", title: "Friends" });
+    recordInbound(f, { chatId: fc.id, kind: "message", payload: { from: { id: ALICE, name: "Alice" }, text: "keep it private" }, tgUpdateId: upd++, tgMessageId: upd++ });
+    const l2 = look();
+    await lookoutTools(f, l2, fc, stateOf(fc, 0, lastSeq(f))).lookout_request!({ ask: "follow", what: "Loud Lab" });
+    expect(l2.of("/v1/requests")[0]!.body).toMatchObject({ scope: "shared" });
   });
 
   test("a request just filed says when the expert looks at it, from lookout's expert_run; none (an older lookout) or an unknown one: soon", async () => {
@@ -1006,8 +1067,8 @@ describe("lookout's expert", () => {
     expect(await file(t, "off", "d")).toBe("Filed with lookout's expert (request r4); it decides at its next daily run.");
     expect(await file(t, "scheduled", "e")).toBe("Filed with lookout's expert (request r5); it looks at it soon.");
     expect(await file(t, undefined, "f")).toBe("Filed with lookout's expert (request r6); it looks at it soon.");
-    // The expert's login state is not his DM's: a group hears the same, only without the request's id.
-    expect(await file(g, "paused", "g")).toBe("Filed with lookout's expert; the expert's own login has ended, so it looks at it at its next run after the owner renews that login.");
+    // The expert's login state is not his DM's: a group hears the same, the request's id included (it is shared).
+    expect(await file(g, "paused", "g")).toBe("Filed with lookout's expert (request r7); the expert's own login has ended, so it looks at it at its next run after the owner renews that login.");
   });
 
   test("the expert's login notice: its own route, only with the inbound token, recorded for the login desk", async () => {

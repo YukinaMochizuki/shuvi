@@ -7,7 +7,7 @@
  *
  *   1. the owner sends an X link: the server prewarms it, the runner child's auto-read reads it before the model, and
  *      the model reads it again with read_link. The runner child queues ONE contact in shuvi.db (one per turn and
- *      thing read), and the server's `lookout-contacts` loop sends it to lookout: owner scope, the DM's chat id,
+ *      thing read), and the server's `lookout-contacts` loop sends it to lookout: shared scope (he did not say it is private), the DM's chat id,
  *      initiated by the owner, the post's id; then the queue is empty.
  *   1b. the owner asks a question with no link; the model reads a page nobody posted (a search hit): no contact is
  *      queued (only a link a chat message carried is a contact), and lookout still has the one.
@@ -165,9 +165,9 @@ await Bun.sleep(1500); // room for a second contact to show up
 const posts = lookout.of("/v1/contacts");
 check(lookout.contacts.size === 1 && posts.length === 1, `one contact, sent once (${lookout.contacts.size} contact(s), ${posts.length} post(s))`);
 const c = [...lookout.contacts.values()][0]!.body;
-check(c.scope === "owner" && c.chat === String(OWNER) && c.chat_label === "the owner's DM" && c.initiated_by_owner === true && c.via === "read", `owner scope, the DM, his: ${JSON.stringify({ scope: c.scope, chat: c.chat, label: c.chat_label, initiated: c.initiated_by_owner, via: c.via })}`);
+check(c.scope === "shared" && c.chat === String(OWNER) && c.chat_label === "the owner's DM" && c.initiated_by_owner === true && c.via === "read", `shared scope, the DM, his: ${JSON.stringify({ scope: c.scope, chat: c.chat, label: c.chat_label, initiated: c.initiated_by_owner, via: c.via })}`);
 check((c.post as { id?: string } | undefined)?.id === "x:1234567890", "it carries the post's id");
-check(posts[0]!.context === "owner" && posts[0]!.authed, "it went in the owner context, with the token");
+check(posts[0]!.context === null && posts[0]!.authed, "it went in the shared context, with the token");
 
 // ---- 1b. a page she found herself: read, and no contact -------------------------------------------------------
 tg.updates.push(dmUpdate(2, "which teapot should I buy?"));
