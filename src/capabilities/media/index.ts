@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { err, ok, type ToolContent, type ToolDef, type ToolResult } from "agent-runtime";
-import { describe, describeSong, describeSongPreview, Porchkit, PorchkitError, porchkitConfig, SONG_UPLOAD_MAX_BYTES, type FetchStatus, type PorchkitConfig, type SheetAnswer, type SheetRequest, type SongAnswer, type SongPreview } from "../../porchkit/client.ts";
+import { linkSchema, porchkitTools, songResult as sharedSongResult, type CallSource } from "agent-runtime/tools/porchkit";
+import { describe, describeSong, describeSongPreview, Porchkit, porchkitConfig, SHUVI_WORDING, SONG_UPLOAD_MAX_BYTES, type PorchkitConfig, type SongAnswer, type SongPreview } from "../../porchkit/client.ts";
 import { dataDirFrom } from "../../env.ts";
 import type { Db } from "../../store/db.ts";
 import { getEvent, type Chat, type MessageAttachment } from "../../store/events.ts";
@@ -11,20 +12,29 @@ import { attachmentFetcher, fileNotKept, TELEGRAM_DOWNLOAD_LIMIT } from "../atta
 import { ComputerError } from "../computer/computer.ts";
 import { computerConfig, type ComputerConfig } from "../computer/config.ts";
 import { readFromComputer, safeName } from "../computer/files.ts";
-import { computersFor, localSheet, SHEET_DESCRIPTION, SHEET_FILE_NOTE, sheetSchema } from "../computer/index.ts";
-import { parseTime, sheetActsForOwner, sheetOptions, type SheetArgs } from "../computer/media.ts";
+import { computersFor, localSheet, SHEET_DESCRIPTION, SHEET_FILE_NOTE } from "../computer/index.ts";
+import { sheetActsForOwner, type SheetArgs } from "../computer/media.ts";
 import { actingFor, authorisation } from "../../agent/acting.ts";
 import { defineCapability, policyDelegates, policyEnables, reportContact, type Contact } from "../types.ts";
 import { AUTOREAD_HOLD_MS, AUTOREAD_READ_MS, autoread, autoreadHolds, autoreadParts, notesWithout, WHY_NOT, type Autoread, type AutoreadConfig } from "./autoread.ts";
 import { FETCH_JOB_KIND, fetchJobKind, startFetch } from "./fetch.ts";
 import { JOIN_WAIT_MS, joinedProbe, preparedLines, pruneResults, startPrewarms } from "./prewarm.ts";
 import { readTools, SAVE_NOTE } from "./read.ts";
-import { probeText, songText, subsText } from "./text.ts";
 
 /**
  * Media: links and videos, through porchkit (src/porchkit/client.ts), the platform's relay on the owner's
  * home connection and its main way out for reading. Always anonymous; porchkit keeps each site's request
  * budget, and refuses past it.
+ *
+ * THE LOOKING TOOLS ARE AGENT-RUNTIME'S (`agent-runtime/tools/porchkit`, shared with lookout's expert): read_link,
+ * video_probe, video_subs, video_sheet (of a link) and video_song (of a link) are built there, with shuvi's wording
+ * (client.ts `SHUVI_WORDING`) and its hooks: the prewarm's join (read_link: read.ts; video_probe: `joinedProbe`), the
+ * contacts a turn used, and shuvi's own SOURCES for video_sheet (`path`: a file on the computer, `localSheet`) and
+ * video_song (`message`: a file sent in the chat; `path`: a file on the computer). None of them is a URL porchkit could
+ * read, so each is a `CallSource` that makes the whole call itself, after the shared checks (a source that is a URL
+ * resolves to it instead and keeps the tool's own path: agent-runtime's `UrlSource`, `signedLink`). Everything else
+ * here is shuvi's: save_link, video_fetch, song_preview, the prewarm, auto-read, who may ask (ownerOnly), the prompt
+ * sections.
  *
  * WHY READING IS HERE (and not a capability of its own): reading a link and looking at a video are one
  * service, one token and one prewarm. The prewarm reads every link through `/read` (which probes a video
@@ -216,13 +226,8 @@ export function porchkitOf(cfg: MediaConfig): Porchkit {
   return p;
 }
 
-/** A video's link: http(s) only (anything else is refused here, before porchkit sees it). */
-const link = (what: string) =>
-  z
-    .string()
-    .min(1)
-    .regex(/^https?:\/\/\S+$/i, "an http(s) link")
-    .describe(what);
+/** A video's link: http(s) only (anything else is refused here, before porchkit sees it): the shared tools' schema. */
+const link = linkSchema;
 
 const positive = (v: string | undefined, fallback: number) => (v && Number(v) > 0 ? Number(v) : fallback);
 
@@ -311,67 +316,9 @@ export function songContentType(name: string, mimeType?: string): string {
   return AUDIO_TYPES[name.toLowerCase().match(/\.([a-z0-9]+)$/)?.[1] ?? ""] ?? "application/octet-stream";
 }
 
-/** video_song's answer: the song line, then where to hear it when porchkit says. */
+/** video_song's answer: the song line, then where to hear it when porchkit says (shared, with shuvi's track note). */
 export function songResult(s: SongAnswer): string {
-  const links = s.found ? [s.shazam_url, s.apple_music_url].filter((u): u is string => !!u && /^https:\/\//.test(u)) : [];
-  return `${songText(s)}${links.length ? `\nLinks: ${links.join(" ")}` : ""}`;
-}
-
-const mb = (n: number) => `${(n / 1e6).toFixed(1)} MB`;
-
-/** Wait (up to `ms`) for porchkit's download `key` to end. */
-async function awaitFetch(porch: Porchkit, key: string, ms: number, everyMs = 2_000): Promise<FetchStatus | undefined> {
-  const end = Date.now() + ms;
-  let st: FetchStatus | undefined;
-  for (;;) {
-    try {
-      st = await porch.fetchStatus(key);
-    } catch {
-      return st;
-    }
-    if (st.state === "done" || st.state === "failed" || Date.now() + everyMs > end) return st;
-    await Bun.sleep(everyMs);
-  }
-}
-
-/**
- * video_sheet of a link: porchkit's sheets, fetched with the token and handed over as images with the index.
- * A 409 `needs_file` (the download it needs has started) is waited for up to `waitMs`, then tried once more;
- * still not there, the model is told to ask again shortly, and what it can do meanwhile.
- */
-export async function urlSheet(porch: Porchkit, req: SheetRequest, waitMs: number): Promise<ToolResult> {
-  let ans: SheetAnswer;
-  try {
-    ans = await porch.sheet(req);
-  } catch (e) {
-    if (!(e instanceof PorchkitError && e.code === "needs_file")) return err(describe(e));
-    const started = e.body.fetch as FetchStatus | undefined;
-    const st = started?.key ? await awaitFetch(porch, started.key, waitMs) : undefined;
-    if (st?.state === "failed") return err(`The video had to be downloaded for that sheet, and the download failed. ${describe(new PorchkitError(0, st.error?.error ?? "failed", st.error?.detail ?? "", (st.error ?? {}) as Record<string, unknown>, st.error?.retry_after))}`);
-    if (st?.state !== "done") {
-      const progress = st?.bytes ? `${mb(st.bytes)}${st.total ? ` of ${mb(st.total)}` : ""} so far` : "just started";
-      return ok(
-        `No sheets yet: the video has to be downloaded for that sheet, and its download is under way on the media service (${progress}). Call video_sheet again with the same arguments in a minute or two. Meanwhile video_probe and video_subs work, and source: "storyboard" gives a quick low-resolution sheet where the site has previews.`,
-      );
-    }
-    try {
-      ans = await porch.sheet(req);
-    } catch (e2) {
-      return err(describe(e2));
-    }
-  }
-  let images: Uint8Array[];
-  try {
-    images = await Promise.all(ans.sheets.map((s) => porch.sheetImage(s.url)));
-  } catch (e) {
-    return err(`The sheets were made but could not be read back: ${describe(e)}`);
-  }
-  const later = ans.source === "storyboard" && ans.fetch ? `\n(These are from the site's low-resolution previews; the video is downloading, so in a few minutes video_sheet with source: "file" gives sharp frames.)` : "";
-  const content: ToolContent[] = [
-    { type: "text", text: `${ans.index.trimEnd()}\n${images.length} sheet(s), in order:${later}` },
-    ...images.map((b) => ({ type: "image" as const, data: Buffer.from(b).toString("base64"), mimeType: "image/jpeg" })),
-  ];
-  return { content };
+  return sharedSongResult(s, { trackNote: SHUVI_WORDING.trackNote! });
 }
 
 // ---- song_preview -------------------------------------------------------------------------------------
@@ -453,72 +400,93 @@ export const media = defineCapability<MediaConfig>({
     const report = (c: Contact) => reportContact(ctx, c);
     const computer = cfg.computer && policyEnables(chatPolicy, "computer") ? cfg.computer : null;
 
-    const probe: ToolDef<{ url: string }> = {
-      name: "video_probe",
-      description:
-        "What a video link is, without downloading it: title, uploader, date, length, resolution, chapters, which subtitles and automatic captions exist. Fast, and cached: use it first on any video link (YouTube, X, Instagram, TikTok, Vimeo, Bilibili, short links…).",
-      inputSchema: { url: link("The video's link, as it was sent") },
-      async handler(a) {
+    /** A source with no schema where the chat has no computer: a `path` given anyway is refused, as before the tools were shared. */
+    const noComputer = (what: string): CallSource => ({ arg: "path", schema: {}, handle: async () => err(`There is no computer in this chat to read a file from; give ${what} instead.`) });
+
+    const sheetPath: CallSource = computer
+      ? {
+          arg: "path",
+          schema: { path: z.string().min(1).optional().describe("Or: a video file on the computer, e.g. ~/inbox/123-clip.mp4") },
+          extra: { background: z.boolean().optional().describe("With path: false waits for the sheets (default true)") },
+          handle: (a) => localSheet({ db, chat, computers: computersFor(db, computer), cfg: computer }, s, { ...(a as SheetInput), path: a.path as string }),
+        }
+      : noComputer("the video's link (url)");
+
+    const songMessage: CallSource = {
+      arg: "message",
+      schema: { message: z.number().int().positive().optional().describe("Or: the #number of a message with a voice message, audio, video or file") },
+      async handle(a, checked) {
+        const at = checked.at as number | undefined;
+        const seq = a.message as number;
+        const f = songFileIn(db, chat, seq);
+        if ("error" in f) return err(f.error);
+        songAttachments.request(db, seq);
+        const got = await songAttachments.await(db, cfg.dataDir, seq, cfg.attachWaitMs);
+        if ("error" in got) return err(got.error);
         try {
-          const { probe: p } = await joinedProbe(db, porch, chat.id, turnId, a.url, { waitMs: cfg.joinWaitMs });
-          report({ via: "probe", url: a.url, answer: p as unknown as Record<string, unknown> });
-          return ok(probeText(p));
+          const ans = await porch.songUpload(got.bytes, songContentType(f.attachment.name, f.attachment.mimeType), at);
+          songAttachments.done(db, cfg.dataDir, seq);
+          return ok(songResult(ans));
         } catch (e) {
-          return err(describe(e));
+          return err(describeSong(e));
         }
       },
     };
 
-    const subs: ToolDef<{ url: string; lang?: string; from?: number | string; to?: number | string }> = {
-      name: "video_subs",
-      description:
-        "A video's subtitles as text, one `[mm:ss] line` per line: what is said, and when. Manual subtitles are preferred, then automatic captions in the video's own language; `lang` picks a language (e.g. en, ja; a machine translation only when named). " +
-        "A long track comes in parts: the answer says where it was cut and the `from` to read on with; `from` / `to` also read just a window.",
-      inputSchema: {
-        url: link("The video's link"),
-        lang: z.string().max(35).optional().describe("A language code, e.g. en, ja, zh-TW (default: the original language)"),
-        from: z.union([z.number().nonnegative(), z.string()]).optional().describe('Start of the window: seconds, or "mm:ss" / "hh:mm:ss"'),
-        to: z.union([z.number().nonnegative(), z.string()]).optional().describe("End of the window, as from"),
-      },
-      async handler(a) {
-        try {
-          const page = subsText(await porch.subs(a.url, a.lang), a);
-          return page.ok ? ok(page.text) : err(page.error);
-        } catch (e) {
-          return err(describe(e));
+    const songPath: CallSource = computer
+      ? {
+          arg: "path",
+          schema: { path: z.string().min(1).optional().describe("Or: a sound or video file on the computer, e.g. ~/inbox/123-clip.mp4") },
+          async handle(a, checked) {
+            const at = checked.at as number | undefined;
+            const path = a.path as string;
+            let bytes: Uint8Array;
+            try {
+              bytes = await readFromComputer({ db, chat, computers: computersFor(db, computer), cfg: computer }, computer, path, SONG_UPLOAD_MAX_BYTES, (_, n) => `${path} is ${sizeOver(n, SONG_UPLOAD_MAX_BYTES, 1e6)}; a song can be recognised from a file up to ${SONG_FILE_LIMIT}. Cut the part to listen to (e.g. ffmpeg -ss 60 -t 30 -vn) and give that. Nothing was sent.`, "sent");
+            } catch (e) {
+              return err(e instanceof ComputerError ? e.message : `Reading it failed: ${e instanceof Error ? e.message : String(e)}`);
+            }
+            try {
+              return ok(songResult(await porch.songUpload(bytes, songContentType(path), at)));
+            } catch (e) {
+              return err(describeSong(e));
+            }
+          },
         }
-      },
-    };
+      : noComputer("a video's link (url) or a message's #number");
 
-    const sheet: ToolDef<SheetInput> = {
-      name: "video_sheet",
-      description:
-        `Look at a video as contact sheets: ${SHEET_DESCRIPTION} ` +
-        "Give the video's `url` (anyone may ask; the media service gets the frames, from the site's previews or by downloading it, and you get the sheets at once)" +
-        (computer
-          ? ', or the `path` of a file on your computer (only for the owner; in the background by default, the sheets coming back with the job\'s result; background: false waits). '
-          : ". ") +
-        'For a link, `source` picks where frames come from: "storyboard" (the site\'s low-resolution previews: seconds, no download), "file" (the downloaded video: sharp), or "auto" (the default).',
-      inputSchema: {
-        url: link("The video's link").optional(),
-        ...(computer ? { path: z.string().min(1).optional().describe("Or: a video file on the computer, e.g. ~/inbox/123-clip.mp4") } : {}),
-        ...sheetSchema,
-        source: z.enum(["auto", "file", "storyboard"]).optional().describe('With url: "storyboard", "file" or "auto" (default)'),
-        ...(computer ? { background: z.boolean().optional().describe("With path: false waits for the sheets (default true)") } : {}),
+    // agent-runtime's video tools (`agent-runtime/tools/porchkit`), with shuvi's wording, the prewarm's join for
+    // video_probe, its contacts, and its own sources for video_sheet and video_song.
+    const [probe, subs, sheet, song] = porchkitTools({
+      client: porch,
+      tools: ["video_probe", "video_subs", "video_sheet", "video_song"],
+      wording: SHUVI_WORDING,
+      sheetWaitMs: cfg.sheetWaitMs,
+      join: { probe: async (url) => (await joinedProbe(db, porch, chat.id, turnId, url, { waitMs: cfg.joinWaitMs })).probe },
+      onAnswer: (c) => report({ via: c.via, url: c.url, answer: c.answer as unknown as Record<string, unknown> }),
+      video: {
+        video_sheet: {
+          description:
+            `Look at a video as contact sheets: ${SHEET_DESCRIPTION} ` +
+            "Give the video's `url` (anyone may ask; the media service gets the frames, from the site's previews or by downloading it, and you get the sheets at once)" +
+            (computer
+              ? ', or the `path` of a file on your computer (only for the owner; in the background by default, the sheets coming back with the job\'s result; background: false waits). '
+              : ". ") +
+            'For a link, `source` picks where frames come from: "storyboard" (the site\'s low-resolution previews: seconds, no download), "file" (the downloaded video: sharp), or "auto" (the default).',
+          oneOf: computer ? "Give one of url (a link) or path (a file on your computer)." : "Give the video's url.",
+          sources: [sheetPath],
+        },
+        video_song: {
+          description:
+            "Recognise the song a video or a clip plays (Shazam, through the media service): its title and artist in the song's own language with English beside them, album and year, and where in the song it was heard. A short video's song already comes with read_link. " +
+            `Give exactly one: \`url\`, a video's link (anyone may ask); \`message\`, the #number of a message carrying a voice message, audio, a video, a video note or a file (up to ${SENT_FILE_LIMIT})` +
+            (computer ? `; or \`path\`, a file on your computer (up to ${SONG_FILE_LIMIT}; only for the owner)` : "") +
+            ". `at`: where in it to listen (default: the middle).",
+          oneOf: computer ? "Give exactly one of url (a video's link), message (a #number) or path (a file on your computer)." : "Give exactly one of url (a video's link) or message (a #number).",
+          sources: [songMessage, songPath],
+        },
       },
-      async handler(a) {
-        if ((a.url === undefined) === (a.path === undefined)) return err(computer ? "Give one of url (a link) or path (a file on your computer)." : "Give the video's url.");
-        const plan = sheetOptions(a);
-        if (!plan.ok) return err(plan.error);
-        if (a.path !== undefined) {
-          if (!computer) return err("There is no computer in this chat to read a file from; give the video's link (url) instead.");
-          return localSheet({ db, chat, computers: computersFor(db, computer), cfg: computer }, s, { ...a, path: a.path });
-        }
-        const req: SheetRequest = { url: a.url! };
-        for (const k of ["every", "count", "scene", "from", "to", "grid", "source"] as const) if (a[k] !== undefined) (req as Record<string, unknown>)[k] = a[k];
-        return urlSheet(porch, req, cfg.sheetWaitMs);
-      },
-    };
+    }).tools as [ToolDef, ToolDef, ToolDef, ToolDef];
 
     const fetchTool: ToolDef<{ url: string; quality?: "low" | "best" }> = {
       name: "video_fetch",
@@ -539,65 +507,6 @@ export const media = defineCapability<MediaConfig>({
           authorised: authorisation(actingFor(s, "video_fetch")),
         });
         return r.ok ? ok(r.text) : err(r.text);
-      },
-    };
-
-    const song: ToolDef<{ url?: string; message?: number; path?: string; at?: number | string }> = {
-      name: "video_song",
-      description:
-        "Recognise the song a video or a clip plays (Shazam, through the media service): its title and artist in the song's own language with English beside them, album and year, and where in the song it was heard. A short video's song already comes with read_link. " +
-        `Give exactly one: \`url\`, a video's link (anyone may ask); \`message\`, the #number of a message carrying a voice message, audio, a video, a video note or a file (up to ${SENT_FILE_LIMIT})` +
-        (computer ? `; or \`path\`, a file on your computer (up to ${SONG_FILE_LIMIT}; only for the owner)` : "") +
-        ". `at`: where in it to listen (default: the middle).",
-      inputSchema: {
-        url: link("A video's link").optional(),
-        message: z.number().int().positive().optional().describe("Or: the #number of a message with a voice message, audio, video or file"),
-        ...(computer ? { path: z.string().min(1).optional().describe("Or: a sound or video file on the computer, e.g. ~/inbox/123-clip.mp4") } : {}),
-        at: z.union([z.number().nonnegative(), z.string()]).optional().describe('Where to listen: seconds, or "mm:ss" (default: the middle)'),
-      },
-      async handler(a): Promise<ToolResult> {
-        const given = [a.url, a.message, a.path].filter((x) => x !== undefined).length;
-        if (given !== 1) return err(computer ? "Give exactly one of url (a video's link), message (a #number) or path (a file on your computer)." : "Give exactly one of url (a video's link) or message (a #number).");
-        let at: number | undefined;
-        if (a.at !== undefined) {
-          at = parseTime(a.at);
-          if (at === undefined) return err(`at is not a time: ${JSON.stringify(a.at)}. Use seconds or mm:ss.`);
-        }
-        if (a.url !== undefined) {
-          try {
-            return ok(songResult(await porch.song({ url: a.url }, at)));
-          } catch (e) {
-            return err(describeSong(e));
-          }
-        }
-        if (a.path !== undefined) {
-          if (!computer) return err("There is no computer in this chat to read a file from; give a video's link (url) or a message's #number instead.");
-          const path = a.path;
-          let bytes: Uint8Array;
-          try {
-            bytes = await readFromComputer({ db, chat, computers: computersFor(db, computer), cfg: computer }, computer, path, SONG_UPLOAD_MAX_BYTES, (_, n) => `${path} is ${sizeOver(n, SONG_UPLOAD_MAX_BYTES, 1e6)}; a song can be recognised from a file up to ${SONG_FILE_LIMIT}. Cut the part to listen to (e.g. ffmpeg -ss 60 -t 30 -vn) and give that. Nothing was sent.`, "sent");
-          } catch (e) {
-            return err(e instanceof ComputerError ? e.message : `Reading it failed: ${e instanceof Error ? e.message : String(e)}`);
-          }
-          try {
-            return ok(songResult(await porch.songUpload(bytes, songContentType(path), at)));
-          } catch (e) {
-            return err(describeSong(e));
-          }
-        }
-        const seq = a.message!;
-        const f = songFileIn(db, chat, seq);
-        if ("error" in f) return err(f.error);
-        songAttachments.request(db, seq);
-        const got = await songAttachments.await(db, cfg.dataDir, seq, cfg.attachWaitMs);
-        if ("error" in got) return err(got.error);
-        try {
-          const ans = await porch.songUpload(got.bytes, songContentType(f.attachment.name, f.attachment.mimeType), at);
-          songAttachments.done(db, cfg.dataDir, seq);
-          return ok(songResult(ans));
-        } catch (e) {
-          return err(describeSong(e));
-        }
       },
     };
 

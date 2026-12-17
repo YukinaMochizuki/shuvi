@@ -31,7 +31,8 @@ import { createHash } from "node:crypto";
  *                       (`SONG`, as /media/song answers it); a TikTok profile (`TIKTOK_PROFILE`) as an `account`
  *                       (name, handle, ids, bio, avatar as a file key, counts, verified), one that gives only its
  *                       handle (`TIKTOK_BARE`: no counts, no bio, no avatar); a JavaScript shell (`SHELL_PAGE`) is
- *                       502 upstream_shell; a `.pdf` is 415 unsupported_type; anything else 404. A speculative read
+ *                       502 upstream_shell, and one answered as a page (`SHELL_TEXT_PAGE`) is a 200 with a shell's
+ *                       text; a `.pdf` is 415 unsupported_type; anything else 404. A speculative read
  *                       leaves a video's transcript and sheet out, as porchkit does. Its files (images,
  *                       posters, the page's whole text and original) are served by GET /files/<key>.
  *
@@ -219,6 +220,8 @@ export const RAW_JSON = "https://api.example.com/data.json";
 export const TIKTOK_PROFILE = "https://www.tiktok.com/@example_dancer";
 export const TIKTOK_BARE = "https://www.tiktok.com/@example_quiet";
 export const SHELL_PAGE = "https://shell.example.com/app";
+/** A page porchkit answers 200 whose text is only a JavaScript shell's own words (what its own guard let through). */
+export const SHELL_TEXT_PAGE = "https://shell.example.com/let-through";
 
 /** The long page's whole markdown: numbered paragraphs, well over `pageMaxChars`. */
 export const LONG_MARKDOWN = `# An example article\n\n${Array.from({ length: 400 }, (_, i) => `Paragraph ${i + 1} of the example article, made up for tests and saying nothing at all.`).join("\n\n")}\n`;
@@ -980,6 +983,9 @@ export class FakePorchkit {
     if (url === TIKTOK_BARE) {
       // An answer with only what the site gave: no name, no counts, no bio, no avatar, an id as a number.
       return Response.json({ kind: "account", source: "tiktok", canonical_url: TIKTOK_BARE, handle: "@example_quiet", uid: 6800000000000002, counts: { followers: null }, private: true, extra_field_from_a_newer_porchkit: { x: 1 }, ...base });
+    }
+    if (url === SHELL_TEXT_PAGE) {
+      return Response.json({ kind: "page", source: "generic", via: "http", canonical_url: url, title: "", markdown: "Please wait...\nLoading...", truncated: false, offset: 0, notes: [], ...base });
     }
     if (url === SHELL_PAGE) {
       return Response.json({ error: "upstream_shell", detail: 'the page is only a JavaScript shell ("Please wait..."), also in the browser' }, { status: 502 });

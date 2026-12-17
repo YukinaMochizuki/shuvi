@@ -19,7 +19,8 @@ import { BOOST_TERMS, cancelJob, computerJobKind, parseSheets, readJob, runSync,
 import { awaitInbox, inboxNote, inboxPass, sendFromComputer } from "./files.ts";
 import { browserSaveTool, browserUploadTool } from "./browser-save.ts";
 import { applyResultText, DECLARED_PATH } from "./declared.ts";
-import { DEFAULT_GRID, GRID_MAX, SHEET_EDGE, SHEET_MAX_FRAMES, sheetActsForOwner, sheetCommand, sheetOptions, type SheetArgs } from "./media.ts";
+import { sheetActsForOwner, sheetCommand, sheetOptions, type SheetArgs } from "./media.ts";
+import { SHEET_DESCRIPTION, sheetSchema } from "agent-runtime/tools/porchkit";
 import { grantedNames, grantsFor, requestSecret, requestSecretUpdate, syncGrants, TTLS, untilLabel, type ProvideVar, type Ttl } from "./secrets.ts";
 import { allProfiles, profileNames } from "../../secrets/source.ts";
 import { allNotes, DETAILS_MAX, getNote, setNote, SUMMARY_MAX } from "../../secrets/notes.ts";
@@ -176,23 +177,11 @@ export async function maintainPass(db: Db, computers: Computers, cfg: ComputerCo
 export const SHEET_FILE_NOTE =
   "A file on the computer is the owner's to look at. With the video's link (url), video_sheet works for anyone, where it is offered; otherwise tell them only the owner can have that file looked at.";
 
-/** What video_sheet does, in its description (this capability's and media's). */
-export const SHEET_DESCRIPTION =
-  "frames tiled in order, each with its time (mm:ss) under it, plus an index (duration, resolution, each sheet's frames' times). " +
-  "Spacing, at most one of: `every` (seconds between frames), `count` (frames spread evenly), `scene: true` (the start and a frame at each scene change); none: a count chosen from the length (16 for a short clip, more for a long one). " +
-  `\`from\` / \`to\` sheet only that window: to look closer at a part, give its window and a smaller \`every\` rather than sheeting the whole video again. At most ${SHEET_MAX_FRAMES} frames per call; more is refused with how to narrow it. ` +
-  `Each sheet is \`grid\` (columns x rows, default ${DEFAULT_GRID.cols}x${DEFAULT_GRID.rows}) frames, at most ${SHEET_EDGE} px on its long edge.`;
-
-const time = z.union([z.number().nonnegative(), z.string()]);
-/** video_sheet's spacing, window and grid (this capability's and media's). */
-export const sheetSchema = {
-  every: z.number().positive().optional().describe("Seconds between frames, e.g. 10, or 0.5 inside a short window"),
-  count: z.number().int().positive().optional().describe(`How many frames, spread evenly (at most ${SHEET_MAX_FRAMES})`),
-  scene: z.boolean().optional().describe("true: a frame at each scene change (cut) instead"),
-  from: time.optional().describe('Start of the window: seconds, or "mm:ss" / "hh:mm:ss" (default: the start)'),
-  to: time.optional().describe("End of the window, as from (default: the end)"),
-  grid: z.string().optional().describe(`Columns x rows per sheet, e.g. "4x4" (default), "3x2"; each 1 to ${GRID_MAX}`),
-};
+/**
+ * What video_sheet does, in its description, and its spacing, window and grid (this capability's and media's):
+ * agent-runtime's, shared with media's video_sheet of a link.
+ */
+export { SHEET_DESCRIPTION, sheetSchema };
 
 export type LocalSheetInput = SheetArgs & { path: string; background?: boolean };
 
