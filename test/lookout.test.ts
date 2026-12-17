@@ -867,8 +867,8 @@ describe("a read as lookout takes it (`read`)", () => {
   test("a page: `read` with what keys and describes it, never its markdown; title and excerpt as before", () => {
     const db = memDb();
     const md = "a paragraph of the page\n".repeat(20_000);
-    const b = bodyOf(db, { kind: "page", source: "generic", via: "http", canonical_url: LONG_PAGE, title: " A page ", byline: "Someone", site_name: "Example News", lang: "en", markdown: md, truncated: true, next_offset: 20000, full: { key: "k" }, links: ["https://a.example"], images: [{ url: "https://i.example/1.png" }], videos: [{ media_url: YT }], notes: [] });
-    expect(b.read).toEqual({ kind: "page", source: "generic", canonical_url: LONG_PAGE, title: " A page ", site_name: "Example News", lang: "en" });
+    const b = bodyOf(db, { kind: "page", source: "generic", via: "http", canonical_url: LONG_PAGE, title: " A page ", byline: "Someone", published: "2026-12-01", site_name: "Example News", lang: "en", markdown: md, truncated: true, next_offset: 20000, full: { key: "k" }, links: ["https://a.example"], images: [{ url: "https://i.example/1.png" }], videos: [{ media_url: YT }], notes: [] });
+    expect(b.read).toEqual({ kind: "page", source: "generic", canonical_url: LONG_PAGE, title: " A page ", site_name: "Example News", lang: "en", published: "2026-12-01" });
     expect(b).toMatchObject({ via: "read", canonical_url: LONG_PAGE, title: "A page" });
     expect(b.post).toBeUndefined();
     expect(b.video).toBeUndefined();

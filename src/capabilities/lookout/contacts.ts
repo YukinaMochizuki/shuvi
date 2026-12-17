@@ -202,15 +202,16 @@ const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v =
 
 /**
  * porchkit's `/read` answer as a contact's `read`: only what lookout reads of it (its store.ReadAnswer), each of the
- * type it reads. Any kind: `kind`, `source`, `canonical_url`, and a page's `title`, `site_name`, `lang`, a torrent's
- * `id`, `title`, `created_at`, `info_hash`, `size`, `category`, `submitter`. A post's also its `id`, `author`,
+ * type it reads. Any kind: `kind`, `source`, `canonical_url`, and a page's `title`, `site_name`, `lang`, `published`
+ * (its date, as lookout's page keeps it), a torrent's `id`, `title`, `created_at`, `info_hash`, `size`, `category`,
+ * `submitter`. A post's also its `id`, `author`,
  * `created_at`, `lang`, its text (cut to `MAX_READ_TEXT`), every media item (its `type` and `media_url`, so lookout
  * counts them: a reel is a post whose one media is its video), a video's probe as `videoOf` keys it (with yt-dlp's
  * `extractor_key`), and its quoted post, one level. Never a page's markdown, raw text, a torrent's description, a
  * profile's ids and counts, a video's transcript, poster, sheet or song, metrics, replies, links or notes.
  */
 export function readOf(a: Record<string, unknown>, quoted = false): Record<string, unknown> {
-  const out = pick(a, ["kind", "source", "canonical_url", "id", "created_at", "lang", "title", "site_name", "info_hash", "size", "category", "submitter"]);
+  const out = pick(a, ["kind", "source", "canonical_url", "id", "created_at", "lang", "title", "site_name", "published", "info_hash", "size", "category", "submitter"]);
   if (a.kind !== "post") return out;
   if (str(a.text)) out.text = cutBytes(a.text as string, MAX_READ_TEXT);
   const author = authorOf(a.author as Post["author"]);
