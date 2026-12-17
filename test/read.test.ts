@@ -10,13 +10,13 @@ import { prewarmLinks } from "../src/capabilities/media/links.ts";
 import { prewarmsOf } from "../src/capabilities/media/prewarm.ts";
 import { MAX_READ_IMAGES, readContent, renderRead, SAVE_NOTE } from "../src/capabilities/media/read.ts";
 import { capabilityInbound } from "../src/capabilities/types.ts";
-import { describeRead, Porchkit, porchkitConfig, PorchkitError, READ_BROWSER_HINT, READ_UNAVAILABLE, READ_UNAVAILABLE_ANON, type Post, type PostVideo } from "../src/porchkit/client.ts";
+import { describeRead, Porchkit, porchkitConfig, PorchkitError, READ_BROWSER_HINT, READ_SHELL, READ_UNAVAILABLE, READ_UNAVAILABLE_ANON, type Post, type PostVideo } from "../src/porchkit/client.ts";
 import { parsePolicy, type Policy } from "../src/policy/policy.ts";
 import { recordBatch } from "../src/server/poller.ts";
 import type { Db } from "../src/store/db.ts";
 import { claimTurn } from "../src/store/turns.ts";
 import { FakeHangar } from "./fake-hangar.ts";
-import { FakePorchkit, LONG_HTML, LONG_MARKDOWN, LONG_PAGE, RAW_JSON, REDDIT_POST, SHORT_PAGE, TINY_JPEG, X_POST } from "./fake-porchkit.ts";
+import { FakePorchkit, LONG_HTML, LONG_MARKDOWN, LONG_PAGE, RAW_JSON, REDDIT_POST, SHELL_PAGE, SHORT_PAGE, TIKTOK_BARE, TIKTOK_PROFILE, TINY_JPEG, X_POST } from "./fake-porchkit.ts";
 import { dmUpdate, memDb, OWNER, ownerChatId, ownerSays, ScriptedAdapter, type Step } from "./helpers.ts";
 
 const fakes: { stop(): void }[] = [];
@@ -217,6 +217,74 @@ describe("a page", () => {
   });
 });
 
+describe("an account (a social profile)", () => {
+  test("a TikTok profile: name and handle, verified, link, every count, ids, the bio, the avatar as an image", async () => {
+    const p = porch();
+    const a = await client(p).read({ url: TIKTOK_PROFILE });
+    const r = renderRead(a, { saveable: true });
+    expect(r.text).toBe(
+      [
+        "Account on TikTok: Example Dancer (@example_dancer)",
+        "verified",
+        "Link: https://www.tiktok.com/@example_dancer",
+        "12,345 followers · 67 following · 890,123 likes · 42 videos",
+        "IDs: uid 6800000000000000001, sec_uid MS4wLjABAAAAexample",
+        "",
+        "Bio:\nDancing, made up for tests.\nBookings: see link",
+        "",
+        "Avatar: image 1",
+        "",
+        "(1 image(s) follow, in order.)",
+      ].join("\n"),
+    );
+    expect(r.images).toEqual([{ label: "Example Dancer (@example_dancer)'s avatar", source: { file: (a as { avatar: { key: string } }).avatar.key } }]);
+    const content = await readContent(client(p), r);
+    expect(content.filter((c) => c.type === "image")).toHaveLength(1);
+    expect(JSON.stringify(content)).not.toContain("/files/");
+  });
+
+  test("only what the site gave: missing counts are said to be missing, never zero; a numeric id, extra fields, no avatar", async () => {
+    const p = porch();
+    const r = renderRead(await client(p).read({ url: TIKTOK_BARE }), { saveable: false });
+    expect(r.text).toBe(
+      [
+        "Account on TikTok: @example_quiet",
+        "private (its posts are shown only to its followers)",
+        "Link: https://www.tiktok.com/@example_quiet",
+        "Counts: the site gave none (followers, likes and the rest are unknown, not zero).",
+        "IDs: uid 6800000000000002",
+        "",
+        "(no bio)",
+      ].join("\n"),
+    );
+    expect(r.images).toHaveLength(0);
+    // Some counts given: the rest named as not given.
+    const some = renderRead({ kind: "account", handle: "a", counts: { followers: 0, videos: 3 } }, { saveable: false }).text;
+    expect(some).toContain("0 followers · 3 videos (not given: following, likes)");
+    // An avatar that is a URL, not porchkit's file key, is never fetched nor shown.
+    const url = renderRead({ kind: "account", handle: "a", avatar: "https://p16.tiktokcdn.com/a.jpeg" } as never, { saveable: false });
+    expect(url.images).toHaveLength(0);
+    expect(url.text).not.toContain("tiktokcdn");
+  });
+
+  test("in a turn: read_link renders it; save_link refuses it with what instead", async () => {
+    const p = porch();
+    const hangar = new FakeHangar();
+    fakes.push(hangar);
+    const env = { ...p.env(), ...hangar.env({ SHUVI_WEB: "off", SHUVI_DATA_DIR: mkdtempSync(join(tmpdir(), "shuvi-read-data-")), SHUVI_COMPUTER_READY_SEC: "5" }) };
+    const db = memDb();
+    ownerSays(db, `who is this ${TIKTOK_PROFILE}`);
+    const a = await dmTurn(db, env, [{ tool: "read_link", args: { url: TIKTOK_PROFILE } }, { tool: "save_link", args: { url: TIKTOK_PROFILE } }, { tool: "pass" }]);
+    const read = a.toolResults[0]!.result;
+    expect(read.isError ?? false).toBe(false);
+    expect(text(read)).toStartWith("Account on TikTok: Example Dancer (@example_dancer)");
+    expect(images(read)).toHaveLength(1);
+    expect(JSON.stringify(a.toolResults)).not.toContain('"kind":"account"');
+    expect(a.toolResults[1]!.result.isError).toBe(true);
+    expect(text(a.toolResults[1]!.result)).toStartWith("That link is an account's profile: read_link shows it whole");
+  });
+});
+
 describe("porchkit's errors, as the model reads them", () => {
   test("422 unavailable, 429 with how long, 415 naming the type", async () => {
     const p = porch();
@@ -236,6 +304,9 @@ describe("porchkit's errors, as the model reads them", () => {
     expect(await fail("https://docs.example.com/report.pdf")).toBe("That link leads to a file of type application/pdf, which read_link does not read: it reads posts, web pages, JSON and plain text. Say what it is rather than guessing at what is in it.");
     expect(describeRead(new PorchkitError(415, "unsupported_type", "an archive"))).toContain("(an archive.)");
     expect(await fail("https://nothing.example.com/")).toBe("Nothing to read there: nothing at that URL.");
+    // A JavaScript shell ("Please wait...") is an error, never a page: nothing may be judged from it.
+    expect(await fail(SHELL_PAGE)).toBe(`${READ_SHELL} Say it couldn't be read.`);
+    expect(await fail(SHELL_PAGE)).not.toContain("Please wait");
   });
 
   test("read_link returns them as errors", async () => {
@@ -253,6 +324,13 @@ describe("read_link's errors where the chat has her browser", () => {
   const failed = new PorchkitError(502, "upstream_failed", "the site answered 500.");
   const slow = new PorchkitError(504, "upstream_timeout", "no answer within 90s.");
   const walled = new PorchkitError(422, "unavailable", "the Threads post page says the post is restricted for some audiences and cannot be seen logged out (porchkit is anonymous)");
+
+  test("upstream_shell (a JavaScript shell, even in porchkit's browser) says so, and points to browser_open where the chat has it", () => {
+    const shell = new PorchkitError(502, "upstream_shell", 'the page is only a JavaScript shell ("Please wait...")');
+    expect(describeRead(shell)).toBe(`${READ_SHELL} Say it couldn't be read.`);
+    expect(describeRead(shell, { browser: false })).toBe(describeRead(shell));
+    expect(describeRead(shell, { browser: true })).toBe(`${READ_SHELL} ${READ_BROWSER_HINT}`);
+  });
 
   test("unavailable, upstream_failed and upstream_timeout say to try browser_open first; without the browser they are as before", () => {
     expect(describeRead(walled)).toBe(
@@ -297,7 +375,7 @@ describe("read_link's errors where the chat has her browser", () => {
 
   const MEDIA_ONLY = "chats:\n  dm:\n    tools:\n      media: {}\n";
   const MEDIA_AND_BROWSER = "chats:\n  dm:\n    tools:\n      media: {}\n      browser: {}\n";
-  const LINKS = ["https://x.com/private/status/1", "https://example.com/broken", "https://example.com/slow", "https://x.com/busy/status/1", "https://nothing.example.com/"];
+  const LINKS = ["https://x.com/private/status/1", "https://example.com/broken", "https://example.com/slow", "https://x.com/busy/status/1", "https://nothing.example.com/", SHELL_PAGE];
   const readAll = async (policy: Policy) => {
     const p = porch();
     const db = memDb();
@@ -309,7 +387,8 @@ describe("read_link's errors where the chat has her browser", () => {
   test("in a turn: the chat's policy enables the browser, so the three codes point to browser_open, and rate_limited and not_found do not", async () => {
     const { tools, texts } = await readAll(policyOf(MEDIA_AND_BROWSER));
     expect(tools).toContain("browser_open");
-    const [walled, broken, slowly, busy, nothing] = texts;
+    const [walled, broken, slowly, busy, nothing, shell] = texts;
+    expect(shell).toBe(`${READ_SHELL} ${READ_BROWSER_HINT}`);
     expect(walled).toStartWith(READ_UNAVAILABLE_ANON);
     expect(walled).toEndWith(READ_BROWSER_HINT);
     expect(broken).toBe(`The site (or the downloader) failed: the site answered 500. Trying again later may work. ${READ_BROWSER_HINT}`);
@@ -322,7 +401,8 @@ describe("read_link's errors where the chat has her browser", () => {
   test("in a turn: a chat whose policy leaves the browser out keeps every text as it was", async () => {
     const { tools, texts } = await readAll(policyOf(MEDIA_ONLY));
     expect(tools).not.toContain("browser_open");
-    const [walled, broken, slowly, busy, nothing] = texts;
+    const [walled, broken, slowly, busy, nothing, shell] = texts;
+    expect(shell).toBe(`${READ_SHELL} Say it couldn't be read.`);
     expect(walled).toBe(`${READ_UNAVAILABLE} (The site said: Private video. Sign in if you've been granted access.)`);
     expect(broken).toBe("The site (or the downloader) failed: the site answered 500. Trying again later may work.");
     expect(slowly).toBe("The site did not answer in time: no answer within 90s. Trying again later may work.");

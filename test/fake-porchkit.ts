@@ -28,7 +28,10 @@ import { createHash } from "node:crypto";
  *                       `original` (`LONG_PAGE`), a short page read whole (`SHORT_PAGE`), raw JSON
  *                       (`RAW_JSON`), a known video's link (`videos`) as a `youtube` post whose video carries
  *                       its probe and poster; the X post's video (not on a speculative read) carries `song`
- *                       (`SONG`, as /media/song answers it); a `.pdf` is 415 unsupported_type; anything else 404. A speculative read
+ *                       (`SONG`, as /media/song answers it); a TikTok profile (`TIKTOK_PROFILE`) as an `account`
+ *                       (name, handle, ids, bio, avatar as a file key, counts, verified), one that gives only its
+ *                       handle (`TIKTOK_BARE`: no counts, no bio, no avatar); a JavaScript shell (`SHELL_PAGE`) is
+ *                       502 upstream_shell; a `.pdf` is 415 unsupported_type; anything else 404. A speculative read
  *                       leaves a video's transcript and sheet out, as porchkit does. Its files (images,
  *                       posters, the page's whole text and original) are served by GET /files/<key>.
  *
@@ -213,6 +216,9 @@ export const REDDIT_POST = "https://www.reddit.com/r/example/comments/abc123/an_
 export const LONG_PAGE = "https://news.example.com/long-article";
 export const SHORT_PAGE = "https://news.example.com/short-note";
 export const RAW_JSON = "https://api.example.com/data.json";
+export const TIKTOK_PROFILE = "https://www.tiktok.com/@example_dancer";
+export const TIKTOK_BARE = "https://www.tiktok.com/@example_quiet";
+export const SHELL_PAGE = "https://shell.example.com/app";
 
 /** The long page's whole markdown: numbered paragraphs, well over `pageMaxChars`. */
 export const LONG_MARKDOWN = `# An example article\n\n${Array.from({ length: 400 }, (_, i) => `Paragraph ${i + 1} of the example article, made up for tests and saying nothing at all.`).join("\n\n")}\n`;
@@ -950,6 +956,33 @@ export class FakePorchkit {
         notes: [],
         ...base,
       });
+    }
+    if (url === TIKTOK_PROFILE) {
+      return Response.json({
+        kind: "account",
+        source: "tiktok",
+        via: "rehydration",
+        canonical_url: TIKTOK_PROFILE,
+        url: TIKTOK_PROFILE,
+        handle: "example_dancer",
+        name: "Example Dancer",
+        sec_uid: "MS4wLjABAAAAexample",
+        uid: "6800000000000000001",
+        bio: "Dancing, made up for tests.\nBookings: see link",
+        avatar: { key: this.keep("tiktok-avatar", TINY_JPEG, "image/jpeg"), bytes: TINY_JPEG.length, type: "image/jpeg" },
+        counts: { followers: 12345, following: 67, likes: 890123, videos: 42 },
+        verified: true,
+        private: false,
+        notes: [],
+        ...base,
+      });
+    }
+    if (url === TIKTOK_BARE) {
+      // An answer with only what the site gave: no name, no counts, no bio, no avatar, an id as a number.
+      return Response.json({ kind: "account", source: "tiktok", canonical_url: TIKTOK_BARE, handle: "@example_quiet", uid: 6800000000000002, counts: { followers: null }, private: true, extra_field_from_a_newer_porchkit: { x: 1 }, ...base });
+    }
+    if (url === SHELL_PAGE) {
+      return Response.json({ error: "upstream_shell", detail: 'the page is only a JavaScript shell ("Please wait..."), also in the browser' }, { status: 502 });
     }
     if (url === RAW_JSON) {
       return Response.json({ kind: "raw", source: "generic", via: "http", canonical_url: url, content_type: "application/json", text: '{"example": true, "items": [1, 2, 3]}', truncated: false, offset: 0, notes: [], ...base });

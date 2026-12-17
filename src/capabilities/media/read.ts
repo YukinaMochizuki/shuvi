@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { err, ok, type ToolContent, type ToolDef, type ToolResult } from "agent-runtime";
-import { describeRead, FILE_KEY, type FileRef, type Page, type Porchkit, type Post, type PostImage, type PostVideo, type Raw, type ReadAnswer } from "../../porchkit/client.ts";
+import { describeRead, FILE_KEY, type Account, type FileRef, type Page, type Porchkit, type Post, type PostImage, type PostVideo, type Raw, type ReadAnswer } from "../../porchkit/client.ts";
 import type { Db } from "../../store/db.ts";
 import type { Chat } from "../../store/events.ts";
 import type { ComputerConfig } from "../computer/config.ts";
@@ -31,9 +31,14 @@ import { probeText, songText } from "./text.ts";
  *   page   title, byline, date, the markdown; when cut, how to read on (`offset`, free: from porchkit's
  *          cache) and, where the chat has a computer, that save_link puts the whole text there.
  *   raw    the text, with the same read-on line when cut.
+ *   account  a social profile (TikTok first): name and @handle, verified / private, the link, the counts the site gave
+ *          (a missing one is said to be missing, never filled in), its ids, the bio, the avatar as an image block.
+ *          save_link refuses it (there is no page to save).
+ *
+ * A page that is only a JavaScript shell ("Please wait…") is porchkit's 502 `upstream_shell`, an error, never a page.
  *
  * ITS ERRORS are porchkit's (client.ts `describeRead`). Where the chat's policy enables her browser, `unavailable`,
- * `upstream_failed` and `upstream_timeout` say to try the link with browser_open (her own, signed-in browser) before
+ * `upstream_failed`, `upstream_timeout` and `upstream_shell` say to try the link with browser_open (her own, signed-in browser) before
  * telling anyone it can't be read: read_link is anonymous, and a post Threads shows only to some audiences, say, opens
  * there. `rate_limited` never does (the browser is on the same home IP), nor do the other codes, nor any error
  * elsewhere (save_link, an image read back, the prewarm's log).
@@ -205,6 +210,53 @@ function postLines(p: Post, imgs: Images, depth: "top" | "quoted" | "comment", a
   return out;
 }
 
+/** A field of an answer as trimmed text (a number as its digits: an id), or "" for anything else. Tolerant: an account's fields are whatever porchkit could find. */
+export const field = (v: unknown): string => (typeof v === "string" ? v.trim() : typeof v === "number" && Number.isFinite(v) ? String(v) : "");
+
+/** A handle with one `@` before it, or undefined. */
+export const atHandle = (h: unknown): string | undefined => {
+  const t = field(h).replace(/^@+/, "");
+  return t ? `@${t}` : undefined;
+};
+
+/** An account's avatar key, when porchkit gave one of its own (a string or a `FileRef`; never a URL). */
+export const avatarKey = (a: Account): string | undefined => {
+  const v: unknown = a.avatar;
+  const k = typeof v === "string" ? v : v && typeof v === "object" ? (v as { key?: unknown }).key : undefined;
+  return typeof k === "string" && FILE_KEY.test(k) ? k : undefined;
+};
+
+const COUNTS = ["followers", "following", "likes", "videos"] as const;
+
+/** A profile's lines: only what the site gave; a count it did not give is said to be missing, never guessed. */
+function accountLines(a: Account, imgs: Images): string[] {
+  const site = sourceName(a.source);
+  const name = field(a.name) || undefined;
+  const handle = atHandle(a.handle);
+  const who = name && handle && name !== handle ? `${name} (${handle})` : name || handle;
+  const out = [`Account${site ? ` on ${site}` : ""}: ${who ?? "(the site gave no name or handle)"}`];
+  const flags = [a.verified === true ? "verified" : undefined, a.private === true ? "private (its posts are shown only to its followers)" : undefined].filter(Boolean);
+  if (flags.length) out.push(flags.join(" · "));
+  const link = field(a.canonical_url) || field(a.url);
+  if (link) out.push(`Link: ${link}`);
+  const mirror = viaMirror(a.via);
+  if (mirror) out.push(mirror);
+  const c = (a.counts && typeof a.counts === "object" ? a.counts : {}) as NonNullable<Account["counts"]>;
+  const given = COUNTS.filter((k) => typeof c[k] === "number" && Number.isFinite(c[k]));
+  const missing = COUNTS.filter((k) => !given.includes(k));
+  if (given.length) out.push(`${given.map((k) => `${n(c[k]!)} ${k}`).join(" · ")}${missing.length ? ` (not given: ${missing.join(", ")})` : ""}`);
+  else out.push("Counts: the site gave none (followers, likes and the rest are unknown, not zero).");
+  const ids = [field(a.uid) ? `uid ${field(a.uid)}` : undefined, field(a.sec_uid) ? `sec_uid ${field(a.sec_uid)}` : undefined].filter(Boolean);
+  if (ids.length) out.push(`IDs: ${ids.join(", ")}`);
+  out.push("", field(a.bio) ? `Bio:\n${field(a.bio)}` : "(no bio)");
+  const key = avatarKey(a);
+  if (key) {
+    const shown = imgs.add(`${who ?? "the account"}'s avatar`, { file: key });
+    out.push("", `Avatar: ${shown ?? `not shown (one read_link returns at most ${imgs.max} images)`}`);
+  }
+  return out;
+}
+
 const notesLines = (notes?: string[]) => (notes?.length ? ["", "Notes:", ...notes.map((x) => `- ${x}`)] : []);
 
 /** The read-on line of a cut page or raw answer. */
@@ -241,6 +293,8 @@ export function renderRead(a: ReadAnswer, opts: { saveable: boolean; maxImages?:
       out.push("", `Images on the page (${a.images.length}, listed, not fetched): ${shown.join(" ")}${a.images.length > MAX_LISTED_IMAGES ? ` …and ${a.images.length - MAX_LISTED_IMAGES} more` : ""}`);
     }
     if (a.links?.length) out.push("", `Links (${a.links.length}): ${a.links.slice(0, MAX_LISTED_LINKS).join(" ")}${a.links.length > MAX_LISTED_LINKS ? ` …and ${a.links.length - MAX_LISTED_LINKS} more` : ""}`);
+  } else if (a.kind === "account") {
+    out.push(...accountLines(a, imgs));
   } else {
     out.push(`Raw text${a.content_type ? ` (${a.content_type})` : ""}${a.canonical_url ? ` from ${a.canonical_url}` : ""}${a.offset ? `, from character ${n(a.offset)}` : ""}:`, "", a.text);
     const cut = cutLine(a, opts.saveable);
@@ -385,7 +439,7 @@ export function readTools(x: ReadToolsContext): ToolDef[] {
       } catch (e) {
         return err(describeRead(e, { browser: x.browser }));
       }
-      if (!answer || !["post", "page", "raw"].includes(answer.kind)) return err("The media service answered with something it should not have (no kind of answer read_link knows); nothing to show.");
+      if (!answer || !["post", "page", "raw", "account"].includes(answer.kind)) return err("The media service answered with something it should not have (no kind of answer read_link knows); nothing to show.");
       const content = await readContent(porch, renderRead(answer, { saveable: !!computer }), signal);
       // Used: it goes into the turn now, unless whoever called has given up on it.
       if (!signal?.aborted) x.report?.({ via: "read", url: a.url, answer: answer as unknown as Record<string, unknown> });
@@ -412,6 +466,7 @@ export function readTools(x: ReadToolsContext): ToolDef[] {
         return err(describeRead(e));
       }
       if (answer.kind === "post") return err("That link is a post: read_link shows it whole, images included, and save_link only saves pages and raw text. A video in it goes onto the computer with video_fetch and its url.");
+      if (answer.kind === "account") return err("That link is an account's profile: read_link shows it whole (name, counts, bio, avatar), and save_link only saves pages and raw text.");
       const plan = savePlan(answer, a.url, a.what ?? "text");
       if ("error" in plan) return err(plan.error);
       for (const p of plan.plans) if ("key" in p.from && !FILE_KEY.test(p.from.key)) return err("The media service answered with a file key that is not its own; nothing was saved.");

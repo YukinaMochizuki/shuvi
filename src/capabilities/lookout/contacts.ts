@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { and, asc, count, desc, eq, gte, lt, lte } from "drizzle-orm";
-import type { Post, Probe, ReadAnswer } from "../../porchkit/client.ts";
+import type { Account as Profile, Post, Probe, ReadAnswer } from "../../porchkit/client.ts";
 import type { Db } from "../../store/db.ts";
 import { botIdentity } from "../../agent/triggers.ts";
 import { kvGet, kvSet, triggersAfter, type Chat, type MessagePayload, type Speaker } from "../../store/events.ts";
@@ -33,9 +33,11 @@ import { Lookout, LookoutError } from "./client.ts";
  *               gives its `at` (so its key in lookout) and `via`; a later one adds what the first lacked and a longer
  *               excerpt wins. One already sent goes again, richer, under the same `at`: lookout updates the contact.
  *   WHAT        url, canonical_url, title, an excerpt of what was read (`MAX_EXCERPT` bytes: a post's text and its
- *               quoted post's, a page's markdown window, raw text, a video's description), via (read | probe |
+ *               quoted post's, a page's markdown window, raw text, a video's description, an account's bio), via (read | probe |
  *               browser), chat_label, at (when it was first reported), and for a post or a video the fields of
- *               porchkit's answer lookout keys it by (`postOf`, `videoOf`). A browser page: its address without query
+ *               porchkit's answer lookout keys it by (`postOf`, `videoOf`). An account's profile (porchkit's `account`)
+ *               is a title ("<name> (@handle) on <site>") and its bio only: lookout's contact takes no account identity
+ *               (it refuses unknown fields), so the profile's ids stay out until it does. A browser page: its address without query
  *               and fragment (`pageAddress`) and its title only, owner scope, whatever the chat.
  *   SCOPE       owner for any private chat (the owner's DM, or a private chat with someone else: a private
  *               conversation is not public) and every browser page; shared for a group. `chat` (the chat's Telegram id)
@@ -201,6 +203,22 @@ function who(p: Post): string {
   return str(p.author?.name) ?? str(p.author?.handle) ?? "an unknown author";
 }
 
+/** An account profile's title: "<name> (@handle) on <site>", whatever of it the answer gave. */
+export function accountTitle(a: Profile): string {
+  const name = str(a.name)?.trim();
+  const raw = typeof a.handle === "string" ? a.handle.trim().replace(/^@+/, "") : "";
+  const handle = raw ? `@${raw}` : undefined;
+  const site = a.source ? (SITES[a.source] ?? a.source) : undefined;
+  const who = name && handle && name !== handle ? `${name} (${handle})` : (name ?? handle ?? "An account");
+  return `${who}${site ? ` on ${site}` : ""}`;
+}
+
+/** The canonical URL of a read: porchkit's `canonical_url`, or an account's `url`. */
+export function canonicalOf(a: ReadAnswer | Record<string, unknown>): string | undefined {
+  const o = a as Record<string, unknown>;
+  return str(o.canonical_url) ?? (o.kind === "account" ? str(o.url) : undefined);
+}
+
 /** What a read contact says: its title, excerpt, and the post or video lookout keys. */
 function ofAnswer(a: ReadAnswer): Pick<ContactBody, "title" | "excerpt" | "post" | "video"> {
   if (a.kind === "post") {
@@ -215,6 +233,7 @@ function ofAnswer(a: ReadAnswer): Pick<ContactBody, "title" | "excerpt" | "post"
     return { title: `Post${site ? ` on ${site}` : ""} by ${who(a)}`, excerpt: `${a.text?.trim() ?? ""}${quoted}`.trim(), ...(post ? { post } : {}) };
   }
   if (a.kind === "page") return { ...(str(a.title) ? { title: a.title!.trim() } : {}), excerpt: a.markdown ?? "" };
+  if (a.kind === "account") return { title: accountTitle(a), excerpt: str(a.bio)?.trim() ?? "" };
   return { excerpt: a.text ?? "" };
 }
 
@@ -273,7 +292,8 @@ export function contactBody(c: Contact, x: { chat: Chat; ownerId: number | null;
   const answer = c.answer as unknown as ReadAnswer;
   const { excerpt, ...rest } = ofAnswer(answer);
   const cut = cutBytes(excerpt ?? "");
-  return { ...read, url: c.url, ...(str(answer.canonical_url) ? { canonical_url: answer.canonical_url } : {}), ...rest, ...(cut ? { excerpt: cut } : {}), via: "read" };
+  const canonical = canonicalOf(answer);
+  return { ...read, url: c.url, ...(canonical ? { canonical_url: canonical } : {}), ...rest, ...(cut ? { excerpt: cut } : {}), via: "read" };
 }
 
 /** What a contact is a read of, for one contact per turn and thing: the video, else the post, else the page. */
@@ -485,7 +505,7 @@ export function keepContact(db: Db, ownerId: number | null, c: Contact, ctx: Pic
   }
   const urls =
     // A page landed on by the address it is recorded by (no query: no one-time code); the one asked for, whole.
-    c.via === "browser" ? [pageAddress(c.url), ...(c.requested ? [c.requested] : [])] : [c.url, ...(typeof c.answer.canonical_url === "string" ? [c.answer.canonical_url] : [])];
+    c.via === "browser" ? [pageAddress(c.url), ...(c.requested ? [c.requested] : [])] : [c.url, ...(canonicalOf(c.answer) ? [canonicalOf(c.answer)!] : [])];
   // Only a link a chat message carried is a contact: not what she found or passed through herself (`linkKey`: one
   // thing spelled two ways matches). A page matches by the address she was asked to open or the one she landed on.
   const linked = linkedBy(db, chat, ctx.state, ownerId, urls, now);

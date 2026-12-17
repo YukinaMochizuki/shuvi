@@ -16,9 +16,11 @@
  *
  * THE API, as this client uses it (porchkit's README is the reference):
  *   POST /read {url, speculative?, comments?, video?, offset?}
- *                                                    a link read: kind post | page | raw (docs/decisions/read.md
- *                                                    there); a post's images and a page's whole text are file
- *                                                    keys, served by GET /files/<key>
+ *                                                    a link read: kind post | page | raw | account (docs/decisions/
+ *                                                    read.md there; account: a social profile, TikTok first); a
+ *                                                    post's images, a page's whole text and an account's avatar are
+ *                                                    file keys, served by GET /files/<key>; 502 upstream_shell: the
+ *                                                    page is only a JavaScript shell, even in porchkit's browser
  *   POST /media/probe {url, speculative?}            what the video is; cached there 6 h
  *   POST /media/subs  {url, lang?}                   `[mm:ss] line` text
  *   POST /media/sheet {url, every|count|scene, from?, to?, grid?, source?}
@@ -302,7 +304,31 @@ export interface Raw {
   cached?: boolean;
 }
 
-export type ReadAnswer = Post | Page | Raw;
+/**
+ * A social account's profile (`kind: "account"`; TikTok first: `/@handle`). Every field may be missing or null: the
+ * site says what it says, and shuvi never fills a gap in (a count it did not give is not zero). `avatar` is a file
+ * key of porchkit's (a string, or a `FileRef`), never a URL.
+ */
+export interface Account {
+  kind: "account";
+  source?: string;
+  via?: string;
+  canonical_url?: string;
+  url?: string | null;
+  handle?: string | null;
+  name?: string | null;
+  sec_uid?: string | null;
+  uid?: string | null;
+  bio?: string | null;
+  avatar?: string | FileRef | null;
+  counts?: { followers?: number | null; following?: number | null; likes?: number | null; videos?: number | null } | null;
+  verified?: boolean | null;
+  private?: boolean | null;
+  notes?: string[];
+  cached?: boolean;
+}
+
+export type ReadAnswer = Post | Page | Raw | Account;
 
 // ---- /browse (porchkit's docs/decisions/desktop.md; the fields shuvi reads) --------------------------------
 
@@ -508,15 +534,23 @@ export const READ_UNAVAILABLE_ANON =
   "read_link couldn't read this link: it reads anonymously, without anyone's account, and the site shows it only behind a login or to some audiences, or it is private, removed or region-locked.";
 
 /**
- * What read_link's `unavailable`, `upstream_failed` and `upstream_timeout` add where the chat's policy enables the
+ * What read_link's `unavailable`, `upstream_failed`, `upstream_timeout` and `upstream_shell` add where the chat's policy enables the
  * browser. Never for `rate_limited` (a budget, or the site's backoff): the browser goes out on the same home IP, and
  * opening the link at once would make the site trust that IP even less.
  */
 export const READ_BROWSER_HINT =
   "Your own browser (browser_open) is signed in to your own accounts: try opening the link there before telling anyone it can't be read, and say it can't be read only if the browser can't show it either. Don't guess at what it says.";
 
+/**
+ * What the model is told when a page is only a JavaScript shell (502 `upstream_shell` from `/read`): "Please wait…",
+ * "Enable JavaScript", a loading screen, still so after porchkit's own browser. Not a read: nothing about the page or
+ * the account may be judged from it.
+ */
+export const READ_SHELL =
+  "read_link couldn't read this link: the site sent only an empty shell that needs JavaScript to show anything (a loading or \"please wait\" screen), even once the media service had run the page's scripts. That is not what the page says: don't judge it, or whose it is, from that.";
+
 /** The codes of `/read` after which read_link points to the browser (`READ_BROWSER_HINT`). */
-export const READ_BROWSER_CODES: readonly string[] = ["unavailable", "upstream_failed", "upstream_timeout"];
+export const READ_BROWSER_CODES: readonly string[] = ["unavailable", "upstream_failed", "upstream_timeout", "upstream_shell"];
 
 /** What the model is told when the site lists subtitles that cannot be read (502 `subs_unparsed`). */
 export const SUBS_UNPARSED =
@@ -637,15 +671,18 @@ export function describeSongPreview(e: unknown): string {
  * `describe` for `POST /read` (read_link, save_link, the prewarm's log): the same sentences, said of a link
  * rather than a video where they differ (a login wall, the budget, a type it does not read).
  *
- * `browser`: read_link's, in a chat whose policy enables her browser. `unavailable`, `upstream_failed` and
- * `upstream_timeout` then end with `READ_BROWSER_HINT` (and `unavailable` no longer says links are only ever read
- * anonymously: `READ_UNAVAILABLE_ANON`); every other code, and every text without `browser`, is unchanged.
+ * `upstream_shell` (a JavaScript shell, even in porchkit's browser) is `READ_SHELL`.
+ *
+ * `browser`: read_link's, in a chat whose policy enables her browser. `unavailable`, `upstream_failed`,
+ * `upstream_timeout` and `upstream_shell` then end with `READ_BROWSER_HINT` (and `unavailable` no longer says links
+ * are only ever read anonymously: `READ_UNAVAILABLE_ANON`); every other code, and every text without `browser`, is
+ * unchanged.
  */
 export function describeRead(e: unknown, opts: { browser?: boolean } = {}): string {
   if (!(e instanceof PorchkitError)) return describe(e);
   const detail = e.detail.trim().replace(/\.?$/, ".");
   if (opts.browser && READ_BROWSER_CODES.includes(e.code)) {
-    const said = e.code === "unavailable" ? `${READ_UNAVAILABLE_ANON} (The site said: ${detail})` : describe(e);
+    const said = e.code === "unavailable" ? `${READ_UNAVAILABLE_ANON} (The site said: ${detail})` : e.code === "upstream_shell" ? READ_SHELL : describe(e);
     return `${said} ${READ_BROWSER_HINT}`;
   }
   switch (e.code) {
@@ -658,6 +695,8 @@ export function describeRead(e: unknown, opts: { browser?: boolean } = {}): stri
     }
     case "not_found":
       return `Nothing to read there: ${detail}`;
+    case "upstream_shell":
+      return `${READ_SHELL} Say it couldn't be read.`;
     case "rate_limited":
       return describe(e).replace("videos are fetched through the owner's home connection", "links are read through the owner's home connection");
     default:
