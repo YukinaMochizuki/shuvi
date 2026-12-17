@@ -429,8 +429,9 @@ jobs: id, origin(chat, event seq), kind, state(running/done/failed/expired),
 - `callback`: every job has its own URL and token (`/jobs/<id>/report`). An external system only POSTs
   there; it knows nothing of chats or origins.
 - `poll`: the framework checks the status periodically. A remote that knows when it changed may wake the
-  job instead, on a route its capability adds to the hooks (workstream's desk: `/workstream/wake`); the
-  wake carries no result, it only moves the next check to now, and the interval stays the fallback.
+  job instead, on a route its capability adds to the hooks (workstream's desk: `/workstream/wake`;
+  lookout's expert, for a message `lookout_expert` sent it: `/lookout/expert-wake`); the wake carries no
+  result, it only moves the next check to now, and the interval stays the fallback.
 - Past its deadline with no result, a job is polled once; still nothing, it is marked `expired` and that
   is written back to the origin, so nothing vanishes silently. Repeat reports are deduplicated by job id.
 - Whichever way, the result becomes a `job_done` event in the origin chat.

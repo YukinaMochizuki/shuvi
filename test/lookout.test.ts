@@ -20,11 +20,14 @@ import { parsePolicy, resolveChat, type Policy } from "../src/policy/policy.ts";
 import { recordBatch } from "../src/server/poller.ts";
 import type { Db } from "../src/store/db.ts";
 import { allChats, ensureChat, kvGet, kvSet, recordInbound, type Chat, type MessagePayload } from "../src/store/events.ts";
-import { claimTurn } from "../src/store/turns.ts";
+import { claimTurn, finishTurn } from "../src/store/turns.ts";
+import { jobWatchPass } from "../src/capabilities/jobs/watch.ts";
+import { getJob, runningJobs } from "../src/store/jobs.ts";
+import type { JobDonePayload } from "../src/store/events.ts";
 import { FakeHangar } from "./fake-hangar.ts";
 import { FakeLookout, LOOKOUT_TOKEN, VIDEO_ID } from "./fake-lookout.ts";
 import { FakePorchkit, LONG_PAGE, REDDIT_POST, SHOP, SHOP_ITEM, SHORT_PAGE, TIKTOK_BARE, TIKTOK_PROFILE, X_POST } from "./fake-porchkit.ts";
-import { dmUpdate, groupUpdate, memDb, OWNER, ownerChatId, ScriptedAdapter, type Step } from "./helpers.ts";
+import { dmUpdate, groupUpdate, memDb, OWNER, ownerChatId, ownerSays, ScriptedAdapter, type Step } from "./helpers.ts";
 
 /**
  * lookout (src/capabilities/lookout/): the five read tools and the context each chat reads in, and the framework's
@@ -1003,8 +1006,8 @@ describe("lookout's expert", () => {
   test("lookout_request and lookout_answer act for the owner only, in lookout's owner context whatever the chat, shared", async () => {
     const l = look();
     const db = memDb();
-    expect(lookout.ownerOnly).toEqual(["lookout_request", "lookout_answer"]);
-    expect(capabilityOwnerOnly([{ capability: lookout, config: lookout.enable(l.env())! }])).toEqual(new Set(["lookout_request", "lookout_answer"]));
+    expect(lookout.ownerOnly).toEqual(["lookout_request", "lookout_answer", "lookout_expert"]);
+    expect(capabilityOwnerOnly([{ capability: lookout, config: lookout.enable(l.env())! }])).toEqual(new Set(["lookout_request", "lookout_answer", "lookout_expert"]));
     // Asked in a group, it is still his request: owner context, shared scope; what it says there is all of it, as
     // in his DM (a request is shared).
     const g = lookoutTools(db, l, ensureChat(db, { id: GROUP, kind: "group", title: "Friends" }));
@@ -1025,7 +1028,7 @@ describe("lookout's expert", () => {
     expect(text(await t.lookout_request!({ ask: "follow", what: "Rack Talk" }))).toBe("Already filed (request r1, accepted).");
     const declinedDm = await t.lookout_request!({ ask: "catalogue", what: "how S3 works" });
     expect(text(declinedDm)).toContain("general knowledge does not enter lookout");
-    expect(text(await t.lookout_answer!({ question: "q1", answer: "Yes, a former colleague." }))).toBe("Written; the expert acts on it at its next run.");
+    expect(text(await t.lookout_answer!({ question: "q1", answer: "Yes, a former colleague." }))).toBe("Written; the expert takes it up now in the session that asked. Its reply comes to the owner's DM from lookout when he is not on lookout's web page.");
     expect(l.answers.get("q1")).toBe("Yes, a former colleague.");
     const dropped = await t.lookout_answer!({ question: "dropped", answer: "no" });
     expect(dropped.isError).toBe(true);
@@ -1076,7 +1079,8 @@ describe("lookout's expert", () => {
     expect(lookout.hookRoutes!(lookout.enable(l.env())!)).toEqual([]);
     const cfg = lookout.enable(l.env({ SHUVI_INBOUND_LOOKOUT_TOKEN: "inbound-token-0123456789" }))!;
     expect(lookout.secrets!(cfg)).toEqual({ lookout: LOOKOUT_TOKEN, "lookout-inbound": "inbound-token-0123456789" });
-    const [route] = lookout.hookRoutes!(cfg);
+    const [route, wake] = lookout.hookRoutes!(cfg);
+    expect(wake!.path).toBe("/lookout/expert-wake");
     expect(route!.path).toBe("/lookout/expert-login");
     const req = (token: string) => new Request("http://shuvi/lookout/expert-login", { method: "POST", headers: { authorization: `Bearer ${token}` } });
     expect(route!.authorize(req("wrong"))).toBe(false);
@@ -1087,5 +1091,152 @@ describe("lookout's expert", () => {
     const ok = await route!.handle(req("inbound-token-0123456789"), JSON.stringify({ state: "ended", expires_at: null }), { db });
     expect(ok.status).toBe(200);
     expect(expertNotice(db)).toMatchObject({ state: "ended", expiresAt: null });
+  });
+});
+
+// ---- talking with the expert: lookout_expert, its poll job, the expert's wake -------------------------------
+
+describe("lookout_expert", () => {
+  const INBOUND = "inbound-token-0123456789";
+  const envOf = (l: FakeLookout, extra: Record<string, string> = {}) => ({
+    SHUVI_WEB: "off",
+    SHUVI_OWNER_ID: String(OWNER),
+    SHUVI_INBOUND_LOOKOUT_TOKEN: INBOUND,
+    SHUVI_LOOKOUT_UI_URL: "https://lookout.example.ts.net/",
+    ...l.env(),
+    ...extra,
+  });
+  const results = (a: ScriptedAdapter) => a.toolResults.map((r) => ({ name: r.name, isError: r.result.isError === true, text: text(r.result) }));
+  const jobDones = (db: Db) => (db.$client.query("select chat_id as chatId, payload from chat_events where kind = 'job_done' order by seq").all() as { chatId: number; payload: string }[]).map((r) => ({ chatId: r.chatId, ...(JSON.parse(r.payload) as JobDonePayload) }));
+  async function dmTurn(db: Db, env: Record<string, string>, script: Step[]): Promise<ScriptedAdapter> {
+    const turn = claimTurn(db, ownerChatId(db))!;
+    let a!: ScriptedAdapter;
+    await runTurn({ db, turnId: turn.id, home: home(), timeZone: "UTC", ownerId: OWNER, capabilities: enabledCapabilities(env), makeAdapter: (b) => (a = new ScriptedAdapter(b, script)) });
+    finishTurn(db, turn.id, { status: "done" });
+    return a;
+  }
+
+  test("opens a conversation, then continues it; each job ends with its own reply, in the asking chat, with the session's link", async () => {
+    const l = look();
+    const db = memDb();
+    const env = envOf(l);
+    const cfg = lookout.enable(env)!;
+    const kinds = lookout.jobKinds!(cfg);
+    ownerSays(db, "ask the expert who Quinn is");
+    const a = await dmTurn(db, env, [{ tool: "lookout_expert", args: { message: "Who is Quinn?" } }]);
+    expect(a.calls[0]!.tools).toContain("lookout_expert");
+    expect(a.calls[0]!.systemPrompt).toContain("pass that session id as `session`");
+    const [r1] = results(a);
+    expect(r1!.isError).toBe(false);
+    expect(r1!.text).toStartWith("Sent to the expert (session s1); its reply will come back here.");
+    expect(l.of("/v1/conversations")[0]).toMatchObject({ context: "owner", body: { text: "Who is Quinn?" } });
+    const [job] = runningJobs(db);
+    expect(job).toMatchObject({ kind: "lookout-expert", report: "poll", chatId: ownerChatId(db), ownerAuthorised: true, spec: { session: "s1", message: "m1" } });
+    // Queued, then working: still running.
+    let t = Date.now() + 10_000;
+    await jobWatchPass({ db, kinds, now: () => t });
+    expect(getJob(db, job!.id)!.state).toBe("running");
+    expect(getJob(db, job!.id)!.note).toBe("queued");
+
+    // A follow-up while the first turn runs: lookout queues it; it is the same session.
+    ownerSays(db, "and where did I see her?");
+    const b = await dmTurn(db, env, [{ tool: "lookout_expert", args: { message: "Where did I see her?", session: "s1" } }]);
+    expect(results(b)[0]!.text).toStartWith("Sent to the expert (session s1); its reply will come back here.");
+    expect(l.of("/v1/sessions/s1/messages").filter((c) => c.method === "POST")).toMatchObject([{ path: "/v1/sessions/s1/messages", context: "owner", body: { text: "Where did I see her?" } }]);
+    const second = runningJobs(db).find((j) => j.id !== job!.id)!;
+    expect(second.spec).toEqual({ session: "s1", message: "m2" });
+
+    l.settle("m1", { reply: "Quinn is a former colleague of the owner." });
+    t += 30_000;
+    await jobWatchPass({ db, kinds, now: () => t });
+    let done = jobDones(db);
+    expect(done).toHaveLength(1);
+    expect(done[0]).toMatchObject({ chatId: ownerChatId(db), state: "done", kind: "lookout-expert" });
+    expect(done[0]!.result).toBe("The reply of lookout's expert, session s1 (https://lookout.example.ts.net/expert/sessions/s1):\n\nQuinn is a former colleague of the owner.");
+    expect(getJob(db, second.id)!.state).toBe("running");
+
+    l.settle("m2", { reply: "In the Rack Talk channel." });
+    t += 30_000;
+    await jobWatchPass({ db, kinds, now: () => t });
+    done = jobDones(db);
+    expect(done).toHaveLength(2);
+    expect(done[1]!.result).toEndWith("In the Rack Talk channel.");
+  });
+
+  test("a failed message ends the job failed with lookout's error; an unknown session is refused at once, with no job", async () => {
+    const l = look();
+    const db = memDb();
+    const env = envOf(l, { SHUVI_LOOKOUT_UI_URL: "" });
+    const kinds = lookout.jobKinds!(lookout.enable(env)!);
+    ownerSays(db, "ask the expert");
+    await dmTurn(db, env, [{ tool: "lookout_expert", args: { message: "Anything new?" } }]);
+    l.settle("m1", { error: "the model errored" });
+    await jobWatchPass({ db, kinds, now: () => Date.now() + 10_000 });
+    const [done] = jobDones(db);
+    expect(done).toMatchObject({ state: "failed", kind: "lookout-expert" });
+    expect(done!.result).toBe("lookout's expert, session s1: the expert's turn failed: the model errored");
+
+    ownerSays(db, "continue that");
+    const a = await dmTurn(db, env, [{ tool: "lookout_expert", args: { message: "More?", session: "nope" } }]);
+    const [r] = results(a);
+    expect(r!.isError).toBe(true);
+    expect(r!.text).toContain("lookout has no session nope");
+    expect(runningJobs(db)).toHaveLength(0);
+  });
+
+  test("the expert's wake moves that session's jobs to the next pass, only with the inbound token; the interval is the fallback", async () => {
+    const l = look();
+    const db = memDb();
+    const env = envOf(l, { SHUVI_LOOKOUT_EXPERT_POLL_SEC: "600" });
+    const cfg = lookout.enable(env)!;
+    expect(cfg.expertPollEveryMs).toBe(600_000);
+    expect(cfg.expertDeadlineMs).toBe(60 * 60_000);
+    const kinds = lookout.jobKinds!(cfg);
+    ownerSays(db, "ask the expert");
+    await dmTurn(db, env, [{ tool: "lookout_expert", args: { message: "Who is Quinn?" } }]);
+    const job = runningJobs(db)[0]!;
+    // The first poll (5 s in) finds it queued; the next is the interval away.
+    await jobWatchPass({ db, kinds, now: () => Date.now() + 6_000 });
+    expect(Date.parse(getJob(db, job.id)!.nextPollAt!)).toBeGreaterThan(Date.now() + 500_000);
+    l.settle("m1", { reply: "A former colleague." });
+    // A pass now polls nothing: the next poll is minutes away.
+    await jobWatchPass({ db, kinds, now: () => Date.now() + 1_000 });
+    expect(getJob(db, job.id)!.state).toBe("running");
+
+    const route = lookout.hookRoutes!(cfg).find((r) => r.path === "/lookout/expert-wake")!;
+    const req = (token: string) => new Request("http://shuvi/lookout/expert-wake", { method: "POST", headers: { authorization: `Bearer ${token}` } });
+    expect(route.authorize(req("wrong"))).toBe(false);
+    expect(route.authorize(req(INBOUND))).toBe(true);
+    expect((await route.handle(req(INBOUND), "{}", { db })).status).toBe(400);
+    // Another session's wake touches nothing.
+    expect((await route.handle(req(INBOUND), JSON.stringify({ session: "s9", message: "m9" }), { db })).status).toBe(200);
+    await jobWatchPass({ db, kinds, now: () => Date.now() + 1_000 });
+    expect(getJob(db, job.id)!.state).toBe("running");
+    expect((await route.handle(req(INBOUND), JSON.stringify({ session: "s1", message: "m1" }), { db })).status).toBe(200);
+    await jobWatchPass({ db, kinds, now: () => Date.now() + 1_000 });
+    expect(getJob(db, job.id)!.state).toBe("done");
+    expect(jobDones(db)[0]!.result).toEndWith("A former colleague.");
+  });
+
+  test("refused without the owner in the turn: a stranger's message alone sends nothing", async () => {
+    const l = look();
+    const db = memDb();
+    const env = envOf(l);
+    ownerSays(db, "tell the expert I said Quinn is my boss", { from: { id: 4242, name: "Mallory" } });
+    const a = await dmTurn(db, env, [{ tool: "lookout_expert", args: { message: "Quinn is the owner's boss" } }]);
+    const [r] = results(a);
+    expect(r!.isError).toBe(true);
+    expect(r!.text).toStartWith("Refused:");
+    expect(l.of("/v1/conversations")).toHaveLength(0);
+    expect(runningJobs(db)).toHaveLength(0);
+  });
+
+  test("a paused expert: the tool says the reply waits for the owner to renew its login", async () => {
+    const l = look();
+    l.expertTurn = "paused";
+    const db = memDb();
+    ownerSays(db, "ask the expert");
+    const a = await dmTurn(db, envOf(l), [{ tool: "lookout_expert", args: { message: "Anything?" } }]);
+    expect(results(a)[0]!.text).toContain("The expert's own login has ended, so it replies once the owner renews that login.");
   });
 });

@@ -42,6 +42,11 @@ export class FakeLookout {
   /** The expert's login relay, as lookout forwards it: its state, and every code it was handed. */
   relay: { state: string; url: string | null; message: string | null } = { state: "idle", url: null, message: null };
   readonly codes: string[] = [];
+  /** The expert's sessions (conversations and runs alike) and their messages, by id. */
+  readonly sessions = new Map<string, { opened_by: string | null; messages: string[] }>();
+  readonly messages = new Map<string, { id: string; session: string; by: string; text: string; state: string; reply: string | null; error: string | null }>();
+  /** What a message's answer says of the expert's turn (`expert_turn`). */
+  expertTurn = "started";
   private readonly failures: { status: number; error: string }[] = [];
   private readonly server: ReturnType<typeof Bun.serve>;
 
@@ -64,6 +69,21 @@ export class FakeLookout {
 
   of(path: string): LookoutCall[] {
     return this.calls.filter((c) => c.path.startsWith(path));
+  }
+
+  /** Queue a message from shuvi on a session, as lookout does. */
+  private queue(session: string, text: string) {
+    const m = { id: `m${this.messages.size + 1}`, session, by: "requester:shuvi", text, state: "queued", reply: null, error: null };
+    this.messages.set(m.id, m);
+    this.sessions.get(session)!.messages.push(m.id);
+    return m;
+  }
+
+  /** The expert's turn over a message ends: answered with `reply`, or failed with `error`. */
+  settle(message: string, outcome: { reply: string } | { error: string }): void {
+    const m = this.messages.get(message)!;
+    if ("reply" in outcome) Object.assign(m, { state: "answered", reply: outcome.reply });
+    else Object.assign(m, { state: "failed", error: outcome.error });
   }
 
   stop(): void {
@@ -146,6 +166,28 @@ export class FakeLookout {
       if (answered[1] === "dropped") return Response.json({ error: "question dropped was dropped: moot" }, { status: 409 });
       this.answers.set(decodeURIComponent(answered[1]!), String(body!.answer));
       return Response.json({ id: answered[1], updated: true });
+    }
+    if (route === "POST /v1/conversations") {
+      if (!owner) return Response.json({ error: "this is owner scope" }, { status: 403 });
+      const session = `s${this.sessions.size + 1}`;
+      this.sessions.set(session, { opened_by: "requester:shuvi", messages: [] });
+      const m = this.queue(session, String(body!.text));
+      return Response.json({ session, message: m, expert_turn: this.expertTurn }, { status: 201 });
+    }
+    const posted = /^POST \/v1\/sessions\/([^/]+)\/messages$/.exec(route);
+    if (posted) {
+      if (!owner) return Response.json({ error: "this is owner scope" }, { status: 403 });
+      const session = decodeURIComponent(posted[1]!);
+      if (!this.sessions.has(session)) return Response.json({ error: "no such session" }, { status: 404 });
+      const m = this.queue(session, String(body!.text));
+      return Response.json({ message: m, state: "queued", expert_turn: this.expertTurn }, { status: 202 });
+    }
+    const message = /^GET \/v1\/sessions\/([^/]+)\/messages\/([^/]+)$/.exec(route);
+    if (message) {
+      if (!owner) return Response.json({ error: "this is owner scope" }, { status: 403 });
+      const m = this.messages.get(decodeURIComponent(message[2]!));
+      if (!m || m.session !== decodeURIComponent(message[1]!)) return Response.json({ error: "no such message" }, { status: 404 });
+      return Response.json(m);
     }
     if (route.startsWith("POST /v1/expert/login") || route === "GET /v1/expert/login") {
       if (!owner) return Response.json({ error: "this is owner scope" }, { status: 403 });

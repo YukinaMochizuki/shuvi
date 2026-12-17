@@ -27,6 +27,11 @@ export interface LookoutConfig {
    * renews the expert's login, and calls nothing else. Never the model's tools' token.
    */
   loginToken?: string | null;
+  /** How often a message to the expert is polled for its reply, and how long it may take (expert.ts). */
+  expertPollEveryMs: number;
+  expertDeadlineMs: number;
+  /** lookout's web UI, without a trailing slash (`SHUVI_LOOKOUT_UI_URL`): a reply links its session's page. */
+  uiUrl?: string | null;
 }
 
 /** A non-2xx answer: lookout's status and its `error` sentence. */
