@@ -51,9 +51,10 @@ const CODE_WAIT_MS = 60_000;
 const URL_RE = /https:\/\/\S+\/oauth\/authorize\S+/;
 /**
  * The binary checks a pasted code's SHAPE before exchanging it, and on a malformed one says so and prompts again rather
- * than exiting. That is not a failed login: the same login takes the next paste.
+ * than exiting. That is not a failed login: the same login takes the next paste. Its wording changed between CLI
+ * versions ("Invalid code…" up to 2.1.322, "That doesn't look like the full code…" from 2.1.354), so both count.
  */
-const REPROMPT = /invalid code/i;
+const REPROMPT = /invalid code|doesn't look like the full code/i;
 
 let binary: string | undefined;
 /** The Claude Code binary the Agent SDK ships for this platform (glibc first, then musl): the first that runs. */

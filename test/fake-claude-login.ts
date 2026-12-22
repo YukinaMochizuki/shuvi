@@ -4,7 +4,8 @@
  *
  *   good-<anything>  the credentials are "written" (CLAUDE_CONFIG_DIR/.fake-login holds the code) and it exits 0
  *   slow-good-<…>    the same, a second later
- *   bad              "Invalid code" and it asks again
+ *   bad              "Invalid code" and it asks again (CLI 2.1.322's wording)
+ *   partial          "That doesn't look like the full code" on the prompt's line, and it asks again (2.1.354's)
  *   refused          "OAuth error: invalid_grant" and it exits 1
  *
  * FAKE_LOGIN_MODE=silent prints nothing and waits (a binary that never gets to its URL); FAKE_LOGIN_MODE=die exits 3
@@ -52,6 +53,10 @@ for await (const chunk of process.stdin) {
     if (code === "refused") {
       process.stderr.write("\nOAuth error: invalid_grant\n");
       process.exit(1);
+    }
+    if (code === "partial") {
+      process.stdout.write("That doesn't look like the full code. Copy all of it, including the # in the middle.\nPaste code here if prompted > ");
+      continue;
     }
     process.stdout.write("\nInvalid code. Please make sure the full code was copied\nPaste code here if prompted > ");
   }
