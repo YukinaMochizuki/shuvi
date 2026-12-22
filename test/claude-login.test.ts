@@ -54,6 +54,15 @@ describe("ClaudeLogins: the official login, relayed", () => {
     expect((await l.submit("claude", "good-1")).state).toBe("done");
   });
 
+  test("the newer CLI's wording for a partial code (2.1.354) is asked for again too, without the prompt it shares a line with", async () => {
+    const l = logins();
+    await l.start({ name: "claude", configDir: dir() });
+    const again = await l.submit("claude", "partial");
+    expect(again.state).toBe("waiting_code");
+    expect(again.message).toBe("That doesn't look like the full code. Copy all of it, including the # in the middle.");
+    expect((await l.submit("claude", "good-1")).state).toBe("done");
+  });
+
   test("a code the binary refuses fails the login, saying what it said", async () => {
     const l = logins();
     await l.start({ name: "claude", configDir: dir() });
