@@ -19,6 +19,9 @@ const dir = process.env.CLAUDE_CONFIG_DIR;
 if (dir) writeFileSync(join(dir, ".fake-env"), JSON.stringify({ argv: process.argv.slice(2), browser: process.env.BROWSER ?? null, configDir: dir, botToken: process.env.SHUVI_CONTROL_BOT_TOKEN ?? null }));
 const mode = process.env.FAKE_LOGIN_MODE;
 if (mode === "silent") {
+  // The timer keeps the process alive until it is killed. A top-level await alone does not: from bun 1.5 a process
+  // with nothing else pending exits at once (13) with an "unsettled top-level await" warning, as Node does.
+  setInterval(() => {}, 1 << 30);
   await new Promise(() => {});
 }
 process.stdout.write("Opening browser to sign in…\n");
