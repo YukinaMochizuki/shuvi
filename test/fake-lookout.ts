@@ -6,8 +6,10 @@
  * contact carrying more than one of `post`, `video` and `read`, a browser visit carrying any of them, and a body over
  * lookout's limit (`CONTACT_MAX_BYTES`). `POST /v1/nodes/{id}/cellar-link` signs a link to a kept video's cellar copy
  * (`kept`) as lookout does for the contact role: in the call's context, an owner-scope one only in the owner context
- * (404 otherwise), the link naming the asset and the context (`keptLink`). Every call is recorded with its context
- * header and body.
+ * (404 otherwise), the link naming the asset and the context (`keptLink`). A find or timeline carries the linked nodes
+ * its `expand` asks for (`linked`), a find with `sort: "key"` orders its rows by the attribute, and `rows` replaces what
+ * a find answers; `canned` answers a route as a test says; `older` is a lookout from before `~rel` in expand and
+ * `POST /v1/nodes/read`. Every call is recorded with its context header and body.
  */
 
 /** The fields of lookout's `POST /v1/contacts` (its store.ContactInput). */
@@ -36,6 +38,11 @@ export const CHANNEL_ID = "00000000-0000-4000-8000-0000000000c1";
 /** Saved nodes cellar keeps a video of: one owner-scope, one shared (`FakeLookout.kept`). */
 export const KEPT_OWNER = "00000000-0000-4000-8000-0000000000b1";
 export const KEPT_SHARED = "00000000-0000-4000-8000-0000000000b2";
+/** `scope` as lookout marks an entry of `expanded`: only when its link or its node is the owner's. */
+type FakeRef = { id: string; kind: string; ext_key: string | null; label: string | null; scope?: "owner" };
+type FakeNode = { id: string; attrs: Record<string, unknown> } & Record<string, unknown>;
+const alpha: FakeRef = { id: CHANNEL_ID, kind: "account.youtube", ext_key: "youtube:channel:UCalpha", label: "Alpha" };
+
 /** The link the fake signs for a kept video in a context, as lookout answers it (cellar's base, `/s/<token>/`). */
 export const keptLink = (id: string, context: "owner" | "shared") => `https://cellar.example.ts.net/s/fake-${id}-${context}/`;
 
@@ -64,6 +71,16 @@ export class FakeLookout {
     [KEPT_OWNER, "owner"],
     [KEPT_SHARED, "shared"],
   ]);
+  /** What a find answers instead of its canned videos. */
+  rows: FakeNode[] | null = null;
+  /** The linked nodes a row carries when `expand` asks, by node id and rel as asked. */
+  readonly linked = new Map<string, Record<string, FakeRef[]>>([[VIDEO_ID, { published_by: [alpha], "~keeps": [{ id: KEPT_SHARED, kind: "saved", ext_key: "cellar:b2", label: "Alpha short" }] }]]);
+  /** With any: what a find walking a path back from a node answers, by path and that node (`~keeps saved-1`). */
+  readonly behind = new Map<string, FakeNode[]>();
+  /** Answers a test gives instead, by route (`POST /v1/aggregate`). */
+  readonly canned = new Map<string, unknown>();
+  /** A lookout from before `~rel` in expand and the batch read. */
+  older = false;
   private readonly failures: { status: number; error: string }[] = [];
   private readonly server: ReturnType<typeof Bun.serve>;
 
@@ -107,6 +124,19 @@ export class FakeLookout {
     this.server.stop(true);
   }
 
+  /** `rows` with the linked nodes `expand` asks for, or the 400 lookout answers. */
+  private expand(rows: FakeNode[], rels: unknown, owner: boolean): FakeNode[] | Response {
+    if (rels === undefined) return rows;
+    const asked = rels as string[];
+    const refuse = (error: string) => Response.json({ error }, { status: 400 });
+    if (asked.length > 3) return refuse("expand: at most 3 rels");
+    for (const r of asked) {
+      if (this.older && r.startsWith("~")) return refuse(`expand: "${r}": forward rels only, by name`);
+      if (!["published_by", "keeps", "plays"].includes(r.replace(/^~/, ""))) return refuse(`expand: rel "${r}" does not exist`);
+    }
+    return rows.map((n) => ({ ...n, expanded: Object.fromEntries(asked.map((r) => [r, (this.linked.get(n.id)?.[r] ?? []).filter((e) => owner || e.scope !== "owner")])) }));
+  }
+
   private async handle(req: Request): Promise<Response> {
     const u = new URL(req.url);
     const text = req.method === "POST" ? await req.text() : "";
@@ -123,6 +153,7 @@ export class FakeLookout {
     if (fail) return Response.json({ error: fail.error }, { status: fail.status });
     const owner = call.context === "owner";
     const route = `${req.method} ${u.pathname}`;
+    if (this.canned.has(route)) return Response.json(this.canned.get(route));
     if (route === "GET /v1/describe")
       return Response.json({
         me: ME,
@@ -133,15 +164,27 @@ export class FakeLookout {
       });
     if (route === "POST /v1/find") {
       const limit = (body?.limit as number) ?? 50;
-      if (limit < 2) return Response.json({ distribution: { total: 6, by_kind: [{ key: "video", count: 6 }], by_month: [{ key: "2026-12", count: 6 }], linked: [{ rel: "published_by", dir: "out", ends: [{ node: { id: CHANNEL_ID, kind: "account.youtube", ext_key: "youtube:channel:UCalpha", label: "Alpha" }, count: 4 }] }] } });
-      return Response.json({ rows: owner ? [video, { ...video, id: "v2", ext_key: "youtube:video:a2", attrs: { title: "Alpha long talk" } }] : [video] });
+      if (limit < 2 && body?.sort !== "key") return Response.json({ distribution: { total: 6, by_kind: [{ key: "video", count: 6 }], by_month: [{ key: "2026-12", count: 6 }], linked: [{ rel: "published_by", dir: "out", ends: [{ node: { id: CHANNEL_ID, kind: "account.youtube", ext_key: "youtube:channel:UCalpha", label: "Alpha" }, count: 4 }] }] } });
+      // What is behind a row, walked back from it ("~keeps" to its id).
+      const back = (body?.filter as { linked?: { path: string[]; to?: string[] }[] } | undefined)?.linked?.[0];
+      const from = back?.path[0]?.startsWith("~") ? this.behind.get(`${back.path.join()} ${back.to?.[0]}`) : undefined;
+      if (back && this.behind.size && back.path[0]!.startsWith("~")) return Response.json({ rows: from ?? [] });
+      const rows: FakeNode[] = [...(this.rows ?? (owner ? [video, { ...video, id: "v2", ext_key: "youtube:video:a2", attrs: { title: "Alpha long talk" } }] : [video]))];
+      const key = body?.key as { attr?: string; dir?: string } | undefined;
+      if (key?.attr) {
+        const v = (n: FakeNode) => n.attrs[key.attr!] as number | undefined;
+        rows.sort((a, b) => (v(a) === undefined ? 1 : v(b) === undefined ? -1 : (v(a)! - v(b)!) * (key.dir === "desc" ? -1 : 1)));
+      }
+      const out = this.expand(rows.slice(0, limit), body?.expand, owner);
+      return out instanceof Response ? out : Response.json({ rows: out });
     }
     if (route === "POST /v1/aggregate") return Response.json({ groups: [{ key: { "linked:published_by": CHANNEL_ID }, measures: { count: 4 } }], nodes: { [CHANNEL_ID]: { id: CHANNEL_ID, kind: "account.youtube", ext_key: "youtube:channel:UCalpha", label: "Alpha" } } });
-    if (route === "POST /v1/timeline") return Response.json({ anchor: null, at: "2026-12-15T00:00:00Z", before: [video], after: [] });
-    if (req.method === "GET" && u.pathname.startsWith("/v1/nodes/")) {
-      const id = decodeURIComponent(u.pathname.slice("/v1/nodes/".length));
-      if (id !== VIDEO_ID) return Response.json({ error: "not found" }, { status: 404 });
-      return Response.json({
+    if (route === "POST /v1/timeline") {
+      const out = this.expand([video], body?.expand, owner);
+      return out instanceof Response ? out : Response.json({ anchor: null, at: "2026-12-15T00:00:00Z", before: out, after: [] });
+    }
+    const detail = (id: string) =>
+      id === VIDEO_ID && {
         node: video,
         links: { out: { published_by: { count: 1, links: [{ id: "l1", scope: "owner", first_seen: "2026-12-14T09:00:00Z", node: { id: CHANNEL_ID, kind: "account.youtube", ext_key: "youtube:channel:UCalpha", label: "Alpha" } }] } }, in: {} },
         provenance: [{ writer: "rule:s1", scope: "owner", first_at: "2026-12-14T09:00:00Z", last_at: "2026-12-14T09:00:00Z" }],
@@ -150,7 +193,16 @@ export class FakeLookout {
           { rel: "published_by", dir: "in", node: { id: VIDEO_ID, kind: "video", ext_key: "youtube:video:a1", label: "Alpha short" } },
         ],
         changes: [],
-      });
+      };
+    if (route === "POST /v1/nodes/read") {
+      if (this.older) return new Response("Method Not Allowed", { status: 405 });
+      const ids = body!.ids as string[];
+      if (!ids.length || ids.length > 20) return Response.json({ error: "ids: 1 to 20" }, { status: 400 });
+      return Response.json({ nodes: ids.map((id) => detail(id) || { id, error: "not_found" }) });
+    }
+    if (req.method === "GET" && u.pathname.startsWith("/v1/nodes/")) {
+      const node = detail(decodeURIComponent(u.pathname.slice("/v1/nodes/".length)));
+      return node ? Response.json(node) : Response.json({ error: "not found" }, { status: 404 });
     }
     const link = req.method === "POST" ? u.pathname.match(/^\/v1\/nodes\/([^/]+)\/cellar-link$/) : null;
     if (link) {

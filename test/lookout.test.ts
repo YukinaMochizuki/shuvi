@@ -206,7 +206,7 @@ describe("the read tools", () => {
       `GET /v1/nodes/${VIDEO_ID} owner`,
       "POST /v1/timeline owner",
     ]);
-    expect(l.calls[0]!.body).toEqual({ filter, limit: 30 });
+    expect(l.calls[0]!.body).toEqual({ filter, limit: 30, expand: ["published_by", "~keeps"] });
 
     const g = lookoutTools(db, l, ensureChat(db, { id: GROUP, kind: "group", title: "Friends" }));
     const shared = text(await g.lookout_find!({ filter }));
@@ -260,6 +260,46 @@ chats:
       policy,
     );
     expect(l.calls.slice(3).map((c) => `${c.path} ${c.context}`)).toEqual(["/v1/find null", "/v1/find null", "/v1/find owner"]);
+  });
+
+  test("in a group, the batch read, the timeline, a sort through a rel and an older lookout's fallbacks read in the turn's context too", async () => {
+    const p = porch();
+    const l = look();
+    const env = ENV(p, l, { SHUVI_AUTOREAD: "off" });
+    const policy = policyOf(`
+chats:
+  dm:
+    tools: all
+  "${GROUP}":
+    title: Friends
+    trigger: [mention]
+    tools:
+      lookout: {}
+`);
+    const db = memDb();
+    const calls = [
+      { tool: "lookout_read", args: { id: [VIDEO_ID, KEPT_SHARED] } },
+      { tool: "lookout_find", args: { filter: { kind: ["video"] } } },
+      { tool: "lookout_timeline", args: { anchor: "2026-12-15" } },
+      { tool: "lookout_find", args: { filter: { kind: ["saved"] }, sort: "keeps/views desc" } },
+      { tool: "pass" },
+    ];
+    const ask = async (who: { id: number; first: string }, older: boolean) => {
+      l.older = older;
+      const from = l.calls.length;
+      inboundUnder(policy, db, env, groupUpdate(upd++, { id: GROUP, title: "Friends" }, who, "@shuvi_test_bot look these up"));
+      await turnIn(db, group(db), env, calls, policy);
+      return l.calls.slice(from).map((c) => `${c.path.replace(/[^/]+-.*/, "<id>")} ${c.context}`);
+    };
+    const now = ["/v1/nodes/read", "/v1/find", "/v1/timeline", "/v1/find", "/v1/find"];
+    // The batch then one read each; find and timeline refused once, then without the incoming rel.
+    const before = ["/v1/nodes/read", "/v1/nodes/<id>", "/v1/nodes/<id>", "/v1/find", "/v1/find", "/v1/timeline", "/v1/timeline", "/v1/find", "/v1/find"];
+    const alice = { id: ALICE, first: "Alice" };
+    const owner = { id: OWNER, first: "Owner" };
+    expect(await ask(alice, false)).toEqual(now.map((c) => `${c} null`));
+    expect(await ask(alice, true)).toEqual(before.map((c) => `${c} null`));
+    expect(await ask(owner, false)).toEqual(now.map((c) => `${c} owner`));
+    expect(await ask(owner, true)).toEqual(before.map((c) => `${c} owner`));
   });
 
   test("too many matches answer how they spread; errors are sentences, never a throw", async () => {

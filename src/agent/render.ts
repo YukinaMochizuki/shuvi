@@ -179,6 +179,12 @@ export function formatTime(iso: string, timeZone: string): string {
   return `${z.weekday} ${z.month}/${z.day} ${z.hour}:${z.minute}`;
 }
 
+/** The calendar day of `iso` in `timeZone`: `2026-11-12`. */
+export function formatDate(iso: string, timeZone: string): string {
+  const z = zoned(iso, timeZone);
+  return `${z.year}-${z.month}-${z.day}`;
+}
+
 /** The current time in full, for the line a turn opens with: `Thu 13 Nov 2026 09:12 (Asia/Taipei)`. */
 export function formatNow(iso: string, timeZone: string): string {
   const z = zoned(iso, timeZone);
