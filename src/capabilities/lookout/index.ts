@@ -3,13 +3,16 @@ import { err, ok, type ToolDef, type ToolResult } from "agent-runtime";
 import type { Chat } from "../../store/events.ts";
 import { isOwnerDm, ownerIdFrom } from "../access.ts";
 import { defineCapability, type TurnContext } from "../types.ts";
-import { describeLookout, Lookout, LookoutError, type LookoutConfig } from "./client.ts";
+import { CATALOGUE_EVERY_MS, CATALOGUE_RETRY_MS, catalogueText, refreshCatalogue, storedCatalogue } from "./catalogue.ts";
+import { describeLookout, Lookout, LookoutError, MAX_READ, type LookoutConfig } from "./client.ts";
 import { drainContacts, keepContact } from "./contacts.ts";
+import { MAX_EXPAND, parseSort, relsFor, unlisted, type KeySort } from "./fields.ts";
+import { nodePage, queryLink } from "./links.ts";
 import { scopeFor, turnSaysPrivate } from "./private.ts";
 import { noticeRoute } from "./expert-login.ts";
 import { expertJobKind, expertTool, wakeRoute } from "./expert.ts";
 import { inboundTokenVar } from "../jobs/inbound.ts";
-import { renderAggregate, renderDescribe, renderFind, renderRead, renderTimeline, type AggregateAnswer, type DescribeAnswer, type FindAnswer, type ReadAnswer, type TimelineAnswer } from "./render.ts";
+import { hasValue, renderAggregate, renderDescribe, renderFind, renderRead, renderReads, renderTimeline, type AggregateAnswer, type DescribeAnswer, type FindAnswer, type NodeOut, type ReadAnswer, type TimelineAnswer } from "./render.ts";
 
 /**
  * lookout: the platform's world model (a separate service; its docs/design.md and docs/api.md are the reference),
@@ -19,6 +22,16 @@ import { renderAggregate, renderDescribe, renderFind, renderRead, renderTimeline
  *             primitive of lookout's API, the filter grammar as their input schema (`filterSchema`), answered as
  *             compact text (render.ts). Anyone in a chat whose policy enables `lookout` may ask; none of them
  *             changes anything.
+ *             A question should take one or two calls, so an answer carries what the next one would ask: each row its
+ *             kind's own fields (a video: url, views and their day, duration, channel, saved id) or those `fields`
+ *             names, and the linked nodes `expand` names; find sorts by a field ("views desc": fields.ts); read takes
+ *             up to 20 ids. Every time is in the chat's zone, which each answer names once (render.ts). An older
+ *             lookout, without the incoming rels or the batch read, still answers (client.ts `rows`, `readNodes`).
+ *   catalogue lookout's kinds, their attributes and its rels, in the section: a compact copy the server's
+ *             `lookout-catalogue` loop keeps in kv, so the section only reads the store and changes its bytes only
+ *             when lookout's registry does (catalogue.ts).
+ *   links     the section gives the rule for a node's page in lookout's web UI, and a find answer ends with the
+ *             link to its whole list, built by code and left out when that page cannot show it (links.ts).
  *   context   decided by code, never by the model (`contextOf`): the owner's DM reads in lookout's owner context
  *             (access.ts `isOwnerDm`); a GROUP reads in it call by call when the owner himself is in the turn so far,
  *             the same rule the boundary decides owner-only calls by (agent/turn.ts `ownerAuthority`, asked through
@@ -75,7 +88,7 @@ import { renderAggregate, renderDescribe, renderFind, renderRead, renderTimeline
  *   SHUVI_LOOKOUT_LOGIN_TOKEN  the control bot's own token at lookout (its `login` role): it renews the expert's login
  *                         and calls nothing else; the tools never hold it. Unset: no expert login card.
  *   SHUVI_LOOKOUT_UI_URL  lookout's web UI, e.g. https://lookout.example.ts.net: the expert's reply links its session's
- *                         page there. Unset: no link
+ *                         page there, and the read tools' links go there (links.ts). Unset: no links
  *   SHUVI_LOOKOUT_EXPERT_POLL_SEC      how often a message to the expert is polled for its reply (default 20)
  *   SHUVI_LOOKOUT_EXPERT_DEADLINE_MIN  how long the reply may take before the job expires (default 60)
  *   The expert's wake (`/lookout/expert-wake`) is served with SHUVI_INBOUND_LOOKOUT_TOKEN, as the login notice.
@@ -152,7 +165,7 @@ const tier = z.enum(["owner", "direct", "indirect", "ambient"]);
 /** lookout's filter (its docs/design.md, "The filter"); every field narrows (AND). */
 export const filterSchema = z
   .object({
-    kind: z.array(z.string().min(1)).optional().describe('Kind names (lookout_describe lists them), or "entity" / "event" for every kind of that class'),
+    kind: z.array(z.string().min(1)).optional().describe('Kind names, or "entity" / "event" for every kind of that class'),
     text: z.array(z.string().min(1)).optional().describe("Terms, OR-combined, each matched as a phrase in the node's text; give several (synonyms, both languages). One CJK character alone matches nothing"),
     key: z
       .object({ exact: z.string().optional(), prefix: z.string().optional() })
@@ -171,7 +184,7 @@ export const filterSchema = z
     attr: z
       .array(
         z.object({
-          path: z.string().min(1).describe("An attribute, e.g. duration, or a.b"),
+          path: z.string().min(1).describe("An attribute, e.g. duration (in seconds), view_count, or a.b"),
           op: z.enum(["=", "!=", "<", "<=", ">", ">=", "in", "exists"]),
           value: z.unknown().optional(),
           negate: z.boolean().optional(),
@@ -193,17 +206,19 @@ export const filterSchema = z
   })
   .describe("Which nodes: every field narrows");
 
-type Filter = z.infer<typeof filterSchema>;
+export type Filter = z.infer<typeof filterSchema>;
 
 /** The arguments as lookout takes them: nothing undefined (lookout refuses unknown fields, and zod drops them). */
 const clean = <T extends Record<string, unknown>>(o: T): T => JSON.parse(JSON.stringify(o)) as T;
 
-function section(where: "dm" | "group" | "other"): string {
+function section(where: "dm" | "group" | "other", catalogue: string | null, uiUrl: string | null | undefined): string {
   return `## The world model (lookout)
 
 lookout keeps what the owner follows and what was read: the channels and accounts he follows and what they published, every link read in your chats (when, in which chat, whether he asked for it), and the people and accounts in them. Reach for it for things followed ("what did the channels I follow post this week?"), things read before ("have I read this before?", "where did I see that thing about X?"), and people and accounts ("who is this, and where is she on each platform?"). For what was said in a chat, use search_chats instead.
 
-\`lookout_find\` takes one filter: kinds, text terms (OR-combined: give several, in both languages), a time range, attribute conditions, and linked paths such as ["published_by", "~watches"] to "me" (published by something the owner follows), or ["initiated_by"] to "me" (read because he asked). Too many matches answer how they spread instead: narrow it. \`lookout_read\` shows one node with its links, why it is there and why it counts as close to the owner; \`lookout_aggregate\` counts by group; \`lookout_timeline\` shows events around a node or a time; \`lookout_describe\` lists the kinds, rels and sources, so start there when unsure what exists. Every answer names its nodes by id: cite them, and read one before saying more than the list shows.
+\`lookout_find\` takes one filter: kinds, text terms (OR-combined: give several, in both languages), a time range, attribute conditions, and linked paths such as ["published_by", "~watches"] to "me" (published by something the owner follows), or ["initiated_by"] to "me" (read because he asked). Ask for everything in that one call: its rows already carry what is usually wanted of their kind (a video: url, views, duration, channel, the saved node that keeps it), \`fields\` names other attributes, \`expand\` brings linked nodes, and \`sort\` orders by a field, so "the most viewed" is one call with \`sort: "views desc"\`. Too many matches answer how they spread instead, unless sorted by a field: narrow it. \`lookout_read\` shows a node with all its links, why it is there and why it counts as close to the owner: only for what the rows lack, and up to ${MAX_READ} ids at once. \`lookout_aggregate\` counts by group; \`lookout_timeline\` shows events around a node or a time. ${catalogue ? "The kinds, their attributes and the rels are listed at the end of this section: \`lookout_describe\` is only for how many there are and the state of the sources." : "Call \`lookout_describe\` first when unsure which kinds, attributes and rels exist."} Every answer names its nodes by id: cite them.${
+    uiUrl ? `\n\nA node's page in lookout is ${nodePage(uiUrl)}, and a list's link ends its answer. They open only for the owner: give anyone else the video's or post's own url.` : ""
+  }
 
 ${
   where === "dm"
@@ -215,8 +230,11 @@ ${
 
 lookout's cataloguing expert decides what becomes a person, a topic, a followed source. When the owner asks for something to be catalogued or followed, file it with \`lookout_request\`: the expert starts on it right away and usually decides within minutes (after the run under way, if one is; when its own login has ended, at its next run after the owner renews that login), and the tool's answer says which. The expert's questions to him from its runs arrive as one message from lookout a day, each with its question id and session id; put them to him, and write each answer he gives with \`lookout_answer\`, in his own words (lookout takes it to the session that asked).
 
-When the owner wants to talk with the expert himself (ask it something, tell it something, discuss a judgment), use \`lookout_expert\`: without a session it opens a new conversation; it returns at once, and the expert's reply arrives later in this chat as a job event, so tell him briefly that you sent it and end your turn. While he is away from lookout's web page, the expert's reply in a conversation he opened comes to him as a message from lookout naming its session (and that turn's questions, each with its id). When he replies to such a message, or to a reply that came back here, pass that session id as \`session\` so it continues the same conversation; when he answers one of its questions, use \`lookout_answer\` with the question's id as before. All three are only for the owner's own word.`;
+When the owner wants to talk with the expert himself (ask it something, tell it something, discuss a judgment), use \`lookout_expert\`: without a session it opens a new conversation; it returns at once, and the expert's reply arrives later in this chat as a job event, so tell him briefly that you sent it and end your turn. While he is away from lookout's web page, the expert's reply in a conversation he opened comes to him as a message from lookout naming its session (and that turn's questions, each with its id). When he replies to such a message, or to a reply that came back here, pass that session id as \`session\` so it continues the same conversation; when he answers one of its questions, use \`lookout_answer\` with the question's id as before. All three are only for the owner's own word.${catalogue ? `\n\n### What lookout holds\n\n${catalogue}` : ""}`;
 }
+
+/** A sort by what no node has: its message is the tool's answer. */
+class WrongSort extends Error {}
 
 function tools(ctx: TurnContext, cfg: LookoutConfig): ToolDef[] {
   const client = lookoutOf(cfg);
@@ -227,35 +245,95 @@ function tools(ctx: TurnContext, cfg: LookoutConfig): ToolDef[] {
   const shows = (priv: boolean) => !priv || isOwnerDm(ctx.chat, cfg.ownerId);
   const tz = ctx.timeZone;
   // A read's context, decided at each call over the turn as it is then (`contextOf`).
-  const run = async <T>(tool: string, method: "GET" | "POST", path: string, body: unknown, render: (a: T) => string): Promise<ToolResult> => {
+  const reading = async (tool: string, answer: (asOwner: boolean) => Promise<string>): Promise<ToolResult> => {
     const asOwner = contextOf(ctx.chat, cfg.ownerId, ctx.chat.kind === "group" && ownerInTurn(ctx, tool)) === "owner";
     try {
-      return ok(render(await client.call<T>(method, path, body, asOwner)));
+      return ok(await answer(asOwner));
     } catch (e) {
-      return err(describeLookout(e));
+      return err(e instanceof WrongSort ? e.message : describeLookout(e));
     }
+  };
+  const run = <T>(tool: string, method: "GET" | "POST", path: string, body: unknown, render: (a: T) => string): Promise<ToolResult> =>
+    reading(tool, async (asOwner) => render(await client.call<T>(method, path, body, asOwner)));
+  /** `make`'s value, or the sentence its arguments were refused with. */
+  const checked = <T>(make: () => T): { value: T } | { refused: ToolResult } => {
+    try {
+      return { value: make() };
+    } catch (e) {
+      return { refused: err((e as Error).message) };
+    }
+  };
+  // What a row carries, for find and timeline alike.
+  const rowInputs = {
+    fields: z
+      .array(z.string().min(1))
+      .min(1)
+      .max(12)
+      .optional()
+      .describe("What each row prints INSTEAD of its kind's defaults: attributes (like_count, description), or views, channel, saved, key, tier, scope, seen. Id, kind, time and title are always there"),
+    expand: z
+      .array(z.string().min(1))
+      .min(1)
+      .max(MAX_EXPAND)
+      .optional()
+      .describe('Up to 3 rels whose nodes each row carries, "~rel" for those pointing at it: ["plays"], ["~reads"]. Replaces the default channel and saved unless `fields` names them'),
   };
 
   const describe: ToolDef<Record<string, never>> = {
     name: "lookout_describe",
-    description: "What lookout holds: its kinds of nodes (with their attributes and how many you can see), the rels that link them, the sources it collects, and how many nodes are at each distance from the owner.",
+    description: "What lookout holds, with counts: its kinds of nodes (their attributes, how many you can see), the rels that link them, the sources it collects and when each last ran, and how many nodes are at each distance from the owner.",
     inputSchema: {},
-    handler: () => run<DescribeAnswer>("lookout_describe", "GET", "/v1/describe", undefined, renderDescribe),
+    handler: () => run<DescribeAnswer>("lookout_describe", "GET", "/v1/describe", undefined, (r) => renderDescribe(r, tz)),
   };
 
-  const find: ToolDef<{ filter?: Filter; sort?: "newest" | "oldest" | "match"; limit?: number; page?: string; force?: boolean }> = {
+  /** Does this lookout date view counts, as its catalogue says? */
+  const viewDates = () => !!storedCatalogue(ctx.db)?.kinds.some((k) => k.name === "video" && k.attrs.includes("views_at"));
+
+  /**
+   * Of a sort through a path of rels, whether the first row has the value: rows without one come last, so if it has
+   * none, no row has. The rows cannot say, so lookout is asked; undefined when it cannot say either.
+   */
+  const behind = async (key: KeySort | undefined, first: NodeOut | undefined, asOwner: boolean): Promise<boolean | undefined> => {
+    if (!key?.path || !first) return undefined;
+    try {
+      const end = await client.sortedBy<NodeOut>(first.id, { ...key, path: key.path }, asOwner);
+      return !!end && hasValue(end, key);
+    } catch {
+      return undefined; // the rows are still the answer
+    }
+  };
+
+  const find: ToolDef<{ filter?: Filter; sort?: string; fields?: string[]; expand?: string[]; limit?: number; page?: string; force?: boolean }> = {
     name: "lookout_find",
-    description: `Find nodes (accounts, videos, posts, links read, people, …) by one filter. Each row: id, kind, time, a snippet of its title or text, its key and tier. When more than \`limit\` match, the answer is how they spread (by kind, month, source, most linked) instead: narrow, or set force to page through them.`,
+    description: `Find nodes (accounts, videos, posts, links read, people, …) by one filter. Each row: id, kind, time, title or text, then its kind's fields (a video: url, views, duration, channel, and the id of the saved node when it is kept). Views are the count as of the date beside them (~: about then), not now; "undated": nobody knows how old. A linked node comes with its id first, then by its name alone, which always means that id; a name two nodes share keeps coming with the id. "owner only" after a row's kind: only the owner may know of it; in brackets after a linked node: of that node, or of its link to this row. When more than \`limit\` match, the answer is how they spread (by kind, month, source, most linked) instead: narrow, or set force to page through them; a sort by a field always answers rows.`,
     inputSchema: {
       filter: filterSchema.optional(),
-      sort: z.enum(["newest", "oldest", "match"]).optional().describe('newest (default) or oldest by time; match by text rank (needs filter.text)'),
+      sort: z
+        .string()
+        .optional()
+        .describe('newest (default) or oldest by time; match by text rank (needs filter.text); or a field and a direction: "views desc", "duration asc", "seen desc" (rows without it come last). A linked node\'s field after its rel: "keeps/views desc" sorts saved nodes by their video\'s views'),
+      ...rowInputs,
       limit: z.number().int().min(1).max(MAX_LIMIT).optional().describe(`Most rows (default ${DEFAULT_LIMIT})`),
-      page: z.string().optional().describe("The page token a previous answer gave"),
+      page: z.string().optional().describe("The page token a previous answer gave, with the same arguments"),
       force: z.boolean().optional().describe("Rows even when more than limit match (paged)"),
     },
-    handler: (a) => {
+    handler: async (a) => {
       const limit = a.limit ?? DEFAULT_LIMIT;
-      return run<FindAnswer>("lookout_find", "POST", "/v1/find", clean({ filter: a.filter ?? {}, sort: a.sort, limit, page: a.page, force: a.force }), (r) => renderFind(r, tz, limit));
+      const args = checked(() => ({ order: parseSort(a.sort), rels: relsFor(a.filter?.kind, a.fields, a.expand) }));
+      if ("refused" in args) return args.refused;
+      const { order, rels } = args.value;
+      return reading("lookout_find", async (asOwner) => {
+        const { answer, missing } = await client.rows<FindAnswer>("/v1/find", clean({ filter: a.filter ?? {}, ...order, limit, page: a.page, force: a.force }), rels, asOwner);
+        const rows = answer.rows ?? [];
+        const past = await behind(order.key, rows[0], asOwner);
+        // By an attribute lookout does not list and none of them has: a misspelt one, so not rows in no order. (A later
+        // page may hold only rows without it.)
+        const none = order.key && rows.length > 0 && !a.page && (order.key.path ? past === false : !rows.some((n) => hasValue(n, order.key!)));
+        const wrong = none ? unlisted(order.key!, a.filter?.kind, storedCatalogue(ctx.db)) : null;
+        if (wrong) throw new WrongSort(wrong);
+        const link = queryLink(cfg.uiUrl, a.filter ?? {}, order, !answer.distribution);
+        return renderFind(answer, tz, limit, { fields: a.fields, expand: a.expand, sorted: order.key, behind: past, viewDates: viewDates(), missing, link });
+      });
     },
   };
 
@@ -270,27 +348,39 @@ function tools(ctx: TurnContext, cfg: LookoutConfig): ToolDef[] {
       order: z.object({ by: z.string().min(1).describe("A group key or a measure"), dir: z.enum(["asc", "desc"]).optional() }).optional(),
       limit: z.number().int().min(1).max(MAX_LIMIT).optional().describe("Most groups"),
     },
-    handler: (a) => run<AggregateAnswer>("lookout_aggregate", "POST", "/v1/aggregate", clean({ filter: a.filter ?? {}, group: a.group, measures: a.measures, order: a.order, limit: a.limit }), renderAggregate),
+    handler: (a) => run<AggregateAnswer>("lookout_aggregate", "POST", "/v1/aggregate", clean({ filter: a.filter ?? {}, group: a.group, measures: a.measures, order: a.order, limit: a.limit }), (r) => renderAggregate(r, tz)),
   };
 
-  const read: ToolDef<{ id: string }> = {
+  const read: ToolDef<{ id: string | string[] }> = {
     name: "lookout_read",
-    description: "One node in full: its attributes, its links both ways grouped by rel (the 20 newest of each), who wrote it and when, why it counts as close to the owner (the path behind its tier), and its change history.",
-    inputSchema: { id: z.string().min(1).describe('A node id from another answer, or "me" for the owner') },
-    handler: (a) => run<ReadAnswer>("lookout_read", "GET", `/v1/nodes/${encodeURIComponent(a.id)}`, undefined, (r) => renderRead(r, tz)),
+    description: `One node in full: its attributes, its links both ways grouped by rel (the 20 newest of each), who wrote it and when, why it counts as close to the owner (the path behind its tier), and its change history. Or up to ${MAX_READ} nodes in one call, each with its attributes and links, cut shorter: never read known ids one by one.`,
+    inputSchema: { id: z.union([z.string().min(1), z.array(z.string().min(1)).min(1).max(MAX_READ)]).describe('A node id from another answer, or "me" for the owner; or a list of them') },
+    handler: (a) => {
+      const wanted = [...new Set([a.id].flat())];
+      if (wanted.length === 1) return run<ReadAnswer>("lookout_read", "GET", `/v1/nodes/${encodeURIComponent(wanted[0]!)}`, undefined, (r) => renderRead(r, tz));
+      return reading("lookout_read", async (asOwner) => renderReads(wanted, await client.readNodes<ReadAnswer>(wanted, asOwner), tz));
+    },
   };
 
-  const timeline: ToolDef<{ anchor: string; at?: string; filter?: Filter; before?: number; after?: number }> = {
+  const timeline: ToolDef<{ anchor: string; at?: string; filter?: Filter; fields?: string[]; expand?: string[]; before?: number; after?: number }> = {
     name: "lookout_timeline",
-    description: "Events in time order around an anchor: an event's id (its neighbours in time), an entity's id (the events linked to it, around `at` or now), or a time (the events around it). The filter narrows which events.",
+    description: "Events in time order around an anchor: an event's id (its neighbours in time), an entity's id (the events linked to it, around `at` or now), or a time (the events around it). The filter narrows which events; rows are as lookout_find's.",
     inputSchema: {
       anchor: z.string().min(1).describe("A node id, or a time (2026-11-01, or RFC 3339)"),
       at: z.string().optional().describe("With an entity: around this time (default now)"),
       filter: filterSchema.optional(),
+      ...rowInputs,
       before: z.number().int().min(0).max(50).optional().describe("How many before (default 10)"),
       after: z.number().int().min(0).max(50).optional().describe("How many after (default 10)"),
     },
-    handler: (a) => run<TimelineAnswer>("lookout_timeline", "POST", "/v1/timeline", clean({ anchor: a.anchor, at: a.at, filter: a.filter, before: a.before ?? 10, after: a.after ?? 10 }), (r) => renderTimeline(r, tz)),
+    handler: async (a) => {
+      const rels = checked(() => relsFor(a.filter?.kind, a.fields, a.expand));
+      if ("refused" in rels) return rels.refused;
+      return reading("lookout_timeline", async (asOwner) => {
+        const { answer, missing } = await client.rows<TimelineAnswer>("/v1/timeline", clean({ anchor: a.anchor, at: a.at, filter: a.filter, before: a.before ?? 10, after: a.after ?? 10 }), rels.value, asOwner);
+        return renderTimeline(answer, tz, { fields: a.fields, expand: a.expand, viewDates: viewDates(), missing });
+      });
+    },
   };
 
   // Writes, for the owner (`ownerOnly`): his request to the expert, his answer to its question. Owner context: they
@@ -394,7 +484,7 @@ export const lookout = defineCapability<LookoutConfig>({
   },
   jobKinds: (cfg) => [expertJobKind(cfg, lookoutOf(cfg))],
   hookRoutes: (cfg) => (cfg.noticeToken ? [noticeRoute(cfg.noticeToken), wakeRoute(cfg.noticeToken)] : []),
-  section: (ctx, cfg) => section(isOwnerDm(ctx.chat, cfg.ownerId) ? "dm" : ctx.chat.kind === "group" ? "group" : "other"),
+  section: (ctx, cfg) => section(isOwnerDm(ctx.chat, cfg.ownerId) ? "dm" : ctx.chat.kind === "group" ? "group" : "other", catalogueText(ctx.db), cfg.uiUrl),
   contact(c, ctx, cfg) {
     keepContact(ctx.db, cfg.ownerId, c, ctx);
   },
@@ -405,6 +495,20 @@ export const lookout = defineCapability<LookoutConfig>({
       run: async () => {
         const r = await drainContacts(db, lookoutOf(cfg));
         return r.ok ? undefined : RETRY_MS;
+      },
+    },
+    {
+      // What the section lists. Its interval is the wait after a failure; a success waits longer.
+      name: "lookout-catalogue",
+      everyMs: CATALOGUE_RETRY_MS,
+      run: async () => {
+        try {
+          if (await refreshCatalogue(db, lookoutOf(cfg))) console.log("lookout: the catalogue in the prompt changed");
+        } catch (e) {
+          console.error(`lookout: the catalogue was not refreshed: ${e instanceof Error ? e.message : String(e)}`);
+          return undefined;
+        }
+        return CATALOGUE_EVERY_MS;
       },
     },
   ],

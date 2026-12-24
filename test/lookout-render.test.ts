@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { nodeLine, renderFind, renderRead, type NodeOut, type ReadAnswer } from "../src/capabilities/lookout/render.ts";
+import { renderFind, renderRead, type NodeOut, type ReadAnswer } from "../src/capabilities/lookout/render.ts";
 
 /** A node lookout merged (its docs/merge.md, section 3): the other keys on its line, and a read saying the id it was merged from and what was merged into it. */
 
@@ -18,10 +18,10 @@ const plain: NodeOut = { id: A, kind: "person", ext_key: null, keys: [], scope: 
 
 describe("a merged node in lookout's answers", () => {
   test("a line names the keys merges brought; a node with one key reads as before", () => {
-    expect(nodeLine(merged, "UTC")).toContain("(key twitter:account:42, also x:account:foo)");
-    expect(nodeLine({ ...merged, keys: ["twitter:account:42"] }, "UTC")).toContain("(key twitter:account:42)");
-    expect(nodeLine(plain, "UTC")).not.toContain("also");
-    expect(renderFind({ rows: [merged] }, "UTC", 30)).toContain("also x:account:foo");
+    const line = (n: NodeOut) => renderFind({ rows: [n] }, "UTC", 30);
+    expect(line(merged)).toContain("(key twitter:account:42, also x:account:foo)");
+    expect(line({ ...merged, keys: ["twitter:account:42"] })).toContain("(key twitter:account:42)");
+    expect(line(plain)).not.toContain("also");
   });
 
   test("a read by an old id says it was merged from it; the survivor lists its other keys and what was merged into it", () => {

@@ -12,7 +12,8 @@
  *   1b. the owner asks a question with no link; the model reads a page nobody posted (a search hit): no contact is
  *      queued (only a link a chat message carried is a contact), and lookout still has the one.
  *   2. the owner asks what his channels posted: the model calls lookout_find, which reads in the owner context, and
- *      answers from what lookout gave.
+ *      answers from what lookout gave. The row carries the video's channel and saved id, and the prompt lookout's
+ *      kinds and rels, which the server's loop fetched.
  *   3. neither token is anywhere under the data dir, nor in the server's output.
  *
  *   bun scripts/e2e-lookout.ts
@@ -21,7 +22,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb } from "../src/store/db.ts";
-import { FakeLookout, LOOKOUT_TOKEN } from "../test/fake-lookout.ts";
+import { FakeLookout, KEPT_SHARED, LOOKOUT_TOKEN } from "../test/fake-lookout.ts";
 import { FakePorchkit, LONG_PAGE, X_POST } from "../test/fake-porchkit.ts";
 import { dmUpdate, FakeTelegram, OWNER } from "../test/helpers.ts";
 
@@ -184,6 +185,9 @@ await replied("Alpha posted Alpha short.", "the turn read lookout and answered f
 check(toolsOffered.includes("mcp__shuvi__lookout_find") && toolsOffered.includes("mcp__shuvi__lookout_read"), "the lookout tools are offered");
 const finds = lookout.of("/v1/find");
 check(finds.length === 1 && finds[0]!.context === "owner" && JSON.stringify(finds[0]!.body?.filter) === JSON.stringify({ kind: ["video"] }), `lookout_find asked in the owner context (${JSON.stringify(finds.map((f) => [f.context, f.body]))})`);
+const answered = bodies.find((b) => b.includes("Alpha short"))!;
+check(/channel \\+"Alpha\\+" /.test(answered) && answered.includes(`saved ${KEPT_SHARED}`) && answered.includes("times in Asia/Taipei"), "the row the model read has its channel, its saved id and the zone of its times");
+check(answered.includes("### What lookout holds") && answered.includes("- published_by: post|video -> account.*"), "its prompt has the catalogue the server's loop fetched");
 await until("the turn to close", turnsIdle);
 
 // ---- 3. the tokens: nowhere on disk under the data dir, nor in the server's log, nor sent to the model --------

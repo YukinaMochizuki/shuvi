@@ -9,6 +9,8 @@
  * the model.
  */
 
+import type { KeySort } from "./fields.ts";
+
 export interface LookoutConfig {
   /** The base URL, without a trailing slash. */
   url: string;
@@ -30,9 +32,16 @@ export interface LookoutConfig {
   /** How often a message to the expert is polled for its reply, and how long it may take (expert.ts). */
   expertPollEveryMs: number;
   expertDeadlineMs: number;
-  /** lookout's web UI, without a trailing slash (`SHUVI_LOOKOUT_UI_URL`): a reply links its session's page. */
+  /**
+   * lookout's web UI, without a trailing slash (`SHUVI_LOOKOUT_UI_URL`): the expert's reply links its session's page
+   * (expert.ts), the prompt section gives the rule for a node's, and a find ends with its list's link (links.ts).
+   * Unset: none of them.
+   */
   uiUrl?: string | null;
 }
+
+/** The most ids one batch read takes. */
+export const MAX_READ = 20;
 
 /** A non-2xx answer: lookout's status and its `error` sentence. */
 export class LookoutError extends Error {
@@ -75,6 +84,59 @@ export class Lookout {
   }
 
   /**
+   * A find or timeline whose rows carry linked nodes (`expand`). `asked` are the model's rels, and lookout's refusal
+   * of one is the answer's error; `auto` are those the default fields need, left out one step at a time (the incoming
+   * ones, then all) when lookout refuses `expand`: an older lookout carries no `~rel`. `missing` are those left out.
+   */
+  async rows<T>(path: string, body: Record<string, unknown>, rels: { asked: string[]; auto: string[] }, owner: boolean): Promise<{ answer: T; missing: string[] }> {
+    const { asked, auto } = rels;
+    const tries = [auto, auto.filter((r) => !r.startsWith("~")), []].filter((t, i, all) => i === 0 || t.length < all[i - 1]!.length);
+    for (const [i, kept] of tries.entries()) {
+      const expand = [...asked, ...kept];
+      try {
+        const answer = await this.call<T>("POST", path, { ...body, ...(expand.length ? { expand } : {}) }, owner);
+        return { answer, missing: auto.filter((r) => !kept.includes(r)) };
+      } catch (e) {
+        if (!(e instanceof LookoutError && e.status === 400 && e.detail.includes("expand")) || i === tries.length - 1) throw e;
+      }
+    }
+    throw new Error("unreachable");
+  }
+
+  /**
+   * The node behind `row` that a sort through a path of rels read its value from (the first in that order), or null
+   * when the path leads nowhere: the row itself does not carry it.
+   */
+  async sortedBy<T>(row: string, key: KeySort & { path: string[] }, owner: boolean): Promise<T | null> {
+    const { path, ...at } = key;
+    const back = path.map((r) => `~${r}`).reverse();
+    const a = await this.call<{ rows?: T[] }>("POST", "/v1/find", { filter: { linked: [{ path: back, to: [row] }] }, sort: "key", key: at, limit: 1 }, owner);
+    return a.rows?.[0] ?? null;
+  }
+
+  /**
+   * Several nodes in the order asked, null for one that is not there (or not visible): `POST /v1/nodes/read`, or one
+   * read each on an older lookout that has no such route (404 or 405; the route itself never answers those).
+   */
+  async readNodes<T extends { node: unknown }>(ids: string[], owner: boolean): Promise<(T | null)[]> {
+    let answer: unknown;
+    try {
+      answer = await this.call<unknown>("POST", "/v1/nodes/read", { ids }, owner);
+    } catch (e) {
+      if (!(e instanceof LookoutError && (e.status === 404 || e.status === 405))) throw e;
+      return Promise.all(
+        ids.map((id) =>
+          this.call<T>("GET", `/v1/nodes/${encodeURIComponent(id)}`, undefined, owner).catch((x) => {
+            if (x instanceof LookoutError && x.status === 404) return null;
+            throw x;
+          }),
+        ),
+      );
+    }
+    return batchEntries<T>(answer, ids.length);
+  }
+
+  /**
    * A short-lived link to the cellar copy a `saved` node keeps (`POST /v1/nodes/{id}/cellar-link`), signed in the
    * context `owner` says: lookout reads the node and cellar signs in that context, so the shared context gets no link
    * to an owner-scope asset (404). Throws LookoutError as `call`.
@@ -82,6 +144,13 @@ export class Lookout {
   async cellarLink(saved: string, owner: boolean, signal?: AbortSignal): Promise<{ url: string; expires_at: string }> {
     return this.call("POST", `/v1/nodes/${encodeURIComponent(saved)}/cellar-link`, {}, owner, signal);
   }
+}
+
+/** A batch read's answer (`{nodes}`) as its entries, one per id in the order asked; null for a `not_found` one. */
+function batchEntries<T extends { node: unknown }>(answer: unknown, n: number): (T | null)[] {
+  const list = (answer as { nodes?: (T & { error?: string })[] }).nodes;
+  if (!Array.isArray(list) || list.length !== n || !list.every((e) => e?.node || e?.error === "not_found")) throw new LookoutError(200, `it answered the read of ${n} nodes in a form shuvi does not know`);
+  return list.map((e) => (e.node ? e : null));
 }
 
 /** An error as a sentence for the model. */
