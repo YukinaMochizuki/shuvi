@@ -92,7 +92,7 @@ async function sendSticker(db: Db, api: Api, row: ChatEvent, tgChatId: number): 
 
 /**
  * A file, a photo or audio a capability queued (store/outbox.ts): a document with sendDocument, a photo with
- * sendPhoto, audio with sendAudio (its title, performer and duration when given). Its bytes wait in the outbox until
+ * sendPhoto, audio with sendAudio (its title, performer, duration and small cover when given). Its bytes wait in the outbox until
  * delivered, and are deleted once the row is marked sent. A file that is gone (a crash after it was
  * deleted, before the row was marked) fails the row rather than sending nothing.
  */
@@ -100,6 +100,7 @@ async function sendFile(db: Db, api: Api, row: ChatEvent, tgChatId: number): Pro
   const p = row.payload as unknown as BotFilePayload;
   if (!existsSync(p.file)) {
     markFailed(db, row.seq, `the file to send is gone from ${p.file}`);
+    dropFile(p);
     return;
   }
   const input = new InputFile(p.file, p.name);
@@ -108,10 +109,15 @@ async function sendFile(db: Db, api: Api, row: ChatEvent, tgChatId: number): Pro
     p.as === "photo"
       ? await api.sendPhoto(tgChatId, input, caption)
       : p.as === "audio"
-        ? await api.sendAudio(tgChatId, input, { ...caption, ...(p.title ? { title: p.title } : {}), ...(p.performer ? { performer: p.performer } : {}), ...(p.duration ? { duration: p.duration } : {}) })
+        ? await api.sendAudio(tgChatId, input, { ...caption, ...(p.title ? { title: p.title } : {}), ...(p.performer ? { performer: p.performer } : {}), ...(p.duration ? { duration: p.duration } : {}), ...(p.thumbnail && existsSync(p.thumbnail) ? { thumbnail: new InputFile(p.thumbnail, "cover.jpg") } : {}) })
         : await api.sendDocument(tgChatId, input, caption);
   markSent(db, row.seq, msg.message_id);
+  dropFile(p);
+}
+
+function dropFile(p: BotFilePayload): void {
   rmSync(p.file, { force: true });
+  if (p.thumbnail) rmSync(p.thumbnail, { force: true });
 }
 
 class Pending extends Error {}
@@ -141,7 +147,7 @@ export async function sendPass(db: Db, api: Api): Promise<SendResult> {
       if (e instanceof GrammyError && e.error_code >= 400 && e.error_code < 500) {
         markFailed(db, row.seq, `${e.error_code} ${e.description}`);
         // A file Telegram refused is never sent again: its bytes are not kept in the outbox.
-        if (row.kind === "bot_file") rmSync((row.payload as unknown as BotFilePayload).file, { force: true });
+        if (row.kind === "bot_file") dropFile(row.payload as unknown as BotFilePayload);
         res.failed++;
         continue;
       }

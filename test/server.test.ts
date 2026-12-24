@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Api } from "grammy";
@@ -386,7 +386,7 @@ describe("sender", () => {
     const base = { dataDir, chatId, turnId: 1, source: "test" };
     queueBotFile(db, { ...base, n: 0, as: "document", name: "report.txt", bytes: bytes("report"), caption: "the report" });
     queueBotFile(db, { ...base, n: 1, as: "photo", name: "shot.png", bytes: bytes("png") });
-    queueBotFile(db, { ...base, n: 2, as: "audio", name: "Example Band - Example Song.m4a", bytes: bytes("m4a"), title: "Example Song", performer: "Example Band", duration: 29.7 });
+    queueBotFile(db, { ...base, n: 2, as: "audio", name: "Example Band - Example Song.m4a", bytes: bytes("m4a"), title: "Example Song", performer: "Example Band", duration: 29.7, thumbnail: bytes("jpeg") });
     // No names: sendAudio without them (Telegram reads the file's own tags); a title on a document is not kept.
     queueBotFile(db, { ...base, n: 3, as: "audio", name: "clip.m4a", bytes: bytes("m4a2") });
     queueBotFile(db, { ...base, n: 4, as: "document", name: "notes.txt", bytes: bytes("notes"), title: "ignored" });
@@ -410,6 +410,9 @@ describe("sender", () => {
     const part = partOf(audio[0]!, "audio");
     expect(part.file).toBe("Example Band - Example Song.m4a");
     expect(new TextDecoder().decode(part.bytes)).toBe("m4a");
+    const cover = partOf(audio[0]!, "thumbnail");
+    expect([cover.file, new TextDecoder().decode(cover.bytes)]).toEqual(["cover.jpg", "jpeg"]);
+    expect(audio[1]!.thumbnail).toBeUndefined();
     expect(audio[1]!.title).toBeUndefined();
     expect(audio[1]!.performer).toBeUndefined();
     expect(audio[1]!.duration).toBeUndefined();
@@ -419,6 +422,31 @@ describe("sender", () => {
     expect(rows[2]!.p).toMatchObject({ as: "audio", title: "Example Song", performer: "Example Band" });
     expect(rows[4]!.p.title).toBeUndefined();
     for (const r of rows) expect(existsSync(r.p.file)).toBe(false);
+    expect(rows[2]!.p.thumbnail).toBeString();
+    expect(existsSync(rows[2]!.p.thumbnail!)).toBe(false);
+  });
+
+  test("audio whose cover is gone is still sent, without it", async () => {
+    const db = memDb();
+    const api = fakeApi();
+    const dataDir = mkdtempSync(join(tmpdir(), "shuvi-outbox-"));
+    queueBotFile(db, { dataDir, chatId: ownerChatId(db), turnId: 1, n: 0, as: "audio", name: "a.m4a", bytes: bytes("a"), thumbnail: bytes("jpeg"), source: "test" });
+    const row = db.$client.query("select payload from chat_events where kind = 'bot_file'").get() as { payload: string };
+    rmSync((JSON.parse(row.payload) as BotFilePayload).thumbnail!);
+    expect((await sendPass(db, api)).sent).toBe(1);
+    expect(tg!.sent("sendAudio")[0]!.thumbnail).toBeUndefined();
+  });
+
+  test("audio whose own file is gone fails, and its cover goes too", async () => {
+    const db = memDb();
+    const api = fakeApi();
+    const dataDir = mkdtempSync(join(tmpdir(), "shuvi-outbox-"));
+    queueBotFile(db, { dataDir, chatId: ownerChatId(db), turnId: 1, n: 0, as: "audio", name: "a.m4a", bytes: bytes("a"), thumbnail: bytes("jpeg"), source: "test" });
+    const p = JSON.parse((db.$client.query("select payload from chat_events where kind = 'bot_file'").get() as { payload: string }).payload) as BotFilePayload;
+    rmSync(p.file);
+    await sendPass(db, api);
+    expect(tg!.sent("sendAudio")).toHaveLength(0);
+    expect(existsSync(p.thumbnail!)).toBe(false);
   });
 
   test("audio Telegram refuses fails the row and its bytes are dropped; a 429 keeps it for the next pass", async () => {
@@ -426,7 +454,7 @@ describe("sender", () => {
     const api = fakeApi();
     const chatId = ownerChatId(db);
     const dataDir = mkdtempSync(join(tmpdir(), "shuvi-outbox-"));
-    queueBotFile(db, { dataDir, chatId, turnId: 1, n: 0, as: "audio", name: "a.m4a", bytes: bytes("a"), title: "A", source: "test" });
+    queueBotFile(db, { dataDir, chatId, turnId: 1, n: 0, as: "audio", name: "a.m4a", bytes: bytes("a"), title: "A", thumbnail: bytes("jpeg"), source: "test" });
     queueBotFile(db, { dataDir, chatId, turnId: 1, n: 1, as: "audio", name: "b.m4a", bytes: bytes("b"), title: "B", source: "test" });
     tg!.fail("sendAudio", { code: 429, description: "Too Many Requests: retry after 1", retry_after: 1 }, { code: 400, description: "Bad Request: wrong file" });
     expect((await sendPass(db, api)).backoffMs).toBe(1500);
@@ -435,6 +463,7 @@ describe("sender", () => {
     const rows = (db.$client.query("select status, note, payload from chat_events where kind = 'bot_file' order by seq").all() as { status: string; note: string | null; payload: string }[]).map((r) => ({ ...r, p: JSON.parse(r.payload) as BotFilePayload }));
     expect(rows.map((r) => [r.status, r.note])).toEqual([["failed", "400 Bad Request: wrong file"], ["sent", null]]);
     expect(existsSync(rows[0]!.p.file)).toBe(false);
+    expect(existsSync(rows[0]!.p.thumbnail!)).toBe(false);
     expect(tg!.sent("sendAudio").at(-1)!.title).toBe("B");
   });
 });

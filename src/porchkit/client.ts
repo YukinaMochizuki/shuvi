@@ -40,10 +40,19 @@ import {
  *   POST /media/song?at= (bytes, audio/* | video/* | application/octet-stream)
  *                                                    the song a file sent as the body plays (≤ 50 MB); answered
  *                                                    with its `key` in the file cache too
- *   POST /media/song/preview {track_key}             a recognised song's Apple 30 s preview (`track_key`: digits),
- *                                                    fetched once into the file cache: {key, title, artist,
- *                                                    duration?, bytes, cached} (an m4a at GET /files/<key>,
- *                                                    audio/mp4); 404 `no_preview` when it has none
+ *   POST /media/song/preview {track_key | id, store} a song's Apple preview, by Shazam's track key or by its Apple
+ *                                                    Music id in a country's store, fetched once into the file
+ *                                                    cache: {key, title, artist, apple_music_url, duration?, bytes,
+ *                                                    cached} (an m4a at GET /files/<key>, audio/mp4); 404
+ *                                                    `no_preview` when it has none, with the names and the link
+ *   POST /media/song/apple {ids, store}              what Apple Music says of songs: names, length, cover
+ *   POST /media/song/search {query, store?}          songs by name, from Apple's public search
+ *   POST /files {url}                                one public picture into the file cache (a song's small cover)
+ *   POST /applemusic/fetch {kind, id, quality, wait}, GET /applemusic/fetch/<key>
+ *                                                    a whole song, through the owner's Apple Music account: queued,
+ *                                                    downloading, done (its files) or failed. `quality: "aac"` is one
+ *                                                    file; with `wait` (seconds) what can't start in time is refused
+ *                                                    at once (429, 503) or fails, with `waiting_for` saying why
  *   GET  /files/<key> with Range                     a fetched file in parts (`fileRange`)
  *   GET  /browse/status                              the desktop: available, takeover, signed in, the live view's link
  *   POST /browse/sessions/<session>/act {action, …, approved?}
@@ -114,7 +123,7 @@ export const SHUVI_WORDING: PorchkitWording = {
   unauthorized: "The media service refused shuvi's credentials; the owner needs to check its token. Nothing was fetched.",
   connection: "the owner's home connection",
   relay: "the home relay",
-  trackNote: " (song_preview plays it)",
+  trackNote: " (song_send plays it)",
 };
 
 // ---- POST /media/song with a file, /media/song/preview (porchkit's README, "Media"; its docs/decisions/song.md) ----
@@ -122,15 +131,39 @@ export const SHUVI_WORDING: PorchkitWording = {
 /** The largest file porchkit takes as the body of `/media/song` (its PORCHKIT_SONG_UPLOAD_MAX_BYTES). */
 export const SONG_UPLOAD_MAX_BYTES = 50_000_000;
 
-/** `POST /media/song/preview`: the preview's file key (an m4a) and the song's names in its own language. */
+/** `POST /media/song/preview`: the preview's file key (an m4a), the song's names in its own language, its Apple Music page. */
 export interface SongPreview {
   key: string;
   title: string | null;
   artist: string | null;
+  apple_music_url?: string | null;
   /** The preview's length in seconds, when porchkit says. */
   duration?: number | null;
   bytes: number;
   cached?: boolean;
+}
+
+/** What Apple Music says of a song (`/media/song/apple`, `/media/song/search`); any of it may be missing. */
+export interface AppleSong {
+  title?: string | null;
+  artist?: string | null;
+  album?: string | null;
+  apple_music_url?: string | null;
+  /** The cover at 320 px, as Telegram takes a thumbnail. */
+  thumbnail_url?: string | null;
+  /** Seconds. */
+  length?: number | null;
+  /** A day, `YYYY-MM-DD`. */
+  released?: string | null;
+}
+
+/** A whole song's fetch (`/applemusic/fetch`): its state, what holds it, and its files once it is done. */
+export interface SongFetch {
+  key: string;
+  state: "queued" | "downloading" | "done" | "failed" | string;
+  waiting_for?: "sign_in" | "worker" | "network" | "rate" | string | null;
+  files?: { key: string; name: string; kind: string; bytes: number }[];
+  error?: { error: string; detail?: string; waiting_for?: string | null };
 }
 
 // ---- /browse (porchkit's docs/decisions/desktop.md; the fields shuvi reads) --------------------------------
@@ -328,11 +361,11 @@ export function describeSong(e: unknown): string {
 }
 
 /**
- * `describe` for `POST /media/song/preview` (song_preview): a key porchkit does not take (400), Apple has no preview of
+ * `describe` for `POST /media/song/preview` (song_send; `by`: a track key, or an Apple Music link): a key porchkit does not take (400), Apple has no preview of
  * the song (404 `no_preview`), no such track (404 `not_found`), the preview over porchkit's byte cap (413) or not audio
  * (415), Apple or Shazam failing (502 `upstream_failed`), the budget (429: Shazam's or Apple's).
  */
-export function describeSongPreview(e: unknown): string {
+export function describeSongPreview(e: unknown, by: "track" | "link" = "track"): string {
   if (!(e instanceof PorchkitError)) return describe(e);
   const detail = e.detail.trim().replace(/\.?$/, ".");
   switch (e.code) {
@@ -343,6 +376,7 @@ export function describeSongPreview(e: unknown): string {
     case "no_preview":
       return "Apple has no preview of this song, so there is nothing to play. Nothing was sent; say so plainly (its links, if you have them, still work).";
     case "not_found":
+      if (by === "link") return "That country's Apple Music does not have the song the link names. Nothing was sent.";
       return `The media service knows no song with that track key: ${detail} Use the track key a song line gave (read_link's or video_song's). Nothing was sent.`;
     case "too_large":
       return `The preview is larger than the media service takes: ${detail} Nothing was sent.`;
@@ -395,9 +429,33 @@ export class Porchkit extends SharedPorchkit {
     return (await (await this.call("POST", `/media/song${at !== undefined ? `?at=${encodeURIComponent(String(at))}` : ""}`, bytes, { "content-type": type })).json()) as SongAnswer;
   }
 
-  /** A recognised song's Apple preview (`track_key`, Shazam's, from a `SongAnswer`): its file key and names. */
-  songPreview(trackKey: string, signal?: AbortSignal): Promise<SongPreview> {
-    return this.json("POST", "/media/song/preview", { track_key: trackKey }, signal);
+  /** A song's Apple preview, by Shazam's track key (from a `SongAnswer`) or its Apple Music id: its file key and names. */
+  songPreview(song: { track_key: string } | { id: string; store: string }, wait?: number, signal?: AbortSignal): Promise<SongPreview> {
+    return this.json("POST", "/media/song/preview", { ...song, ...(wait !== undefined ? { wait } : {}) }, signal);
+  }
+
+  /** What Apple Music says of one song in `store`; null: that store does not have it. */
+  async appleSong(id: string, store: string, wait: number, signal?: AbortSignal): Promise<AppleSong | null> {
+    return (await this.json<{ songs?: Record<string, AppleSong | null> }>("POST", "/media/song/apple", { ids: [id], store, wait }, signal)).songs?.[id] ?? null;
+  }
+
+  /** Songs by name, in Apple's order. */
+  async songSearch(query: string, store?: string, signal?: AbortSignal): Promise<(AppleSong & { id: string })[]> {
+    return (await this.json<{ songs?: (AppleSong & { id: string })[] }>("POST", "/media/song/search", { query, ...(store ? { store } : {}) }, signal)).songs ?? [];
+  }
+
+  /** One public picture into porchkit's file cache. */
+  publicFile(url: string, wait: number, signal?: AbortSignal): Promise<{ key: string }> {
+    return this.json("POST", "/files", { url, wait }, signal);
+  }
+
+  /** Ask for a whole song (its AAC alone), queued for at most `wait` seconds. */
+  songFetch(id: string, wait: number, signal?: AbortSignal): Promise<SongFetch> {
+    return this.json("POST", "/applemusic/fetch", { kind: "song", id, quality: "aac", wait }, signal);
+  }
+
+  songFetchStatus(key: string, signal?: AbortSignal): Promise<SongFetch> {
+    return this.json("GET", `/applemusic/fetch/${encodeURIComponent(key)}`, undefined, signal);
   }
 
   browseStatus(): Promise<BrowseStatus> {
