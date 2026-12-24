@@ -1,0 +1,10 @@
+{
+  "name": "shuvi",
+  "build": {
+    "dockerfile": "Dockerfile"
+  },
+  // Runs when a warm checkout is prepared: the dependencies.
+  "updateContentCommand": "bun install --frozen-lockfile",
+  // Runs in every new box: next to nothing on a current warm checkout, and what the lockfile changed since.
+  "postCreateCommand": "bun install --frozen-lockfile"
+}
