@@ -59,7 +59,8 @@ jobs:
           key: bun-${{ runner.os }}-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
           restore-keys: bun-${{ runner.os }}-${{ env.BUN_VERSION }}-
       - name: Install ffmpeg
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg
+        timeout-minutes: 10
+        run: .github/apt-install.sh ffmpeg
       - run: bun install --frozen-lockfile
       - run: bun test
 
@@ -100,7 +101,8 @@ jobs:
           key: bun-${{ runner.os }}-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
           restore-keys: bun-${{ runner.os }}-${{ env.BUN_VERSION }}-
       - name: Install ffmpeg
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg
+        timeout-minutes: 10
+        run: .github/apt-install.sh ffmpeg
       - run: bun install --frozen-lockfile
       - run: bun scripts/${{ matrix.script }}.ts
 
