@@ -1,17 +1,15 @@
 import { z } from "zod";
 import { err, ok, type ToolContent, type ToolDef, type ToolResult } from "agent-runtime";
-import { linkSchema, porchkitTools, songResult as sharedSongResult, type CallSource, type SignedLink } from "agent-runtime/tools/porchkit";
-import { describe, describeSong, describeSongPreview, Porchkit, porchkitConfig, SHUVI_WORDING, SONG_UPLOAD_MAX_BYTES, type PorchkitConfig, type SongAnswer, type SongPreview } from "../../porchkit/client.ts";
+import { describeRateLimited, linkSchema, porchkitTools, songResult as sharedSongResult, type CallSource, type SignedLink } from "agent-runtime/tools/porchkit";
+import { describe, describeSong, Porchkit, porchkitConfig, PorchkitError, SHUVI_WORDING, SONG_UPLOAD_MAX_BYTES, type PorchkitConfig, type SongAnswer } from "../../porchkit/client.ts";
 import { dataDirFrom } from "../../env.ts";
 import type { Db } from "../../store/db.ts";
 import { getEvent, type Chat, type MessageAttachment } from "../../store/events.ts";
-import { AUDIO_LIMIT, queueBotFile } from "../../store/outbox.ts";
-import type { TurnState } from "../../agent/turn.ts";
 import { attachmentOfEvent, mediaOfEvent } from "../../store/media.ts";
 import { attachmentFetcher, fileNotKept, TELEGRAM_DOWNLOAD_LIMIT } from "../attachments.ts";
 import { ComputerError } from "../computer/computer.ts";
 import { computerConfig, type ComputerConfig } from "../computer/config.ts";
-import { readFromComputer, safeName } from "../computer/files.ts";
+import { readFromComputer } from "../computer/files.ts";
 import { computersFor, localSheet, SHEET_DESCRIPTION, SHEET_FILE_NOTE } from "../computer/index.ts";
 import { savedOnly, sheetActsForOwner, type SheetArgs } from "../computer/media.ts";
 import { actingFor, authorisation } from "../../agent/acting.ts";
@@ -22,6 +20,7 @@ import { AUTOREAD_HOLD_MS, AUTOREAD_READ_MS, autoread, autoreadHolds, autoreadPa
 import { FETCH_JOB_KIND, fetchJobKind, startFetch } from "./fetch.ts";
 import { JOIN_WAIT_MS, joinedProbe, preparedLines, pruneResults, startPrewarms } from "./prewarm.ts";
 import { readTools, SAVE_NOTE } from "./read.ts";
+import { searchText, sendSong, SONG_LIMITS, type SongArgs, type SongLimits } from "./song.ts";
 
 /**
  * Media: links and videos, through porchkit (src/porchkit/client.ts), the platform's relay on the owner's
@@ -35,7 +34,7 @@ import { readTools, SAVE_NOTE } from "./read.ts";
  * video_song (`message`: a file sent in the chat; `path`: a file on the computer). None of them is a URL porchkit could
  * read, so each is a `CallSource` that makes the whole call itself, after the shared checks (a source that is a URL
  * resolves to it instead and keeps the tool's own path: agent-runtime's `UrlSource`, `signedLink`). Everything else
- * here is shuvi's: save_link, video_fetch, song_preview, the prewarm, auto-read, who may ask (ownerOnly), the prompt
+ * here is shuvi's: save_link, video_fetch, song_send, song_search, the prewarm, auto-read, who may ask (ownerOnly), the prompt
  * sections.
  *
  * A KEPT VIDEO (one lookout keeps a copy of in cellar) is looked at from that copy: where lookout's read tools are
@@ -74,13 +73,15 @@ import { readTools, SAVE_NOTE } from "./read.ts";
  *             and so are a sheet of a file and the song of a file on the computer (`ownerOnlyWhen`). Their refusals say why and what to offer instead
  *             (`ownerOnlyNote`). video_fetch and a file's sheet are offered only where the chat has the
  *             computer capability too; a chat without media keeps the computer's own video_sheet (files).
- *             song_preview(track_key): a recognised song's Apple 30-second preview sent into THIS chat as audio
- *             (porchkit's `/media/song/preview`, then the file by `Porchkit.file`, then the outbox's `audio` kind,
- *             store/outbox.ts: Telegram's music card, named `<artist> - <title>.m4a`, with its title and performer).
- *             The track key is in every song line (text.ts `songText`: read_link's and video_song's). Anyone may
- *             ask, as for the other looking tools; it queues one message on the turn's next message number, at the
- *             moment it queues (as send_file and browser_send), and refuses once the turn has passed. Nothing is
- *             sent when porchkit fails (`describeSongPreview`: no preview, no such track, the budget).
+ *             song_send(track_key | url, preview?, again?): a song sent into THIS chat as audio (song.ts: Telegram's music card,
+ *             the outbox's `audio` kind, named `<artist> - <title>.m4a`, with its title, performer, length and cover):
+ *             the whole song, from Apple Music through porchkit's `/applemusic/fetch`, or its Apple preview at once, with
+ *             the reason, when the whole song can't be had soon; `preview: true`: only the preview. By the track key in
+ *             every song line (text.ts `songText`: read_link's and video_song's) or an Apple Music link to one song.
+ *             song_search(query, store?): songs by name, from Apple's public search. Anyone may ask for either, as for
+ *             the other looking tools (the owner's decision, groups included); song_send queues one message on the turn's
+ *             next message number, at the moment it queues (as send_file and browser_send), and refuses once the turn has
+ *             passed.
  *   prewarm   `inbound`: a message that STARTS A TURN, from anyone (the waker's `isTrigger` with the chat's
  *             policy: every message in the owner's DM, a mention, a reply to her or a follow-up in a group), has
  *             every http(s) link in it, then in the message it replies to, read at once through `/read`,
@@ -125,6 +126,9 @@ import { readTools, SAVE_NOTE } from "./read.ts";
  *                               read_link's join wait)
  *   SHUVI_AUTOREAD_READ_SEC     the longest the framework's read of one link may take before the turn goes on
  *                               without it (default 10)
+ *   SHUVI_MEDIA_SONG_QUEUE_SEC  the longest a whole song may wait in porchkit's queue before its preview is sent instead
+ *                               (default 60, at most porchkit's 300)
+ *   SHUVI_MEDIA_SONG_WAIT_SEC   the longest a whole song is waited for in all, the same (default 120)
  *   SHUVI_MEDIA_ATTACH_WAIT_SEC how long video_song waits for the server to fetch a sent file (default 30, as
  *                               browser_upload's)
  */
@@ -142,6 +146,8 @@ export interface MediaConfig {
   dataDir: string;
   /** How long video_song waits for the server to fetch a sent file (SHUVI_MEDIA_ATTACH_WAIT_SEC). */
   attachWaitMs: number;
+  /** How long song_send waits for a whole song (song.ts). */
+  song: SongLimits;
   /** lookout's configuration, when it is on: the video tools' `saved` (a kept video, looked at from cellar's copy). */
   lookout: LookoutConfig | null;
 }
@@ -175,8 +181,12 @@ export const KEPT_SENTENCE = "A video lookout keeps is looked at by its saved no
 /** The `saved` argument's description on every video tool. */
 export const SAVED_DESCRIBE = "Or: the lookout saved node id of a kept video, looked at from the kept copy";
 
-/** The sentence the video section adds about previews. */
-export const PREVIEW_SENTENCE = "A song line ends with its track key: `song_preview` with it sends the song's 30-second preview here, to be played in the chat.";
+/** The section on songs, after the videos'. */
+export const SONG_SECTION = `## Songs
+
+Anyone here may ask to hear a song. \`song_send\` sends the whole song into the chat as audio, from the track key a song line ends with or an Apple Music link to the song; when the whole song can't be had it sends the preview instead and tells you why, so pass that on in a few words. When it says the song is not here yet, tell them it's coming and call it again with the same arguments before you end your turn: only that second call sends the song. \`preview: true\` is for when they want just a taste of it.
+
+A song they only name is found with \`song_search\`. Send a hit only when it's clearly the one they mean; when several could be (another artist's song of the same name, a live version, a cover), ask which. One song at a time: whole songs come from a small allowance everyone here shares, so don't send ones nobody asked for.`;
 
 /** The sentence the reading section adds where auto-read is on. */
 export const AUTOREAD_SENTENCE =
@@ -207,14 +217,14 @@ ${browser ? READ_ANON_BROWSER_SENTENCE : READ_ANON_SENTENCE}`;
  * `browser`: the chat's policy enables her browser; `kept`: lookout is configured (the video tools' `saved`).
  */
 export function mediaSection(computer: boolean, delegated = false, autoread = false, browser = false, kept = false): string {
-  return `${readSection(computer, computer && delegated, autoread, browser)}\n\n${videoSection(computer, delegated, kept)}`;
+  return `${readSection(computer, computer && delegated, autoread, browser)}\n\n${videoSection(computer, delegated, kept)}\n\n${SONG_SECTION}`;
 }
 
 function videoSection(computer: boolean, delegated = false, kept = false): string {
   if (computer && delegated) return videoSectionDelegated(kept);
   return `## Videos
 
-Anyone here may ask you to look at a video, and you can, from its link. \`video_probe\` says what it is (title, length, chapters, which subtitles exist); \`video_subs\` gives what is said, with times; \`video_sheet\` with the \`url\` shows you frames from it, tiled in order with each one's time under it. Start with video_probe.${kept ? ` ${KEPT_SENTENCE}` : ""} ${songSentence(computer)} ${PREVIEW_SENTENCE}
+Anyone here may ask you to look at a video, and you can, from its link. \`video_probe\` says what it is (title, length, chapters, which subtitles exist); \`video_subs\` gives what is said, with times; \`video_sheet\` with the \`url\` shows you frames from it, tiled in order with each one's time under it. Start with video_probe.${kept ? ` ${KEPT_SENTENCE}` : ""} ${songSentence(computer)}
 
 Looking never needs a download: what a sheet needs is fetched by itself. ${
     computer
@@ -266,6 +276,11 @@ export function mediaConfig(env: Record<string, string | undefined>): MediaConfi
     autoread,
     dataDir: dataDirFrom(env),
     attachWaitMs: positive(env.SHUVI_MEDIA_ATTACH_WAIT_SEC, 30) * 1000,
+    song: {
+      ...SONG_LIMITS,
+      queueSec: Math.min(300, positive(env.SHUVI_MEDIA_SONG_QUEUE_SEC, SONG_LIMITS.queueSec)),
+      totalMs: positive(env.SHUVI_MEDIA_SONG_WAIT_SEC, SONG_LIMITS.totalMs / 1000) * 1000,
+    },
     lookout: lookoutConfig(env),
   };
 }
@@ -339,63 +354,6 @@ export function songResult(s: SongAnswer): string {
   return sharedSongResult(s, { trackNote: SHUVI_WORDING.trackNote! });
 }
 
-// ---- song_preview -------------------------------------------------------------------------------------
-
-/** A track key as porchkit takes it (Shazam's: digits only); anything else is refused before porchkit sees it. */
-export const TRACK_KEY = /^\d{1,20}$/;
-
-/** The preview's file name: `<artist> - <title>.m4a`, made safe (no path, no odd characters), short. */
-export function previewName(title?: string | null, artist?: string | null): string {
-  const base = [artist?.trim(), title?.trim()].filter(Boolean).join(" - ").replace(/[\\/]/g, "-").replace(/\s+/g, " ").slice(0, 100).trim();
-  const safe = base ? safeName(base) : "";
-  return `${safe && safe !== "file" ? safe : "song preview"}.m4a`;
-}
-
-const kb = (n: number) => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
-
-/**
- * song_preview's body: porchkit's preview of `trackKey`, its file, then one `audio` row in the outbox on the turn's next
- * message number (taken only when it is queued, as send_file does). Nothing is queued when anything before fails.
- */
-export async function sendPreview(x: { db: Db; chat: Chat; s: TurnState; porch: Porchkit; dataDir: string }, trackKey: string): Promise<ToolResult> {
-  if (x.s.passed) return err("This turn has already passed; nothing was sent.");
-  if (!TRACK_KEY.test(trackKey)) return err(`${JSON.stringify(trackKey)} is not a track key. Give the one a song line ends with ("track 123456789").`);
-  let p: SongPreview;
-  try {
-    p = await x.porch.songPreview(trackKey);
-  } catch (e) {
-    return err(describeSongPreview(e));
-  }
-  const tooLarge = (n: number) => `The preview is ${kb(n)}; Telegram takes audio from a bot up to ${kb(AUDIO_LIMIT)}. Nothing was sent.`;
-  if (p.bytes > AUDIO_LIMIT) return err(tooLarge(p.bytes));
-  let bytes: Uint8Array;
-  try {
-    bytes = (await x.porch.file(p.key)).bytes;
-  } catch (e) {
-    return err(`The preview was found but could not be read back: ${describe(e)}`);
-  }
-  if (!bytes.length) return err("The preview came back empty; nothing was sent.");
-  if (bytes.length > AUDIO_LIMIT) return err(tooLarge(bytes.length));
-  if (x.s.passed) return err("This turn has already passed; nothing was sent.");
-  const title = p.title?.trim() || undefined;
-  const performer = p.artist?.trim() || undefined;
-  queueBotFile(x.db, {
-    dataDir: x.dataDir,
-    chatId: x.chat.id,
-    turnId: x.s.turnId,
-    n: x.s.n++,
-    as: "audio",
-    name: previewName(title, performer),
-    bytes,
-    ...(title ? { title: title.slice(0, 256) } : {}),
-    ...(performer ? { performer: performer.slice(0, 256) } : {}),
-    ...(typeof p.duration === "number" && p.duration > 0 ? { duration: p.duration } : {}),
-    source: `song_preview: track ${trackKey}`,
-  });
-  const what = [title, performer].filter(Boolean).join(" — ") || `track ${trackKey}`;
-  return ok(`Sent the 30-second preview of ${what} (${kb(bytes.length)}) to this chat as audio.`);
-}
-
 const oneLine = (s: string, n = 120) => {
   const t = s.replace(/\s+/g, " ").trim();
   return t.length > n ? `${t.slice(0, n - 1)}…` : t;
@@ -406,7 +364,7 @@ type SheetInput = SheetArgs & { url?: string; path?: string; source?: "auto" | "
 export const media = defineCapability<MediaConfig>({
   id: "media",
   label: "reading links and videos",
-  gives: "reading any link through the home relay (posts with their pictures and videos, pages, raw text) and looking at videos (what it is, its subtitles, contact sheets); recognising the song a video or clip plays (Shazam, through porchkit, the home relay) and sending a recognised song's 30-second Apple preview into the chat; for recognising, a file sent in the chat (the owner's, and in a group that delegates its computer, its operators') may be sent to the home porchkit; saving a page or downloading a video onto the computer, or recognising a song from a file on it, for the owner only.",
+  gives: "reading any link through the home relay (posts with their pictures and videos, pages, raw text) and looking at videos (what it is, its subtitles, contact sheets); recognising the song a video or clip plays (Shazam, through porchkit, the home relay) and sending a song someone asks for into the chat, whole (through the owner's Apple Music account) or its Apple preview; for recognising, a file sent in the chat (the owner's, and in a group that delegates its computer, its operators') may be sent to the home porchkit; saving a page or downloading a video onto the computer, or recognising a song from a file on it, for the owner only.",
   enable: mediaConfig,
   ownerOnly: ["video_fetch", "save_link"],
   ownerOnlyWhen: { video_sheet: sheetActsForOwner, video_song: songActsForOwner },
@@ -542,21 +500,41 @@ export const media = defineCapability<MediaConfig>({
       },
     };
 
-    const preview: ToolDef<{ track_key: string | number }> = {
-      name: "song_preview",
+    const sendTool: ToolDef<SongArgs> = {
+      name: "song_send",
       description:
-        "Send a recognised song's 30-second preview (Apple's) into this chat as audio, played in the chat, with its title and artist. " +
-        'Give its track key: the number a song line ends with ("track 123456789", from read_link or video_song). Anyone may ask. Not every song has a preview; you are told when it has none.',
+        "Send a song into this chat as audio, played in the chat, with its title and artist: the whole song, or its preview when the whole song can't be had (you are told why). Anyone may ask. " +
+        'Give exactly one: `track_key`, the number a song line ends with ("track 123456789", from read_link or video_song), or `url`, an Apple Music link to one song (from a message, or from song_search). ' +
+        "It often answers that the song is still being fetched: then tell them it is coming and call it again with the same arguments, which waits for the song and sends it.",
       inputSchema: {
-        track_key: z.union([z.string().min(1).max(64), z.number().int().nonnegative()]).describe('The track key from a song line ("track 123456789")'),
+        track_key: z.union([z.string().min(1).max(64), z.number().int().nonnegative()]).optional().describe('The track key from a song line ("track 123456789")'),
+        url: z.string().min(1).max(2000).optional().describe("Or: an Apple Music link to one song (music.apple.com/…)"),
+        preview: z.boolean().optional().describe("true: only the short preview, when that is what they asked for"),
+        again: z.boolean().optional().describe("true: somebody asks once more for a song that already went out in this turn (without it, it is not sent twice)"),
+      },
+      handler: (a) => sendSong({ db, chat, s, porch, dataDir: cfg.dataDir, limits: cfg.song }, a),
+    };
+
+    const searchTool: ToolDef<{ query: string; store?: string }> = {
+      name: "song_search",
+      description:
+        "Find a song by its name in Apple Music's public catalogue: title, artist, album, year, length and link of each hit. Anyone may ask. Put the artist beside the title when you know it. " +
+        "Hits come in Apple's order, with covers, live and karaoke versions among them. Give the one they mean to song_send by its link.",
+      inputSchema: {
+        query: z.string().trim().min(1).max(200).describe("The song's name, with the artist's when known"),
+        store: z.string().regex(/^[a-z]{2}$/).optional().describe('The country whose store to look in, two letters: "jp" (the default) for a Japanese song, "tw" or "hk" for a Chinese one, "kr" for a Korean one, "us" for others'),
       },
       async handler(a) {
-        return sendPreview({ db, chat, s, porch, dataDir: cfg.dataDir }, String(a.track_key).trim());
+        try {
+          return ok(searchText(await porch.songSearch(a.query, a.store, AbortSignal.timeout(30_000)), a.query));
+        } catch (e) {
+          return err(e instanceof PorchkitError && e.code === "rate_limited" ? describeRateLimited(e, SHUVI_WORDING, "songs are looked up", " (Apple)") : describe(e));
+        }
       },
     };
 
     const reading = readTools({ db, chat, turnId, porch, computer, browser: policyEnables(chatPolicy, "browser"), joinWaitMs: cfg.joinWaitMs, report });
-    return [{ serverName: "shuvi", tools: [...reading, probe, subs, sheet, ...(computer ? [fetchTool] : []), song, preview] as ToolDef[] }];
+    return [{ serverName: "shuvi", tools: [...reading, probe, subs, sheet, ...(computer ? [fetchTool] : []), song, sendTool, searchTool] as ToolDef[] }];
   },
   section: (ctx, cfg) =>
     mediaSection(!!cfg.computer && policyEnables(ctx.chatPolicy, "computer"), policyDelegates(ctx.chatPolicy, "media"), !!cfg.autoread, policyEnables(ctx.chatPolicy, "browser"), !!cfg.lookout && policyEnables(ctx.chatPolicy, "lookout")),

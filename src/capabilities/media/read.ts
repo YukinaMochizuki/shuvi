@@ -25,7 +25,7 @@ import { joinedRead } from "./prewarm.ts";
  * around it, here:
  *
  *   - its wording (client.ts `SHUVI_WORDING`: "the home relay", "the owner's home connection", the song line's
- *     "(song_preview plays it)");
+ *     "(song_send plays it)");
  *   - where the chat has a computer, the read-on line of a cut page says save_link puts the whole text there
  *     (`SAVEABLE_NOTE`);
  *   - THE PREWARM'S JOIN: read_link's request goes through `joinedRead` (prewarm.ts), so a prewarm of the same link

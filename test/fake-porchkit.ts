@@ -16,12 +16,19 @@ import { createHash } from "node:crypto";
  *                       recorded in `songUploads`, over 50 MB 413 too_large, an empty body 400, any other type 415
  *                       unsupported_type, bytes starting "silent" 422 no_audio, "unknown" `{found: false}`, else
  *                       `SONG` with the file's `key`
- *   POST /media/song/preview  JSON `{track_key}`: `SONG`'s track (`SONG.track_key`) answers `{key, title, artist,
+ *   POST /media/song/preview  JSON `{track_key}` or `{id, store}` (`APPLE_ID`, `SONG`'s; any other id 404 not_found):
+ *                       `SONG`'s track (`SONG.track_key`) answers `{key, title, artist, apple_music_url,
  *                       duration, bytes, cached}` (`cached` from the second ask on), its m4a (`PREVIEW_M4A`, made-up
  *                       bytes) served as audio/mp4 by GET /files/<key>; a key that is not digits (or none) 400
  *                       bad_request, as porchkit; `PREVIEW_TRACKS`: none 404 no_preview, busy 429 rate_limited,
- *                       failed 502 upstream_failed, huge an answer claiming 60 MB, empty an empty file, lost a key
+ *                       failed 502 upstream_failed (each with the names and the link, as porchkit), huge an answer claiming 60 MB, empty an empty file, lost a key
  *                       GET /files does not have; any other key 404 not_found
+ *   POST /media/song/apple    JSON `{ids, store}`: `{songs: {<id>: APPLE_SONG | null}}`
+ *   POST /media/song/search   JSON `{query, store?}`: `SEARCH_SONGS`; none for a query containing `nothing`
+ *   POST /files         JSON `{url}`: `APPLE_SONG`'s thumbnail as a kept file (`thumbnail`, its bytes); any other URL 404
+ *   POST /applemusic/fetch, GET /applemusic/fetch/<key>   a whole song: `songSteps` are the answers in order (the POST's,
+ *                       then each GET's; the last one stays), each `{state, waiting_for?, files?, error?}`, or one with
+ *                       `status` for an HTTP error; `WHOLE_SONG` is the file of `wholeSongDone()`
  *   POST /read          as porchkit's docs/decisions/read.md: an X post (`X_POST`: text, 2 images, a short
  *                       video with poster, probe, transcript and sheet, a quoted post), a Reddit post with
  *                       replies (`REDDIT_POST`), a long page cut at `pageMaxChars` with `full` and
@@ -73,6 +80,8 @@ import { createHash } from "node:crypto";
  * `internal.example` 403 egress_refused, `broken` 502, `slow` 504. `failNext(path, …)` queues one answer for
  * the next call of a path. Every request is recorded (`calls`), with whether it carried the token.
  */
+
+const hex = (s: string) => createHash("sha256").update(s).digest("hex").slice(0, 32);
 
 /** A 1x1 JPEG: what every sheet is here. */
 export const TINY_JPEG = Buffer.from(
@@ -257,6 +266,32 @@ export const BUSY_TRACK = PREVIEW_TRACKS.busy;
 /** The length the fake says `SONG`'s preview has, in seconds. */
 export const PREVIEW_SECONDS = 30;
 
+/** `SONG` on Apple Music: its id (its link's `?i=`), what Apple says of it, and its whole file (made-up bytes). */
+export const APPLE_ID = "2";
+export const APPLE_SONG = {
+  id: APPLE_ID,
+  title: SONG.title,
+  artist: SONG.artist,
+  album: SONG.album,
+  apple_music_url: SONG.apple_music_url,
+  cover_url: "https://is1-ssl.mzstatic.com/image/thumb/example.jpg/1200x1200bb.jpg",
+  thumbnail_url: "https://is1-ssl.mzstatic.com/image/thumb/example.jpg/320x320bb.jpg",
+  preview_url: "https://audio-ssl.itunes.apple.com/example.m4a",
+  length: 241.4,
+  released: "2026-01-02",
+} as const;
+export const SEARCH_SONGS = [APPLE_SONG, { id: "3", title: `${SONG.title} (Live)`, artist: "Example Cover Band", album: null, apple_music_url: "https://music.apple.com/jp/album/live/9?i=3", length: null, released: null }];
+export const WHOLE_SONG = new Uint8Array(9000).map((_, i) => (i * 11 + 5) & 0xff);
+const WHOLE_KEY = hex("read|whole-song");
+export const wholeSongDone = (bytes: number = WHOLE_SONG.length): SongStep => ({
+  state: "done",
+  files: [
+    { key: hex("read|whole-song-manifest"), name: "manifest.json", kind: "manifest", bytes: 500 },
+    { key: WHOLE_KEY, name: "audio/aac.m4a", kind: "audio", bytes },
+  ],
+});
+export type SongStep = { status?: number; state?: string; [k: string]: unknown };
+
 /** What porchkit takes as the body of /media/song (PORCHKIT_SONG_UPLOAD_MAX_BYTES). */
 export const SONG_UPLOAD_MAX = 50_000_000;
 
@@ -277,8 +312,6 @@ export interface PorchCall {
   /** An act's `owner` (porchkit's: the call acts for the owner himself), kept apart from `body`; absent when not sent. */
   owner?: boolean;
 }
-
-const hex = (s: string) => createHash("sha256").update(s).digest("hex").slice(0, 32);
 
 export class FakePorchkit {
   readonly calls: PorchCall[] = [];
@@ -301,6 +334,10 @@ export class FakePorchkit {
   readonly songUploads: { bytes: Uint8Array; type: string; at: string | null }[] = [];
   /** Track keys whose preview was fetched (the first ask of each). */
   readonly previewsFetched = new Set<string>();
+  /** The answers of `/applemusic/fetch`, the ask's first, then each status read's; the last one stays. */
+  songSteps: SongStep[] = [{ state: "downloading" }, wholeSongDone()];
+  /** The bytes `POST /files` keeps of the song's thumbnail. */
+  thumbnail: Uint8Array = TINY_JPEG;
   /** `/read`'s files, by key: images, posters, a page's whole text and original. */
   readonly readFiles = new Map<string, { bytes: Uint8Array; type: string }>();
   private readonly fetches = new Map<string, { url: string; reads: number; state: string }>();
@@ -472,13 +509,15 @@ export class FakePorchkit {
       return Response.json({ ...SONG, ...(typeof body.at === "number" ? { song_offset: body.at } : {}) });
     }
     if (req.method === "POST" && u.pathname === "/media/song/preview") {
-      const track = typeof body.track_key === "string" ? body.track_key : "";
+      if (body.id !== undefined && body.id !== APPLE_ID) return Response.json({ error: "not_found", detail: "no such song in that store" }, { status: 404 });
+      const track = body.id !== undefined ? SONG.track_key : typeof body.track_key === "string" ? body.track_key : "";
       if (!/^\d+$/.test(track)) return Response.json({ error: "bad_request", detail: "track_key must be a Shazam track key (digits)" }, { status: 400 });
       const T = PREVIEW_TRACKS;
-      if (track === T.busy) return Response.json({ error: "rate_limited", reason: "budget", site: "apple", retry_after: 120, detail: "apple: budget, retry in 120s" }, { status: 429, headers: { "retry-after": "120" } });
-      if (track === T.none) return Response.json({ error: "no_preview", detail: "the track has no preview" }, { status: 404 });
-      if (track === T.failed) return Response.json({ error: "upstream_failed", detail: "the preview host answered 503." }, { status: 502 });
-      const names = { title: SONG.title, artist: SONG.artist, duration: PREVIEW_SECONDS, cached: false };
+      const known = { title: SONG.title, artist: SONG.artist, apple_music_url: SONG.apple_music_url };
+      if (track === T.busy) return Response.json({ error: "rate_limited", reason: "budget", site: "apple", retry_after: 120, detail: "apple: budget, retry in 120s", ...known }, { status: 429, headers: { "retry-after": "120" } });
+      if (track === T.none) return Response.json({ error: "no_preview", detail: "the track has no preview", ...known }, { status: 404 });
+      if (track === T.failed) return Response.json({ error: "upstream_failed", detail: "the preview host answered 503.", ...known }, { status: 502 });
+      const names = { title: SONG.title, artist: SONG.artist, apple_music_url: SONG.apple_music_url as string, duration: PREVIEW_SECONDS, cached: false };
       if (track === T.huge) return Response.json({ key: hex("preview-huge"), ...names, bytes: 60 * 1024 * 1024 });
       if (track === T.empty) return Response.json({ key: this.keep("preview-empty", new Uint8Array(0), "audio/mp4"), ...names, bytes: 0 });
       if (track === T.lost) return Response.json({ key: hex("preview-lost"), ...names, bytes: PREVIEW_M4A.length });
@@ -487,6 +526,19 @@ export class FakePorchkit {
       this.previewsFetched.add(track);
       const key = this.keep(`preview-${track}`, PREVIEW_M4A, "audio/mp4");
       return Response.json({ key, ...names, bytes: PREVIEW_M4A.length, cached });
+    }
+    if (req.method === "POST" && u.pathname === "/media/song/apple") {
+      return Response.json({ songs: Object.fromEntries((body.ids as string[]).map((id) => [id, id === APPLE_ID ? APPLE_SONG : null])) });
+    }
+    if (req.method === "POST" && u.pathname === "/media/song/search") return Response.json({ songs: String(body.query).includes("nothing") ? [] : SEARCH_SONGS, cached: false });
+    if (req.method === "POST" && u.pathname === "/files") {
+      if (url !== APPLE_SONG.thumbnail_url) return Response.json({ error: "not_found", detail: "no such file" }, { status: 404 });
+      return Response.json({ key: this.keep("thumbnail", this.thumbnail, "image/jpeg"), url, kind: "image", content_type: "image/jpeg", bytes: this.thumbnail.length, cached: false });
+    }
+    if (u.pathname === "/applemusic/fetch" || u.pathname.startsWith("/applemusic/fetch/")) {
+      const { status = 200, ...step } = (this.songSteps.length > 1 ? this.songSteps.shift() : this.songSteps[0])!;
+      if (step.state === "done") this.keep("whole-song", WHOLE_SONG, "audio/mp4");
+      return Response.json(status === 200 ? { key: hex("applemusic|2"), waiting_for: null, ...step } : step, { status });
     }
     if (req.method === "POST" && u.pathname === "/media/subs") {
       const found = this.video(url);

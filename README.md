@@ -141,9 +141,12 @@ file in the computer's `~/inbox/`, is the owner's alone. `video_song` recognises
 plays (Shazam, through porchkit's `/media/song`): from a video's link, or from a file sent in the chat (a voice
 message, audio, a video; up to 20 MB, and only the owner's files, and in a group that delegates its computer its
 operators', are kept to be sent), for anyone; from a file on the computer (up to 50 MB) for the owner alone. `read_link` shows a short
-video's song by itself. Each song line ends with its Shazam track key, and `song_preview` sends that song's
-30-second Apple preview into the chat as Telegram audio, with its title and artist (porchkit's
-`/media/song/preview`; anyone may ask; a song Apple has no preview of is said so). Every link in a message that starts a turn (from
+video's song by itself. Each song line ends with its Shazam track key, and `song_send` sends that song
+into the chat as Telegram audio, with its title, artist and cover: the whole song, which porchkit fetches from Apple Music
+with its owner's account (`/applemusic/fetch`), or Apple's own preview at once, with the reason, when the whole song can't be
+had soon (`SHUVI_MEDIA_SONG_QUEUE_SEC`, default 60, is the longest it may queue; `SHUVI_MEDIA_SONG_WAIT_SEC`, default 120, the
+longest in all). An Apple Music link to a song works too, and `song_search` finds one by name in Apple's public catalogue.
+Anyone may ask for either, so everyone in a chat with `media` shares that account's allowance. Every link in a message that starts a turn (from
 anyone; and in the message it replies to), up to 3, is read as soon as it arrives (a prewarm), and the
 console's turn view says whether the turn then used it. The token is never logged and is redacted from turn transcripts.
 

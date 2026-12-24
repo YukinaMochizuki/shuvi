@@ -140,7 +140,7 @@ export interface BotReactionPayload {
 
 /**
  * A file, photo or audio the assistant sends, queued by `queueBotFile` (store/outbox.ts): the computer's `send_file` /
- * `send_photo`, the browser's `browser_send`, media's `song_preview`. The bytes wait in the data dir
+ * `send_photo`, the browser's `browser_send`, media's `song_send`. The bytes wait in the data dir
  * at `file` (`<data dir>/outbox/…`, absolute) until the sender has delivered them, and are deleted then.
  */
 export interface BotFilePayload {
@@ -154,7 +154,9 @@ export interface BotFilePayload {
   title?: string;
   performer?: string;
   duration?: number;
-  /** Where it came from, for the record (a path on the computer, `browser: <what>`, `song_preview: track <key>`). */
+  /** `audio` only: its small cover, a file beside `file`, deleted with it. */
+  thumbnail?: string;
+  /** Where it came from, for the record (a path on the computer, `browser: <what>`, `song_send: whole song, track <key>`). */
   source: string;
   bytes: number;
 }

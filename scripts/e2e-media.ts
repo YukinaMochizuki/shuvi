@@ -18,9 +18,12 @@
  *      then he sends a voice clip with "what song is this?": video_song with the message's #number, the server's
  *      `song-attachments` loop fetches the file from (fake) Telegram, the tool sends it to `/media/song` as
  *      audio/ogg, and the model gets the song line; the request and the copy are gone after
- *   2c. a preview: the song line carries the track key; the owner asks to hear it, song_preview asks porchkit's
- *      `/media/song/preview`, fetches the m4a from `/files/<key>`, and queues one audio message, which the sender
- *      sends through (fake) Telegram's sendAudio with the song's title, performer and duration; the outbox is empty after
+ *   2c. a song sent: the song line carries the track key; the owner asks to hear it, song_send asks porchkit for its
+ *      preview and the whole song (`/applemusic/fetch`), which is slow: the first call says it is coming, she says so,
+ *      and the second sends the whole song as one audio message through (fake) Telegram's sendAudio, with its title,
+ *      performer, length and cover. Then one that is ready at once, sent by the first call; and the preview instead, with
+ *      the reason, when the account is signed out, Apple is out of reach, the fetch fails midway, and when it takes too
+ *      long (SHUVI_MEDIA_SONG_WAIT_SEC); nothing follows a preview, and the outbox is empty after
  *
  *   bun scripts/e2e-media.ts
  */
@@ -29,7 +32,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb } from "../src/store/db.ts";
 import { FakeHangar } from "../test/fake-hangar.ts";
-import { FakePorchkit, PREVIEW_M4A, PREVIEW_SECONDS, SONG } from "../test/fake-porchkit.ts";
+import { FakePorchkit, PREVIEW_M4A, PREVIEW_SECONDS, SONG, TINY_JPEG, WHOLE_SONG, wholeSongDone } from "../test/fake-porchkit.ts";
 import { dmUpdate, FakeTelegram, OWNER } from "../test/helpers.ts";
 
 const t0 = Date.now();
@@ -77,12 +80,22 @@ const seen: string[] = [];
 const bodies: string[] = [];
 let toolsOffered: string[] = [];
 let readsWhenFirstTool = -1;
+let wholeSent = 0;
+let coming = 0;
 
 /** [what the newest user message contains, what the model does]: the first match wins (matched as JSON). */
 const seqOf = (text: string) => (db.$client.query("select max(seq) as s from chat_events where payload like ?").get(`%${text}%`) as { s: number }).s;
 const SCRIPT: Array<[RegExp, (text: string) => Response]> = [
-  [/Sent the 30-second preview of/, () => say("Here is a bit of it.")],
-  [/play me a bit of that song/, () => use("song_preview", { track_key: SONG.track_key })],
+  [/is being fetched and is not here yet/, () => stream([
+    ...(coming++ ? [] : [{ type: "text" as const, text: "It's on its way." }]),
+    { type: "tool_use", name: "mcp__shuvi__song_send", input: { track_key: SONG.track_key } },
+  ])],
+  [/Sent the whole song, /, () => say(++wholeSent === 1 ? "Here is all of it." : "Here it is, at once.")],
+  [/signed in again.*Sent the preview of/, () => say("Only the preview: the account is signed out.")],
+  [/can't be reached right now.*Sent the preview of/, () => say("Only the preview: Apple is out of reach.")],
+  [/the fetch failed.*Sent the preview of/, () => say("Only the preview: the fetch failed.")],
+  [/it was taking too long.*Sent the preview of/, () => say("Only the preview: it took too long.")],
+  [/play me that song/, () => use("song_send", { track_key: SONG.track_key })],
   [/Song \(Shazam\): 夕暮れの練習曲 — サンプル楽団 \(English: Yugure no Renshukyoku/, (t) => say(t.includes("heard at 00:04") ? "Your clip is Yugure no Renshukyoku." : "That video plays Yugure no Renshukyoku.")],
   [/which song plays in/, () => use("video_song", { url: LINK })],
   [/\[voice, 9s\] what song is this\?/, () => use("video_song", { message: seqOf("what song is this?"), at: 4 })],
@@ -132,6 +145,8 @@ const env = {
   SHUVI_WEB: "off",
   // Every message with a link is auto-read otherwise: this script looks at a video with the prewarm left unused.
   SHUVI_AUTOREAD: "off",
+  // Long enough for the slow song below (12 s), short enough to see the wait run out.
+  SHUVI_MEDIA_SONG_WAIT_SEC: "20",
   ...hangar.env(),
   ...porch.env(),
   SHUVI_SECRETS_FILE: join(dataDir, "no-secrets.yaml"),
@@ -234,25 +249,58 @@ const songDir = join(dataDir, "song-uploads");
 check(readdirSync(songDir).length === 0, "the server's copy is gone");
 await until("the turn to close", turnsIdle);
 
-// ---- 2c. the song's preview, as Telegram audio ---------------------------------------------------------------
-check(seen.some((s) => s.includes(`track ${SONG.track_key} (song_preview plays it)`)), "the song line the model got carries the track key");
-tg.updates.push(dmUpdate(5, "play me a bit of that song"));
-await replied("Here is a bit of it.", "song_preview sent the preview and the turn answered");
-check(toolsOffered.includes("mcp__shuvi__song_preview"), "song_preview is offered");
-const previews = porch.of("/media/song/preview");
-check(previews.length === 1 && previews[0]!.body.track_key === SONG.track_key && previews[0]!.authed, `it asked /media/song/preview with the track key, with the token (${JSON.stringify(previews.map((c) => c.body))})`);
+// ---- 2c. the whole song as Telegram audio; then its preview, when the whole song can't be had ----------------------
+check(seen.some((s) => s.includes(`track ${SONG.track_key} (song_send plays it)`)), "the song line the model got carries the track key");
+// Slow enough (a status read a second) that the first call, which waits 8 seconds, comes back without it.
+porch.songSteps = [{ state: "queued" }, ...Array.from({ length: 11 }, () => ({ state: "downloading" })), wholeSongDone()];
+tg.updates.push(dmUpdate(5, "play me that song"));
+await replied("It's on its way.", "the first call said it is coming, and so did she, while it was fetched");
+check(tg.sent("sendAudio").length === 0, "nothing was sent before the song was there");
+await replied("Here is all of it.", "the second call waited for the song and the turn answered");
+check(toolsOffered.includes("mcp__shuvi__song_send") && toolsOffered.includes("mcp__shuvi__song_search"), "song_send and song_search are offered");
+const asks = porch.calls.filter((c) => c.path === "/applemusic/fetch");
+check(asks.length === 1 && asks[0]!.authed && asks[0]!.body.id === "2" && asks[0]!.body.quality === "aac" && asks[0]!.body.wait === 60, `the song was asked for once, as AAC, with a limit on its queueing (${JSON.stringify(asks.map((c) => c.body))})`);
 await until("the audio to reach Telegram", () => tg.sent("sendAudio").length >= 1);
 await Bun.sleep(800); // room for a duplicate to show up
+const partOf = (call: Record<string, unknown>, field: string) => call[String(call[field]).replace("attach://", "")] as { file: string; bytes: Uint8Array } | undefined;
 const audio = tg.sent("sendAudio");
 check(audio.length === 1, `exactly one audio message reached Telegram (${audio.length})`);
-check(audio[0]!.title === SONG.title && audio[0]!.performer === SONG.artist && audio[0]!.duration === String(PREVIEW_SECONDS), `it carries the song's title, performer and duration (${audio[0]!.title} / ${audio[0]!.performer} / ${audio[0]!.duration}s)`);
-const audioPart = audio[0]![String(audio[0]!.audio).replace("attach://", "")] as { file: string; bytes: Uint8Array } | undefined;
-check(audioPart?.file === `${SONG.artist} - ${SONG.title}.m4a` && Buffer.from(audioPart.bytes).equals(Buffer.from(PREVIEW_M4A)), `it is the preview, byte for byte, named "<artist> - <title>.m4a" (${audioPart?.file})`);
+check(audio[0]!.title === SONG.title && audio[0]!.performer === SONG.artist && audio[0]!.duration === "241", `it carries the song's title, performer and length (${audio[0]!.title} / ${audio[0]!.performer} / ${audio[0]!.duration}s)`);
+const whole = partOf(audio[0]!, "audio");
+check(whole?.file === `${SONG.artist} - ${SONG.title}.m4a` && Buffer.from(whole.bytes).equals(Buffer.from(WHOLE_SONG)), `it is the whole song, byte for byte, named "<artist> - <title>.m4a" (${whole?.file})`);
+check(Buffer.from(partOf(audio[0]!, "thumbnail")?.bytes ?? []).equals(TINY_JPEG), "it carries the song's cover");
+await until("the turn to close", turnsIdle);
+
+porch.songSteps = [wholeSongDone()];
+tg.updates.push(dmUpdate(6, "play me that song once more"));
+await replied("Here it is, at once.", "a song porchkit still has went out by the first call");
+await until("the audio to reach Telegram", () => tg.sent("sendAudio").length >= 2);
+await until("the turn to close", turnsIdle);
+
+/** The song asked for again when it can't be had: its preview alone, and what she said of it. */
+let update = 7;
+async function preview(what: string, said: string) {
+  const before = tg.sent("sendAudio").length;
+  tg.updates.push(dmUpdate(update++, "play me that song again"));
+  await replied(said, `${what}: the preview went out in its place, with the reason`);
+  await until("the preview to reach Telegram", () => tg.sent("sendAudio").length > before);
+  await Bun.sleep(800);
+  const taste = tg.sent("sendAudio").slice(before);
+  check(taste.length === 1 && Buffer.from(partOf(taste[0]!, "audio")!.bytes).equals(Buffer.from(PREVIEW_M4A)) && taste[0]!.duration === String(PREVIEW_SECONDS), "one audio message, the preview's bytes and length");
+  await until("the turn to close", turnsIdle);
+}
+porch.failNext("/applemusic/fetch", 503, { error: "unavailable", detail: "the account must be signed in again", waiting_for: "sign_in" });
+await preview("signed out", "Only the preview: the account is signed out.");
+porch.songSteps = [{ state: "queued", waiting_for: "network" }];
+await preview("stuck", "Only the preview: Apple is out of reach.");
+porch.songSteps = [{ state: "downloading" }, { state: "failed", error: { error: "upstream_failed", detail: "made up" } }];
+await preview("failed midway", "Only the preview: the fetch failed.");
+porch.songSteps = [{ state: "downloading" }];
+await preview("too slow", "Only the preview: it took too long.");
 check(tg.sent("sendDocument").length === 0, "nothing went out as a document");
 const audioRow = db.$client.query("select status from chat_events where kind = 'bot_file'").all() as { status: string }[];
-check(audioRow.length === 1 && audioRow[0]!.status === "sent", `its row is sent (${JSON.stringify(audioRow)})`);
+check(audioRow.length === 6 && audioRow.every((r) => r.status === "sent"), `every row is sent (${JSON.stringify(audioRow)})`);
 check(readdirSync(join(dataDir, "outbox")).length === 0, "the outbox is empty after");
-await until("the turn to close", turnsIdle);
 
 // ---- 3. the token: nowhere on disk under the data dir (store, transcripts, media), nor in the server's log --
 const files = (dir: string): string[] => readdirSync(dir).flatMap((f) => (statSync(join(dir, f)).isDirectory() ? files(join(dir, f)) : [join(dir, f)]));
