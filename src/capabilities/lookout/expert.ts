@@ -6,6 +6,7 @@ import type { Db } from "../../store/db.ts";
 import { createJob, pollNow, runningJobs, type JobKind } from "../../store/jobs.ts";
 import type { HookRoute, TurnContext } from "../types.ts";
 import { describeLookout, LookoutError, type Lookout, type LookoutConfig } from "./client.ts";
+import { nodeLinks } from "./links.ts";
 
 /**
  * Talking with lookout's cataloguing expert on the owner's word (lookout's docs/api.md "Conversations"), modelled on
@@ -17,11 +18,12 @@ import { describeLookout, LookoutError, type Lookout, type LookoutConfig } from 
  *             returns at once, naming the session, and starts a `poll` job (kind `lookout-expert`, spec {session,
  *             message}) in the asking chat.
  *   THE JOB   polls GET /v1/sessions/<session>/messages/<message> until the message reads `answered` (the job ends
- *             done, with the expert's reply, the session's id and, when SHUVI_LOOKOUT_UI_URL is set, a link to the
- *             session's page) or `failed` (the job ends failed, with lookout's error). `queued` and `working` keep it
- *             running. A turn can take minutes: the interval is SHUVI_LOOKOUT_EXPERT_POLL_SEC (default 20), the
- *             deadline SHUVI_LOOKOUT_EXPERT_DEADLINE_MIN (default 60). A follow-up while a turn runs is allowed:
- *             lookout queues it for the next turn, and each message's job ends with its own reply.
+ *             done, with the expert's reply (its node links made absolute: links.ts `nodeLinks`), the session's id
+ *             and, when SHUVI_LOOKOUT_UI_URL is set, a link to the session's page) or `failed` (the job ends failed,
+ *             with lookout's error). `queued` and `working` keep it running. A turn can take minutes: the interval is
+ *             SHUVI_LOOKOUT_EXPERT_POLL_SEC (default 20), the deadline SHUVI_LOOKOUT_EXPERT_DEADLINE_MIN (default
+ *             60). A follow-up while a turn runs is allowed: lookout queues it for the next turn, and each message's
+ *             job ends with its own reply.
  *   THE WAKE  the expert, when a turn ends on a session shuvi opened or wrote into, POSTs `/lookout/expert-wake`
  *             {session, message} here (a hook route, jobs/hooks.ts) with the inbound source `lookout`'s token
  *             (SHUVI_INBOUND_LOOKOUT_TOKEN, as the login notice). It carries no reply: it moves every running job of
@@ -129,7 +131,7 @@ export function expertJobKind(cfg: LookoutConfig, client: Lookout): JobKind {
       const m = await client.call<MessageAnswer>("GET", `/v1/sessions/${encodeURIComponent(session)}/messages/${encodeURIComponent(message)}`, undefined, true, signal);
       const link = sessionLink(cfg, session);
       const where = `lookout's expert, session ${session}${link ? ` (${link})` : ""}`;
-      if (m.state === "answered") return { state: "done", result: `The reply of ${where}:\n\n${(m.reply ?? "").trim() || "(an empty reply)"}` };
+      if (m.state === "answered") return { state: "done", result: `The reply of ${where}:\n\n${nodeLinks((m.reply ?? "").trim(), cfg.uiUrl) || "(an empty reply)"}` };
       if (m.state === "failed") return { state: "failed", result: `${where}: the expert's turn failed: ${m.error ?? "no reason given"}` };
       return { state: "running", note: m.state };
     },
