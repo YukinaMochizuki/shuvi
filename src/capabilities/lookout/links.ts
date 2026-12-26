@@ -14,6 +14,13 @@ const MAX_LINK = 1500;
 
 export const nodePage = (uiUrl: string): string => `${uiUrl}/nodes/<id>`;
 
+/**
+ * The expert's reply with its node links (`[name](/nodes/<id>)`, relative to lookout's web UI, where it writes them) for
+ * a chat, where they lead nowhere: to the UI's address, or their names alone when it is not configured.
+ */
+export const nodeLinks = (reply: string, uiUrl: string | null | undefined): string =>
+  reply.replace(/\[((?:[^[\]\n]|\[[^[\]\n]*\])*)\]\((\/nodes\/[\w-]+)\)/g, (_, name: string, path: string) => (uiUrl ? `[${name}](${uiUrl}${path})` : name));
+
 /** The parameters of an order: a sort by a field as find's own `key` object; null for one the page does not know. */
 function sortParams(order: { sort?: string; key?: KeySort }): Record<string, string> | null {
   if (order.key) return { sort: "key", key: JSON.stringify(order.key) };

@@ -1457,12 +1457,12 @@ describe("lookout_expert", () => {
     expect(done[0]!.result).toBe("The reply of lookout's expert, session s1 (https://lookout.example.ts.net/expert/sessions/s1):\n\nQuinn is a former colleague of the owner.");
     expect(getJob(db, second.id)!.state).toBe("running");
 
-    l.settle("m2", { reply: "In the Rack Talk channel." });
+    l.settle("m2", { reply: "In the [[TW] Rack Talk](/nodes/0194-ab) channel." });
     t += 30_000;
     await jobWatchPass({ db, kinds, now: () => t });
     done = jobDones(db);
     expect(done).toHaveLength(2);
-    expect(done[1]!.result).toEndWith("In the Rack Talk channel.");
+    expect(done[1]!.result).toEndWith("In the [[TW] Rack Talk](https://lookout.example.ts.net/nodes/0194-ab) channel.");
   });
 
   test("a failed message ends the job failed with lookout's error; an unknown session is refused at once, with no job", async () => {
