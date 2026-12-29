@@ -22,7 +22,7 @@ import { allChats, getEvent, type Chat, type ChatEvent } from "../src/store/even
 import { stepsOf } from "../src/store/transcripts.ts";
 import { claimTurn, getTurn } from "../src/store/turns.ts";
 import { FakePorchkit, LONG_PAGE, SHORT_PAGE, X_POST } from "./fake-porchkit.ts";
-import { dmUpdate, groupUpdate, memDb, OWNER, ownerChatId, ScriptedAdapter, type Step } from "./helpers.ts";
+import { arrivedText, dmUpdate, groupUpdate, memDb, OWNER, ownerChatId, ScriptedAdapter, type Step } from "./helpers.ts";
 
 /**
  * Auto-read (src/capabilities/media/autoread.ts): a message with a link, whatever its length, opens with its first
@@ -594,8 +594,8 @@ describe("labels hold no caller text (B1)", () => {
   });
 });
 
-describe("appends are not held (S2)", () => {
-  test("a short link message arriving while a turn runs is appended at the next tool call, as before, with its Preparing line", async () => {
+describe("what arrives mid-turn is not held (S2)", () => {
+  test("a short link message arriving while a turn runs is handed over after the next tool call with its Preparing line", async () => {
     const p = porch();
     p.readDelayMs = 400;
     const env = ENV(p);
@@ -607,18 +607,17 @@ describe("appends are not held (S2)", () => {
     const arrives = () => {
       inbound(db, env, DM, dmUpdate(upd++, X_POST));
       seq = lastSeq(db);
-      // While its prewarm is in flight: appending, not held; opening a turn, held.
+      // While its prewarm is in flight: mid-turn, not held; opening a turn, held.
       const e = getEvent(db, seq)!;
-      holds.push(capabilityHolds(caps, e, Date.parse(e.at) + 50, { db, appending: true }), capabilityHolds(caps, e, Date.parse(e.at) + 50, { db }));
+      holds.push(capabilityHolds(caps, e, Date.parse(e.at) + 50, { db, midTurn: true }), capabilityHolds(caps, e, Date.parse(e.at) + 50, { db }));
     };
     const { a, turnId } = await turnIn(db, dm(db), caps, [{ run: arrives }, { tool: "read_link", args: { url: LONG_PAGE } }, { tool: "pass" }], DM);
     expect(holds).toEqual([false, true]);
-    const appended = JSON.stringify(a.toolResults[0]!.result.content);
-    expect(appended).toContain("New messages arrived while you were working");
-    expect(appended).toContain(`[#${seq} `);
+    const arrived = arrivedText(a, 0);
+    expect(arrived).toStartWith(`[#${seq} `);
     // As before auto-read: its line, Prepared or Preparing (the prewarm may end during the tool call); nothing read ahead.
-    expect(appended).toMatch(new RegExp(`\\((Prepared|Preparing): #${seq}'s link — read_link (returns at once|joins it)\\.\\)`));
-    expect(appended).not.toContain("⚙");
+    expect(arrived).toMatch(new RegExp(`\\((Prepared|Preparing): #${seq}'s link — read_link (returns at once|joins it)\\.\\)`));
+    expect(arrived).not.toContain("⚙");
     expect(readSteps(db, turnId).map((s) => s.madeBy ?? null)).toEqual([null]);
     expect(getTurn(db, turnId)!.toSeq).toBe(seq);
     await prewarmed(db, seq);

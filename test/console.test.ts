@@ -217,6 +217,12 @@ describe("pages, against fixture data", () => {
     expect(html).toMatch(/1h 00m later|1d 1h later/);
     expect(html).toContain('<b>Compacted</b><span class="tag">auto</span><span class="num">167k tokens before → 13k after</span>');
     expect(html).toContain("From here on she sees only a summary of what came before.");
+    // One the driver made no summary in says that instead.
+    x.db.$client.query("update turn_steps set text = 'pruned' where kind = 'compaction'").run();
+    const pruned = await page(`/conversations/${conv.id}`, x);
+    x.db.$client.query("update turn_steps set text = null where kind = 'compaction'").run();
+    expect(pruned).toContain("No summary was made: from here on the older steps are cut short or gone.");
+    expect(pruned).not.toContain("only a summary");
     // The list says so too.
     const list = await page("/turns", x);
     expect(list).toContain('<span class="cl">after /new</span>');
@@ -349,7 +355,8 @@ describe("pages, against fixture data", () => {
     expect(await page(`/turns/${x.turns.passed}?tab=prompt`)).toContain(`unchanged since <a href="/turns/${x.turns.failed}?tab=prompt">turn ${x.turns.failed}</a>`);
     const raw = await page(`/turns/${x.turns.done}?tab=raw`);
     expect(raw).toContain("the opening prompt (a fresh conversation)");
-    expect(raw).toContain("(New messages arrived while you were working:)");
+    expect(raw).toContain("arrived mid-turn, given after say");
+    expect(raw).toContain("oh, and the trip is next Friday");
   });
 
   test("one turn: a failure says why; a refusal is marked with its reason", async () => {

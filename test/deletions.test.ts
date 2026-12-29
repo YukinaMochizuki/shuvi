@@ -136,6 +136,17 @@ describe("deleting messages (store/deletions.ts)", () => {
     expect(input).toContain("(A new conversation. The last 0 messages of this chat, for context:)");
   });
 
+  test("a mid-turn message of its own is scrubbed whole, heading included, and undo restores it", () => {
+    const { db, d, turn2 } = setup();
+    addStep(db, turn2, 9, { kind: "append", text: `(Arrived in this group while you were working:)\n${renderMessage(getEvent(db, d)!, TZ)}`, fromSeq: d - 1, toSeq: d });
+    const before = dump(db);
+    const res = deleteMessages(db, [d], T0);
+    expect(db.$client.query("select text from turn_steps where turn_id = ? and n = 9").get(turn2)).toEqual({ text: "" });
+    if (!res.ok) throw new Error(res.refused);
+    expect(undoDeletion(db, res.id, T0 + 1)).toMatchObject({ ok: true });
+    expect(dump(db)).toEqual(before);
+  });
+
   test("the lines in read_chat and search_chats results go (a chat left with no hit, and a search left with none); other tools' results stay", () => {
     const { db, a, c, turn2 } = setup();
     deleteMessages(db, [a], T0);

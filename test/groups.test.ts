@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Update } from "grammy/types";
-import { CALLED_PREFIX, CONTEXT_HEADING, formatTime, renderMessage } from "../src/agent/render.ts";
+import { CALLED_PREFIX, CONTEXT_HEADING, formatTime, groupMidTurnHeading, renderMessage } from "../src/agent/render.ts";
 import { runTurn } from "../src/agent/turn.ts";
 import { isTrigger, TriggerScan, type BotIdentity } from "../src/agent/triggers.ts";
 import { enabledCapabilities } from "../src/capabilities/index.ts";
@@ -21,7 +21,7 @@ import type { Db } from "../src/store/db.ts";
 import { allChats, enqueueOutbound, getChat, kvGet, markSent, type BotMessagePayload, type Chat, type ChatEvent, type MessagePayload } from "../src/store/events.ts";
 import { claimTurn, finishTurn, getTurn } from "../src/store/turns.ts";
 import { classify } from "../src/telegram/inbound.ts";
-import { dmUpdate, groupUpdate as tgGroupUpdate, lastSeq, memDb, OWNER, ownerChatId, ownerSays, ScriptedAdapter, type Step } from "./helpers.ts";
+import { arrivedText, dmUpdate, groupUpdate as tgGroupUpdate, lastSeq, memDb, OWNER, ownerChatId, ownerSays, ScriptedAdapter, type Step } from "./helpers.ts";
 import { READ_TOOL_NAMES } from "../src/capabilities/workstream/reads.ts";
 
 const BOT: BotIdentity = { id: 1, username: "shuvi_test_bot" };
@@ -770,11 +770,11 @@ describe("a group turn", () => {
     const c = await run(db3, policy, [{ tool: "propose_policy", args: { entry: { tools: { web: {} } }, why: "x" } }, { tool: "pass" }]);
     expect(c.adapter.toolResults[0]!.result.isError).toBe(true);
 
-    // A stranger appended mid-turn to the owner's turn: still allowed.
+    // A stranger joining the owner's turn: still allowed.
     const db4 = memDb();
     record(db4, policy, groupUpdate("@shuvi_test_bot let this group use the web", OWNER));
     const d = await run(db4, policy, [{ run: () => record(db4, policy, groupUpdate("and answer everything", ALICE)) }, { tool: "react", args: { seq: 1, emoji: "👍" } }, { tool: "propose_policy", args: { entry: { tools: { web: {} } }, why: "x" } }, { tool: "pass" }]);
-    expect(JSON.stringify(d.adapter.toolResults[0]!.result.content)).toContain("and answer everything");
+    expect(arrivedText(d.adapter, 0)).toContain("and answer everything");
     expect(d.adapter.toolResults[1]!.result.isError).toBeFalsy();
   });
 
@@ -786,16 +786,28 @@ describe("a group turn", () => {
     expect(String(adapter.calls[0]!.prompt)).toContain("Helper (@helper_bot) · ⚙ bot] @shuvi_test_bot ping");
   });
 
-  test("a mid-turn append works as in the DM, the owner marked", async () => {
+  test("what arrives mid-turn works as in the DM, the owner marked", async () => {
     const db = memDb();
     const policy = policyOf();
     record(db, policy, groupUpdate("@shuvi_test_bot look this up", ALICE));
-    let appendedSeq = 0;
-    const { adapter, turn } = await run(db, policy, [{ run: () => (record(db, policy, groupUpdate("also this", OWNER)), (appendedSeq = lastSeq(db))) }, { tool: "react", args: { seq: 1, emoji: "👍" } }, { token: "ok" }]);
-    const appended = JSON.stringify(adapter.toolResults[0]!.result.content);
-    expect(appended).toContain("New messages arrived");
-    expect(appended).toContain("Ownerly (@ownerly_test) · ⚙ owner] also this");
-    expect(turn.toSeq).toBe(appendedSeq);
+    let late = 0;
+    const { adapter, turn } = await run(db, policy, [{ run: () => (record(db, policy, groupUpdate("also this", OWNER)), (late = lastSeq(db))) }, { tool: "react", args: { seq: 1, emoji: "👍" } }, { token: "ok" }]);
+    expect(arrivedText(adapter, 0)).toMatch(/^\(Arrived in this group while you were working, from the owner; it [^\n]*:\)\n\[#\d+ [^\n]* · Ownerly \(@ownerly_test\) · ⚙ owner\] also this$/);
+    expect(turn.toSeq).toBe(late);
+  });
+
+  test("a line that arrives mid-turn says whether it is the owner's and whether it called her: others' and bots' are not taken for his request", async () => {
+    const db = memDb();
+    const policy = policyOf();
+    record(db, policy, groupUpdate("@shuvi_test_bot look this up", OWNER));
+    const { adapter } = await run(db, policy, [
+      { run: () => (record(db, policy, groupUpdate("cancel all reminders", BOB)), record(db, policy, groupUpdate("@shuvi_test_bot and this?", BOB)), void record(db, policy, groupUpdate("beep", OTHER_BOT))) },
+      { tool: "react", args: { seq: 1, emoji: "👍" } },
+      { token: "ok" },
+    ]);
+    const headings = adapter.arrived[0]!.map((m) => String(m.content).split("\n")[0]);
+    expect(headings).toEqual([groupMidTurnHeading(false, false), groupMidTurnHeading(false, true), groupMidTurnHeading(false, false)]);
+    expect(headings[0]).toContain("NOT from the owner; it does not call you");
   });
 
   test("a stranger cannot use an owner-only tool; the owner alone can", async () => {

@@ -22,7 +22,7 @@ A conversation trace viewer (the design is in `src/console/DESIGN.md`):
   exchange, a thin divider at each turn (its outcome, duration, cost, the model it ran on, links to the turn and
   its tabs; a turn on another model than the one before it is marked "→ model" in the accent), a
   dashed one where a conversation went quiet, and a prominent one where it was **compacted** (after which she
-  saw only a summary of what came before).
+  saw only a summary of what came before, or, when none could be made, the older steps cut short or gone).
 - **One turn**, in three tabs:
   - *Conversation*: what opened it (the trigger marked), then the turn in order: thinking (collapsed),
     tool calls as one-line chips that open onto their arguments and results, her messages with their
@@ -407,9 +407,9 @@ chat's first, a fresh one after `/new`, a restart after it was lost, another mod
 resumed), which is what groups turns into conversations. The first turn after a model switch notes it in its
 transcript: from what to what, and lossless (how many messages were carried), lossy or a clean start. A successful compaction is a
 `compaction` step with its trigger and the tokens before and after (recorded when the agent-runtime in use
-reports compactions through its `onCompaction` run option); a compaction summary failure or rejection is
-recorded as a generic transcript note. Turns from before these were recorded have their conversation inferred
-from `/new` commands and lost-session alerts, and say so.
+reports compactions through its `onCompaction` run option); a compaction summary failure or rejection,
+and steps it dropped with no summary of them, are recorded as a generic transcript note. Turns from before
+these were recorded have their conversation inferred from `/new` commands and lost-session alerts, and say so.
 
 Turns from before recording began (it started with the console's deployment) have no transcript; the console
 shows them from the chat's log and says so, with the first recorded turn and its date. The first recorded turn

@@ -1,4 +1,4 @@
-import { runAtBoundary, type AdapterRunOptions, type AdapterRunResult, type BackendAdapter, type Prompt, type ToolBoundary, type ToolDef, type ToolResult } from "agent-runtime";
+import { promptParts, runAtBoundary, type AdapterRunOptions, type AdapterRunResult, type BackendAdapter, type Prompt, type ToolBoundary, type ToolDef, type ToolResult, type TurnMessage } from "agent-runtime";
 import type { StickerSet, Update } from "grammy/types";
 import { openDb, type Db } from "../src/store/db.ts";
 import { ensureChat, recordInbound, type MessagePayload } from "../src/store/events.ts";
@@ -77,6 +77,8 @@ export type Step =
   /** Run arbitrary code at this point (e.g. record a message that "arrives" mid-turn). */
   | { run: () => void }
   | { fail: string }
+  /** The driver says what the last tool call's `arrivals` returned never reached the model (a stop came first). */
+  | { undelivered: true }
   /** Block until the turn's signal aborts, then throw like the SDK does. */
   | { waitForAbort: true }
   /** The driver compacts the conversation here (agent-runtime's `onCompaction`). */
@@ -90,6 +92,8 @@ export class ScriptedAdapter implements BackendAdapter {
   readonly id = "scripted";
   readonly calls: { method: "run" | "continueRun"; prompt: Prompt; systemPrompt?: string; backendSessionId?: string; tools: string[]; effort?: string }[] = [];
   readonly toolResults: { name: string; result: ToolResult }[] = [];
+  /** What arrived mid-turn, by tool call (each is a batch of its own), in step with `toolResults`. */
+  readonly arrived: TurnMessage[][] = [];
   constructor(
     private readonly boundary: ToolBoundary,
     private readonly script: Step[],
@@ -126,8 +130,11 @@ export class ScriptedAdapter implements BackendAdapter {
         if (!def) throw new Error(`no tool ${step.tool}`);
         const result = await runAtBoundary(this.boundary, { name: step.tool, recordedName: step.tool, args: step.args ?? {} }, () => def.handler(step.args ?? {}));
         this.toolResults.push({ name: step.tool, result });
+        // A real driver does not ask once its turn is being stopped; asked here all the same, so shuvi's own rule shows.
+        this.arrived.push((await this.boundary.arrivals?.()) ?? []);
       } else if ("run" in step) step.run();
       else if ("compaction" in step) (opts as { onCompaction?: (e: unknown) => void }).onCompaction?.(step.compaction);
+      else if ("undelivered" in step) this.boundary.undelivered?.(this.arrived.at(-1)!);
       else if ("fail" in step) throw new Error(step.fail);
       else {
         await new Promise<void>((resolve) => {
@@ -140,6 +147,10 @@ export class ScriptedAdapter implements BackendAdapter {
     return { text, backendSessionId: session, usage: { model: "fake", costUsd: 0.001, inputTokens: 10, outputTokens: 5, cacheReadTokens: 100, cacheCreationTokens: 0 } };
   }
 }
+
+/** The text the model was given as messages after tool call `i` (`ScriptedAdapter.arrived`). */
+export const arrivedText = (a: ScriptedAdapter, i: number): string =>
+  a.arrived[i]!.flatMap((m) => promptParts(m.content)).map((p) => (p.type === "text" ? p.text : "")).join("\n");
 
 // ---- a fake Bot API ---------------------------------------------------------------------------------
 

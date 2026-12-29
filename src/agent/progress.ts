@@ -102,9 +102,9 @@ export class ProgressNudge {
 }
 
 /**
- * `inner` with the reminder added after whatever its `append` adds (messages that arrived meanwhile come first, then
- * the reminder), and a note in the transcript (`note`) for each. Only `append` is wrapped: a refused call, or the
- * framework's own (a boundary without `append`), is never counted.
+ * `inner` with the reminder added after whatever its `append` adds, and a note in the transcript (`note`) for each.
+ * Only `append` is wrapped, which runs after a call of the model's that was not refused: the framework's own calls
+ * use a boundary this never wraps.
  */
 export function progressBoundary(inner: ToolBoundary, nudge: ProgressNudge, note: (text: string) => void): ToolBoundary {
   return {

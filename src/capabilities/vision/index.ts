@@ -6,7 +6,7 @@ import { downloadPass } from "./download.ts";
 
 /**
  * Vision: the assistant sees the photos and stickers it is sent (docs/design.md §11), as images beside
- * their line, both in a turn's input and in what is appended mid-turn. The line keeps its placeholder
+ * their line, both in a turn's input and in what arrives mid-turn. The line keeps its placeholder
  * ("[sticker: 😳, Pack]"), so the emoji and the pack are known too.
  *
  *   SHUVI_VISION          "off" disables it: photos and stickers stay placeholders, nothing is downloaded
@@ -17,7 +17,7 @@ import { downloadPass } from "./download.ts";
  *   - a server loop downloading each message's picture (download.ts), with the server's read-only file
  *     downloader: a runner child never has the bot token;
  *   - perception gating (`holds`): a message whose picture is still downloading opens no turn and is not
- *     appended yet, for at most SHUVI_VISION_WAIT_MS after it arrived;
+ *     handed to a running one yet, for at most SHUVI_VISION_WAIT_MS after it arrived;
  *   - `perceive`: the downloaded picture, read from the data dir, as an image part after the line.
  *
  * Which file is fetched for a message (photo size, sticker, thumbnail) is decided when the message is

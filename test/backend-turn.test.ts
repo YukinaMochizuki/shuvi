@@ -8,6 +8,7 @@ import { appendToClaudeSession } from "agent-runtime/convert";
 import { loadDriver, makeDriver } from "../src/agent/backend.ts";
 import { enterChatModel, switchModel } from "../src/agent/switch.ts";
 import { runTurn } from "../src/agent/turn.ts";
+import { defineCapability, type EnabledCapability } from "../src/capabilities/types.ts";
 import { conversationLabel } from "../src/console/pages.ts";
 import { conversationOf } from "../src/console/sessions.ts";
 import { conversationStore } from "../src/store/conversations.ts";
@@ -34,6 +35,11 @@ function tmp(prefix: string): string {
   dirs.push(dir);
   return dir;
 }
+
+const callTool = (name: string) => new Response([
+  { choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name, arguments: "{}" } }] }, finish_reason: null }] },
+  { choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }], usage: { prompt_tokens: 12, completion_tokens: 3, total_tokens: 15 } },
+].map((chunk) => `data: ${JSON.stringify({ id: "test", object: "chat.completion.chunk", created: 1, model: "test-model", ...chunk })}\n\n`).join("") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
 
 const reply = () => new Response([
   { choices: [{ index: 0, delta: { role: "assistant", content: "continued" }, finish_reason: null }] },
@@ -63,12 +69,12 @@ function seed(contextWindow?: number) {
 }
 
 /** One turn as the runner child runs it: the chat's model from the catalog, its driver built from it. */
-async function realTurn(db: ReturnType<typeof memDb>) {
+async function realTurn(db: ReturnType<typeof memDb>, capabilities: EnabledCapability[] = []) {
   const chatId = ownerChatId(db);
   const turn = claimTurn(db, chatId)!;
   const model = enterChatModel(db, getChat(db, chatId)!);
   const outcome = await runTurn({
-    db, turnId: turn.id, home: join(tmp("shuvi-home-"), "home"), timeZone: "UTC", model: model.model.model, capabilities: [],
+    db, turnId: turn.id, home: join(tmp("shuvi-home-"), "home"), timeZone: "UTC", model: model.model.model, capabilities,
     makeAdapter: (boundary, note) => makeDriver({ db, chatId, model, boundary, note, secrets: fileSource("/nonexistent") }),
   });
   return { outcome, turn: getTurn(db, turn.id)!, steps: stepsOf(db, turn.id) };
@@ -254,18 +260,65 @@ describe("runTurn: real OpenAI-compatible driver failures", () => {
   }, 20_000);
 });
 
+describe("runTurn: messages that arrive while a tool runs, on the real OpenAI-compatible driver", () => {
+  test("they reach the model whole, outside the tool's result, however long that result is", async () => {
+    const { db, chatId } = seed(128_000);
+    const said = ["FIRST", "SECOND", "THIRD"].map((name) => `${name}-START ${"話".repeat(3_500)} ${name}-END`);
+    // The driver cuts a result this long to its first and last part.
+    const lookUp = defineCapability<object>({
+      id: "look_up",
+      label: "look_up",
+      gives: "a tool with a very long result, for this test.",
+      enable: () => ({}),
+      tools: () => [{
+        serverName: "shuvi",
+        tools: [{ name: "look_up", description: "Look it up.", inputSchema: {}, handler: async () => {
+          for (const text of said) ownerSays(db, text);
+          return { content: [{ type: "text" as const, text: "字".repeat(60_000) }] };
+        } }],
+      }],
+    });
+    const bodies: { messages: { role: string; content: unknown }[]; tools: { function: { name: string } }[] }[] = [];
+    globalThis.fetch = (async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      bodies.push(body);
+      return bodies.length === 1 ? callTool(body.tools[0].function.name) : reply();
+    }) as typeof fetch;
+    try {
+      const result = await realTurn(db, [{ capability: lookUp as never, config: {} }]);
+      expect(result.outcome).toBe("done");
+      expect(bodies).toHaveLength(2);
+      const [tool, arrived] = bodies[1]!.messages.slice(-2);
+      expect(tool!.role).toBe("tool");
+      expect(JSON.stringify(tool!.content).length).toBeLessThan(60_000); // it was cut
+      expect(arrived!.role).toBe("user");
+      for (const text of said) {
+        expect(JSON.stringify(arrived!.content)).toContain(text);
+        expect(JSON.stringify(tool!.content)).not.toContain(text.slice(0, 8));
+      }
+      expect(getChat(db, chatId)!.cursorSeq).toBe(result.turn.toSeq);
+    } finally {
+      db.$client.close();
+    }
+  }, 20_000);
+});
+
+/** An answer the runtime takes as a summary: under its headings (agent-runtime `SUMMARY_SECTIONS`). */
+const SUMMARY = ["Goal", "Decisions and constraints", "Done", "Files and references", "Failed or ruled out", "Open", "Next step"].map((h) => `${h}: the old questions`).join("\n");
+
 describe("runTurn: constructor compaction reports", () => {
   const secret = "sensitive-provider-response";
-  const history = (): ModelMessage[] => Array.from({ length: 10 }, (_, i): ModelMessage[] => [
-    { role: "user", content: `old question ${i} ${"x".repeat(400)}` },
+  const history = (chars = 400): ModelMessage[] => Array.from({ length: 10 }, (_, i): ModelMessage[] => [
+    { role: "user", content: `old question ${i} ${"x".repeat(chars)}` },
     { role: "assistant", content: `old answer ${i}` },
   ]).flat();
 
-  for (const pruned of [false, true]) {
-    test(`summary failure is a safe note ${pruned ? "with a successful prune" : "even when history is unchanged"}`, async () => {
-      const { db, chatId, id } = seed(100);
-      const before = history();
-      if (pruned) before[0] = { role: "user", content: [{ type: "file", mediaType: "image/png", data: "aGVsbG8=" }] };
+  for (const how of ["unchanged", "pruned", "dropped"] as const) {
+    test(`summary failure is a safe note when the history is ${how}`, async () => {
+      // 40k tokens of history: over the 75% where compaction starts and still fitting, or far over the window.
+      const { db, chatId, id } = seed(how === "dropped" ? 20_000 : 52_000);
+      const before = history(16_000);
+      if (how === "pruned") before[0] = { role: "user", content: [{ type: "text", text: before[0]!.content as string }, { type: "file", mediaType: "image/png", data: "aGVsbG8=" }] };
       await conversationStore(db, chatId).append(id, before);
       let summaries = 0;
       globalThis.fetch = (async (_url, init) => {
@@ -277,12 +330,13 @@ describe("runTurn: constructor compaction reports", () => {
       try {
         const result = await realTurn(db);
         expect(result.outcome).toBe("done");
-        expect(summaries).toBe(1);
+        expect(summaries).toBe(2); // the messages, then a plain transcript of them
         const notes = result.steps.filter((step) => step.kind === "note");
-        expect(notes).toHaveLength(1);
+        expect(notes).toHaveLength(how === "dropped" ? 2 : 1);
         expect(notes[0]!.text).toContain("could not summarize");
+        if (how === "dropped") expect(notes[1]!.text).toMatch(/dropped \d+ of the oldest steps/);
         expect(JSON.stringify(result.steps)).not.toContain(secret);
-        expect(result.steps.filter((step) => step.kind === "compaction")).toHaveLength(pruned ? 1 : 0);
+        expect(result.steps.filter((step) => step.kind === "compaction")).toHaveLength(how === "unchanged" ? 0 : 1);
         expect(getChat(db, ownerChatId(db))!.backendSessionId).toBe(id);
       } finally {
         db.$client.close();
@@ -298,7 +352,7 @@ describe("runTurn: constructor compaction reports", () => {
     globalThis.fetch = (async (_url, init) => {
       const body = JSON.parse(String(init?.body)) as { stream?: boolean };
       if (body.stream) return reply();
-      return Response.json({ id: "summary", object: "chat.completion", created: 1, model: "test-model", choices: [{ index: 0, message: { role: "assistant", content: "short summary" }, finish_reason: "stop" }], usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 } });
+      return Response.json({ id: "summary", object: "chat.completion", created: 1, model: "test-model", choices: [{ index: 0, message: { role: "assistant", content: SUMMARY }, finish_reason: "stop" }], usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 } });
     }) as typeof fetch;
     try {
       const result = await realTurn(db);

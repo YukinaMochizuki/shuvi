@@ -160,9 +160,9 @@ describe("rendering into parts", () => {
     expect(parts[1]).toEqual({ type: "image", data: PNG.toString("base64"), mimeType: "image/png" });
     expect((parts[2] as { text: string }).text).toContain("what is it");
     expect(typeof renderTurnInput(events, "UTC")).toBe("string");
-    const mid = renderMidTurn(events.slice(1, 2), "UTC", (e) => capabilityPerception(caps, e)) as PromptPart[];
+    const mid = renderMidTurn(events[1]!, "UTC", (e) => capabilityPerception(caps, e)) as PromptPart[];
     expect(mid.map((p) => p.type)).toEqual(["text", "image"]);
-    expect((mid[0] as { text: string }).text).toStartWith("(New messages arrived while you were working:)\n");
+    expect((mid[0] as { text: string }).text).toStartWith(`[#${events[1]!.seq} `);
   });
 
   test("a picture that is not ready, or whose file is gone, is shown by its placeholder alone", () => {
@@ -239,15 +239,16 @@ describe("a turn that sees", () => {
     expect((prompt[0] as { text: string }).text).toContain("[photo] what is this");
   });
 
-  test("a photo that arrives mid-turn is appended with its image, after the tool's own result", async () => {
+  test("a photo that arrives mid-turn is handed over with its image, as a message of its own", async () => {
     const db = memDb();
     const dir = dataDir();
     ownerSays(db, "look at what I send next");
     const { adapter, turn } = await turnWith(db, dir, [{ run: () => void ownerPhoto(db, dir, "ready", "[photo] this one") }, { tool: "say", args: { text: "looking" } }, { token: "nice" }]);
     const content = adapter.toolResults[0]!.result.content;
-    expect(content.map((c) => c.type)).toEqual(["text", "text", "image"]);
-    expect(content[0]).toEqual({ type: "text", text: "Sent." });
-    expect((content[1] as { text: string }).text).toContain("[photo] this one");
+    expect(content).toEqual([{ type: "text", text: "Sent." }]);
+    const photo = adapter.arrived[0]![0]!.content as PromptPart[];
+    expect(photo.map((c) => c.type)).toEqual(["text", "image"]);
+    expect((photo[0] as { text: string }).text).toContain("[photo] this one");
     expect(turn.toSeq).toBe(triggersAfter(db, ownerChatId(db), 0).at(-1)!.seq);
   });
 
@@ -256,7 +257,7 @@ describe("a turn that sees", () => {
     const dir = dataDir();
     const first = ownerSays(db, "hi");
     const { adapter, turn } = await turnWith(db, dir, [{ run: () => (ownerPhoto(db, dir, "pending"), void ownerSays(db, "and this")) }, { tool: "say", args: { text: "one sec" } }, { token: "ok" }]);
-    expect(adapter.toolResults[0]!.result.content).toEqual([{ type: "text", text: "Sent." }]);
+    expect(adapter.arrived).toEqual([[]]);
     expect(turn.toSeq).toBe(first);
     expect(triggersAfter(db, ownerChatId(db), turn.toSeq)).toHaveLength(2);
   });

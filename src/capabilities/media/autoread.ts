@@ -12,7 +12,7 @@ import { PREWARM_FRESH_MS, PREWARM_STALE_MS, prewarmsOf, type Prewarm } from "./
  * model's first round trip (emitting the read_link call). It only changes what the model is given: the
  * framework never speaks (docs/design.md §1, invariant 5).
  *
- *   WHICH MESSAGES  a `message` event that OPENS a turn (not a group's context lines, not one appended to a
+ *   WHICH MESSAGES  a `message` event that OPENS a turn (not a group's context lines, not one that arrives in a
  *                   running turn) with at least one link (`prewarmLinks` over its text and what it quotes and
  *                   replies to, links.ts `linkTexts`), whatever its length: there is no rule on the rest of its text (`qualifies`). Its FIRST
  *                   `AUTOREAD_MAX_LINKS` (2) links are read ahead; a third shows as before (its "(Prepared: …)"
@@ -27,9 +27,9 @@ import { PREWARM_FRESH_MS, PREWARM_STALE_MS, prewarmsOf, type Prewarm } from "./
  *                   turn, so a message after it waits too), for at most `holdMs` after the message arrived (a
  *                   third link's prewarm is not waited for). Past that the turn opens anyway.
  *                   The authority check there is the waker's `HoldContext.mayCall`, over the events the turn would
- *                   answer (server/waker.ts `holdContext`). A message a RUNNING turn would take in at its next
- *                   tool call is not held (`HoldContext.appending`): `prepare` runs only before the driver, so
- *                   nothing could be read ahead for it; it is appended as before, with its Prepared / Preparing line.
+ *                   answer (server/waker.ts `holdContext`). A message a RUNNING turn would take in after its
+ *                   tool calls is not held (`HoldContext.midTurn`): `prepare` runs only before the driver, so
+ *                   nothing could be read ahead for it; it is shown as before, with its Prepared / Preparing line.
  *   THE READ        in the runner child, before the driver is called (`Capability.prepare`): for each link of a
  *                   qualifying message whose prewarm answered `ok`, read_link's own handler, called through the
  *                   turn's boundary (capabilities/types.ts `PrepareContext.call`, which reaches media's own tools
@@ -89,12 +89,12 @@ const inFlight = (r: Prewarm, now: number) => r.finishedAt === null && now - Dat
 
 /**
  * `holds`: a qualifying message with a prewarm of a link it will have read ahead still in flight, within `holdMs`
- * of its arrival, that would open a turn (not appended to a running one) whose sender may call read_link
+ * of its arrival, that would open a turn (not one arriving in a running turn) whose sender may call read_link
  * (`mayCall`, when the caller knows).
  */
 export function autoreadHolds(ctx: HoldContext, event: ChatEvent, now: number, cfg: AutoreadConfig): boolean {
   const { db } = ctx;
-  if (!db || ctx.appending || now - Date.parse(event.at) >= cfg.holdMs) return false;
+  if (!db || ctx.midTurn || now - Date.parse(event.at) >= cfg.holdMs) return false;
   const links = qualifies(event);
   if (!links) return false;
   if (ctx.mayCall && !ctx.mayCall("read_link", { url: links[0]!.url })) return false;

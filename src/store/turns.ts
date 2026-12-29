@@ -10,7 +10,7 @@ import { asksForTurn, chatEvents, chats, modelProviders, TRIGGER_KINDS, turns, w
  *   - a turn is claimed with `from_seq` = the chat's cursor and `to_seq` = the newest message at the
  *     claim: what it is there to answer, recorded before any process runs, so even a turn that dies
  *     before it reads anything knows what its input was. The child widens `to_seq` further as it shows
- *     the model mid-turn messages;
+ *     the model mid-turn messages, and narrows it again for those a stop kept from the model (`giveBack`);
  *   - the cursor moves only when the turn ENDS, in the same transaction that closes it. So an event is
  *     either inside a turn that finished, or still past the cursor and will be shown again:
  *       done     → the cursor moves to `to_seq`;
@@ -236,6 +236,10 @@ export function chatLabel(chat: { id: number; tgChatId: number; title: string | 
   return chat.title ? `"${chat.title}" (chat ${chat.id})` : `chat ${chat.id} (tg ${chat.tgChatId})`;
 }
 
+const eventText = (e: { kind: string; payload: unknown }): string => {
+  const p = e.payload as { text?: string; title?: string; note?: string };
+  return p.text ?? p.title ?? p.note ?? e.kind;
+};
 const excerpt = (s: string, n = 120) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 
 /** Mark a running turn as stopped by a draining server (see `DRAIN_STOP`); its close keeps the reason. */
@@ -261,10 +265,42 @@ export function retryDelayMs(db: Db, chatId: number, now: number): number {
   return Math.max(0, Date.parse(recent[0]!.endedAt) + RETRY_BASE_MS * 2 ** (n - 1) - now);
 }
 
-/** Widen what the turn has been shown. Never narrows. */
+/** Widen what the turn has been shown. Never narrows (`giveBack` does). */
 export function extendTurn(db: Db, id: number, toSeq: number): void {
   const t = getTurn(db, id);
   if (t && toSeq > t.toSeq) db.update(turns).set({ toSeq }).where(eq(turns.id, id)).run();
+}
+
+/**
+ * The turn was stopped before events past `toSeq`, which it had counted as shown (`extendTurn`), reached the model:
+ * they are the next turn's again. The driver may only say so just after the turn has closed (a warm runner's stop),
+ * when the cursor has moved past them: it moves back. Once a later turn has started past some of them it cannot,
+ * and the owner is alerted to each of those instead. Returns whether the next turn takes them all.
+ */
+export function giveBack(db: Db, id: number, toSeq: number): boolean {
+  return db.transaction((tx) => {
+    const t = tx.select().from(turns).where(eq(turns.id, id)).get();
+    if (!t || toSeq >= t.toSeq) return true;
+    if (t.status !== "running") {
+      // A stop placed before them (a drain, `/stop`) left the cursor there, so a later turn may well have them.
+      const later = tx.select({ fromSeq: turns.fromSeq }).from(turns).where(and(eq(turns.chatId, t.chatId), gt(turns.id, id))).orderBy(turns.id).limit(1).get();
+      if (later && later.fromSeq > toSeq) {
+        const chat = tx.select().from(chats).where(eq(chats.id, t.chatId)).get()!;
+        const missed = and(eq(chatEvents.chatId, t.chatId), gt(chatEvents.seq, toSeq), lte(chatEvents.seq, Math.min(t.toSeq, later.fromSeq)), inArray(chatEvents.kind, TRIGGER_KINDS));
+        for (const e of tx.select().from(chatEvents).where(missed).orderBy(chatEvents.seq).all()) {
+          raiseAlert(tx as unknown as Db, {
+            key: `unanswered:${e.seq}`,
+            turnId: id,
+            text: `Unanswered in ${chatLabel(chat)}: "${excerpt(eventText(e))}" (#${e.seq}). Turn ${id} was stopped before it reached her, and a later turn had already started.`,
+          });
+        }
+        return false;
+      }
+      if (!later) tx.update(chats).set({ cursorSeq: toSeq }).where(and(eq(chats.id, t.chatId), gt(chats.cursorSeq, toSeq))).run();
+    }
+    tx.update(turns).set({ toSeq }).where(eq(turns.id, id)).run();
+    return true;
+  }, IMMEDIATE);
 }
 
 /** How a turn's conversation stood when it began (schema.ts `turns.opening`). */
@@ -413,11 +449,10 @@ function finishTurnIn(tx: Tx, id: number, outcome: TurnClose): void {
       // One alert per message, keyed on its seq and never rate-limited: an unanswered message must not
       // go unseen because another one in the same chat was reported a minute earlier.
       for (const e of lost) {
-        const p = e.payload as { text?: string; title?: string; note?: string };
         raiseAlert(tdb, {
           key: `unanswered:${e.seq}`,
           turnId: t.id,
-          text: `Unanswered in ${chatLabel(chat)}: "${excerpt(p.text ?? p.title ?? p.note ?? e.kind)}" (#${e.seq}). ${MAX_ATTEMPTS} turns failed on it, so it was skipped. Last error: ${excerpt(outcome.error ?? "unknown", 300)}`,
+          text: `Unanswered in ${chatLabel(chat)}: "${excerpt(eventText(e))}" (#${e.seq}). ${MAX_ATTEMPTS} turns failed on it, so it was skipped. Last error: ${excerpt(outcome.error ?? "unknown", 300)}`,
         });
       }
     } else {

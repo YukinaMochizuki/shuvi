@@ -12,7 +12,7 @@ import { CHAT_COLUMNS, turnWhere, type ConsoleChat, type TurnFilter } from "./qu
  *     │              now resumed. A run resuming an earlier one (A → B → A lossy) is shown as its own
  *     │              conversation, opened by the switch, with the same backend session as the earlier run.
  *     │              Inside it she sees one continuous exchange, except across a compaction, after
- *     │              which she sees only a summary of what came before (a `compaction` step, shown as such).
+ *     │              which she sees only a summary of what came before, or less of it (a `compaction` step, shown as such).
  *     └ SEGMENT      a run of its turns with no gap longer than SEGMENT_GAP_MS between one turn's end (or
  *                    start, if it never ended) and the next one's start: what the owner remembers as "that
  *                    exchange". The list's items are segments.

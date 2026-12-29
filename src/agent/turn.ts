@@ -1,6 +1,6 @@
 import { dirname } from "node:path";
 import type { Acting } from "./acting.ts";
-import { LostSessionError, runAtBoundary, usageOfFailedTurn, type BackendAdapter, type Prompt, type ToolBoundary, type TurnUsage } from "agent-runtime";
+import { LostSessionError, runAtBoundary, usageOfFailedTurn, type BackendAdapter, type Prompt, type ToolBoundary, type TurnMessage, type TurnUsage } from "agent-runtime";
 import {
   capabilityDelegated,
   capabilityHolds,
@@ -42,16 +42,16 @@ import {
 import { getJob } from "../store/jobs.ts";
 import { getSchedule } from "../store/schedules.ts";
 import { clearLoginEnded, isLoginEndedError, type ResolvedEffort } from "../store/models.ts";
-import { chatLabel, DRAIN_STOP, extendTurn, finishTurn, getTurn, hadEarlierTurn, markTurn, PASS_END, pauseForLogin, saveSession, setTurnConversation, type Turn } from "../store/turns.ts";
+import { chatLabel, DRAIN_STOP, extendTurn, finishTurn, getTurn, giveBack, hadEarlierTurn, markTurn, PASS_END, pauseForLogin, saveSession, setTurnConversation, type Turn } from "../store/turns.ts";
 import { HomeLayers } from "../capabilities/memory/layers.ts";
 import { turns } from "../store/schema.ts";
 import { eq } from "drizzle-orm";
 import { withCall } from "./call-context.ts";
 import { buildPromptSections, joinSections } from "./prompt.ts";
 import { claimSwitches, isStartClean, opensClean, switchNote } from "./switch.ts";
-import { chatLanguage, renderMidTurn, renderTurnInput, renderWithHistory, timeNote, type InputOptions, type Perceive } from "./render.ts";
+import { chatLanguage, groupMidTurnHeading, renderMidTurn, renderTurnInput, renderWithHistory, timeNote, type InputOptions, type Perceive } from "./render.ts";
 import { progressBoundary, ProgressNudge, sentCount, type ProgressConfig } from "./progress.ts";
-import { recordingBoundary, TurnRecorder, type RecorderOptions } from "./transcript.ts";
+import { recordingBoundary, TurnRecorder, type RecorderOptions, type TurnBoundary } from "./transcript.ts";
 import { isTrigger, type BotIdentity } from "./triggers.ts";
 
 /**
@@ -95,7 +95,7 @@ export const GAP_NOTE_MINUTES = 60;
  * The "It is now…" line for a turn whose input starts at `first`, or undefined when none is due: when the
  * chat's previous event (store/events.ts `previousEvent`) is more than `GAP_NOTE_MINUTES` before `first`,
  * when there is none, and always when the conversation is `fresh` (the first turn, `/new`, a lost session).
- * `nowIso` is the turn's start. Mid-turn appends never get one.
+ * `nowIso` is the turn's start. What arrives mid-turn never gets one.
  */
 export function openingTimeNote(db: Db, chatId: number, first: ChatEvent, nowIso: string, timeZone: string, fresh: boolean): string | undefined {
   const prev = previousEvent(db, chatId, first.seq);
@@ -157,14 +157,19 @@ export function isLostSession(e: unknown): boolean {
  * Each queued message carries the idempotency key `turn:<id>:<n>`, numbered in the order the turn
  * produced them.
  *
- * Messages that arrive WHILE the turn runs are appended to the next tool result (the runtime's tool
- * boundary), and the turn's `to_seq` widens to cover them, so the cursor rule in store/turns.ts counts
- * them as answered by this turn. One that arrives after the last tool call is left for the next turn.
+ * What arrives WHILE the turn runs is handed to the model once the tool calls it has made are done (the runtime's
+ * tool boundary, `arrivals`), each event a message of its own, and the turn's `to_seq` widens to cover them, so the
+ * cursor rule in store/turns.ts counts them as answered by this turn. One that arrives after the last tool call is
+ * left for the next turn, and so is one a stop kept out of the conversation (`undelivered`); one already in it when
+ * the turn is stopped counts as seen, like the rest of what a stopped turn was answering. shuvi never puts them in a
+ * tool's result: a model takes no instruction from one, and the OpenAI-compatible driver cuts a long one, so words put
+ * there could be lost while counting as answered. (Claude Code itself folds them into the result, whole and marked as
+ * the user's, for older models such as Sonnet 4.5.)
  *
  * PERCEPTION GATING: a message a capability still holds (a picture still downloading, `Capability.holds`)
- * is not taken in yet, nor anything after it, so the chat stays in order; the next tool call or the next
+ * is not taken in yet, nor anything after it, so the chat stays in order; the next tool calls or the next
  * turn takes it, once ready or once the short wait is over. What a message shows (an image) follows its line
- * (`Capability.perceive`), in the turn's input and in what is appended. Before the driver is called, a
+ * (`Capability.perceive`), in the turn's input and in what arrives mid-turn. Before the driver is called, a
  * capability may prepare the input (`Capability.prepare`: media's auto-read of a message's links), calling
  * the turn's own tools through this same boundary, recorded as the framework's calls; what it got is shown
  * through its `perceive`.
@@ -208,7 +213,7 @@ export function isLostSession(e: unknown): boolean {
  *
  * THE TRANSCRIPT (agent/transcript.ts): the turn is recorded as the model saw it, best effort: its system
  * prompt by section, its input, and a timeline of thinking, text blocks (with the message each became),
- * tool calls and appends. The boundary's record hooks and the driver callbacks feed it; nothing in the turn
+ * tool calls and what arrived mid-turn. The boundary's record hooks and the driver callbacks feed it; nothing in the turn
  * depends on it.
  *
  * TIMINGS (store/turns.ts `markTurn`): when the driver is called (`query`), its first output, token or tool
@@ -257,7 +262,7 @@ export interface TurnState {
   chat: Chat;
   turnId: number;
   passed: boolean;
-  /** The turn is being stopped: nothing more is appended to it. */
+  /** The turn is being stopped: nothing more is handed to it. */
   stopping: boolean;
   /** Next message number within the turn (the `n` of the idempotency key). */
   n: number;
@@ -279,6 +284,8 @@ export interface TurnState {
   replyTo?: number;
   /** In a group: the owner's id, whose lines are marked. */
   markOwner?: number;
+  /** In a group: does a message call her (agent/triggers.ts)? Said above each that arrives mid-turn. */
+  calls?: (e: ChatEvent) => boolean;
   /** In a group whose policy lists its operators by id: theirs, whose lines are marked `⚙ operator`. */
   markOperators?: readonly number[];
   /**
@@ -363,12 +370,12 @@ export function turnAuthority(capabilities: readonly EnabledCapability[], ownerI
 /**
  * May this turn act for the owner NOW? Decided at each owner-only call, over what the turn answers so far,
  * (fromSeq, toSeq]: the events that woke it and everything after them, the initial input and every
- * mid-turn append alike (design §8, "authority follows the sender"). In a group the turn also opens with
+ * mid-turn arrival alike (design §8, "authority follows the sender"). In a group the turn also opens with
  * earlier unseen lines as CONTEXT (`GROUP_CONTEXT`, under "Earlier, before you were called"); those come
  * before `fromSeq` and count for nothing.
  *
  * THE RULE: the turn may act for the owner when the owner HIMSELF is in it: a message from the owner's
- * user id among those that woke it or came after (appended included), or something only he can produce
+ * user id among those that woke it or came after (mid-turn included), or something only he can produce
  * (below). Nothing else is a veto: the owner is usually in the conversation and people talk after his
  * command, so another person's line, inbound text, or a schedule or job he never authorised neither grants
  * authority nor takes it away. Telling whose request is whose is left to the model, and the framework
@@ -496,7 +503,10 @@ export function callRefusal(db: Db, s: TurnSpan, authority: TurnAuthority, tool:
  * The boundary around every tool call of the turn: refuse after `pass`, refuse an owner-only call the
  * turn has no authority for (`callAuthority`: the owner's, or an operator's for a delegated tool), run the
  * handler inside its call's context (agent/call-context.ts: a home/ commit made in it records the turn and the
- * call), append what arrived meanwhile.
+ * call), hand over what arrived meanwhile: a person's message and the owner's answer to an approval card as from the
+ * user, any other event (a schedule, a job, a card that expired, inbound text) as not from them. This is only how the
+ * model is told; authority is `callAuthority`'s. In a group everybody's messages are `user`, under a framework line saying whether
+ * it is the owner's and whether it calls her (render.ts `groupMidTurnHeading`).
  */
 export function turnBoundary(
   db: Db,
@@ -504,14 +514,16 @@ export function turnBoundary(
   timeZone: string,
   capabilities: readonly EnabledCapability[] = [],
   authority: TurnAuthority = turnAuthority(capabilities),
-): ToolBoundary {
+): TurnBoundary {
   const perceive: Perceive = (e) => capabilityPerception(capabilities, e, { db });
-  // Decided again whenever a tool asks, over the turn as it is then: what is in the turn only grows, so a
-  // tool's handler never sees less authority than its call was let through with.
+  // Decided again whenever a tool asks, over the turn as it is then: what is in the turn only grows (until it is
+  // stopped), so a tool's handler never sees less authority than its call was let through with.
   s.acting = (tool) => {
     const r = callAuthority(db, s, authority, tool);
     return "refused" in r ? null : r;
   };
+  /** Each event handed over mid-turn: its seq, and `to_seq` before it. */
+  const handed = new Map<TurnMessage, { seq: number; before: number }>();
   return {
     refuse(call) {
       const refused = callRefusal(db, s, authority, call.name, (call.args ?? {}) as Record<string, unknown>);
@@ -522,17 +534,40 @@ export function turnBoundary(
     around(call, fn) {
       return call.callId ? withCall({ turnId: s.turnId, chatId: s.chat.id, callId: call.callId, tool: call.name, ...(call.signal ? { signal: call.signal } : {}) }, fn) : fn();
     },
-    append() {
+    arrivals() {
       // After `pass` (the turn is over) or a stop (it is being abandoned), a message that arrives is not
       // this turn's to answer: leave it past to_seq, and the next turn answers it.
       if (s.passed || s.stopping) return null;
-      // Appending, not opening a turn: a hold for what only a turn's opening does (auto-read) does not apply.
-      const fresh = untilHeld(triggersAfter(db, s.chat.id, s.toSeq), capabilities, Date.now(), 0, { db, appending: true });
+      // Arriving, not opening a turn: a hold for what only a turn's opening does (auto-read) does not apply.
+      const fresh = untilHeld(triggersAfter(db, s.chat.id, s.toSeq), capabilities, Date.now(), 0, { db, midTurn: true });
       if (!fresh.length) return null;
+      const opts = { ...(s.markOwner !== undefined ? { owner: s.markOwner } : {}), ...(s.markOperators ? { operators: s.markOperators } : {}) };
+      const messages = fresh.map((e): TurnMessage => {
+        if (e.kind !== "message") {
+          const answered = e.kind === "approval" && (e.payload as unknown as ApprovalPayload).answer !== null;
+          return { author: answered ? "user" : "host", content: renderMidTurn(e, timeZone, perceive, opts) };
+        }
+        const heading = s.calls && groupMidTurnHeading(s.markOwner !== undefined && (e.payload as unknown as MessagePayload).from.id === s.markOwner, s.calls(e));
+        return { author: "user", content: renderMidTurn(e, timeZone, perceive, opts, heading) };
+      });
+      messages.forEach((m, i) => handed.set(m, { seq: fresh[i]!.seq, before: fresh[i - 1]?.seq ?? s.toSeq }));
       s.toSeq = fresh.at(-1)!.seq;
       extendTurn(db, s.turnId, s.toSeq);
-      return renderMidTurn(fresh, timeZone, perceive, { ...(s.markOwner !== undefined ? { owner: s.markOwner } : {}), ...(s.markOperators ? { operators: s.markOperators } : {}) });
+      return messages;
     },
+    undelivered(messages) {
+      // From the first of them on, so the chat stays in order: what came after it is shown again.
+      const back = Math.min(s.toSeq, ...messages.flatMap((m) => handed.get(m)?.before ?? []));
+      if (back === s.toSeq) return true;
+      s.toSeq = back;
+      try {
+        return giveBack(db, s.turnId, back);
+      } catch (e) {
+        console.error(`turn ${s.turnId}: events after #${back} never reached the model and could not be left for the next turn:`, e);
+        return false;
+      }
+    },
+    seqOf: (m) => handed.get(m)?.seq,
   };
 }
 
@@ -625,6 +660,7 @@ async function runTurnBody(deps: TurnDeps): Promise<TurnOutcome> {
   if (group) {
     s.wokenBy = turn.triggerSeq ?? turn.toSeq;
     if (deps.ownerId !== undefined) s.markOwner = deps.ownerId;
+    s.calls = (e) => isTrigger(db, e, chatPolicy, deps.bot);
     if (Array.isArray(chatPolicy.operators) && chatPolicy.delegate.length) s.markOperators = chatPolicy.operators;
   }
   // In a group the input names the messages that called her (the first that woke the turn, and any after it).
@@ -675,10 +711,9 @@ async function runTurnBody(deps: TurnDeps): Promise<TurnOutcome> {
 
   const authority = turnAuthority(capabilities, deps.ownerId, chatPolicy);
   const inner = turnBoundary(db, s, deps.timeZone, capabilities, authority);
-  const firstAfter = (seq: number) => triggersAfter(db, chat.id, seq)[0]?.seq;
   let adapter: BackendAdapter;
   try {
-    const recording = recordingBoundary(inner, rec, () => s.toSeq, firstAfter);
+    const recording = recordingBoundary(inner, rec);
     const nudge = deps.progress?.enabled && triggered ? new ProgressNudge(deps.progress, { sent: () => sentCount(db, chat.id, turnId), passed: () => s.passed || s.stopping }, language) : null;
     adapter = deps.makeAdapter(nudge ? progressBoundary(recording, nudge, (t) => rec.note(t)) : recording, (text) => rec.note(text));
   } catch (e) {
@@ -712,7 +747,7 @@ async function runTurnBody(deps: TurnDeps): Promise<TurnOutcome> {
   toolCtx.contact = contactReporter(deps.capabilities, toolCtx);
   const tools = capabilityTools(capabilities, toolCtx, owners);
   // The framework's own calls (`Capability.prepare`), before the driver: through the same boundary, marked as its own.
-  const framework = recordingBoundary(inner, rec, () => s.toSeq, firstAfter, "framework");
+  const framework = recordingBoundary(inner, rec, "framework");
   // Each capability reaches only its own tools (capabilityPrepare binds them by `owners`).
   const call = (name: string, args: Record<string, unknown>, signal?: AbortSignal) => {
     const def = tools.flatMap((b) => b.tools).find((t) => t.name === name);

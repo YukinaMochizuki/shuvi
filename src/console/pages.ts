@@ -764,13 +764,15 @@ function absenceSentence(ctx: PageContext, a: ReturnType<typeof transcriptAbsenc
   return `No transcript was recorded for ${one ? "this turn: it" : "these turns: each"} ended before its prompt reached the model, or recording failed.`;
 }
 
-/** A compaction: the point after which she sees only a summary of what came before. */
+/** A compaction: the point after which she sees only a summary of what came before, or, when none was made, less of it. */
 function compactionDivider(s: Step): Raw {
   const tokensBefore = s.tokensBefore ? `${short(s.tokensBefore)} tokens before` : "";
   const tokensAfter = s.tokensAfter ? ` → ${short(s.tokensAfter)} after` : "";
   return html`<div class="compaction"><div class="ct"><b>Compacted</b><span class="tag">${s.name === "manual" ? "manual" : "auto"}</span><span class="num">${tokensBefore}${tokensAfter}</span>${
     s.text ? html`<span class="faint">${s.text}</span>` : ""
-  }</div><div class="cs">From here on she sees only a summary of what came before.</div></div>`;
+  }</div><div class="cs">${
+    s.text === "pruned" ? "No summary was made: from here on the older steps are cut short or gone." : "From here on she sees only a summary of what came before."
+  }</div></div>`;
 }
 
 /**
@@ -881,10 +883,10 @@ function turnTrace(ctx: PageContext, turn: Turn, transcript: Transcript | undefi
         const added = eventsBetween(ctx.db, turn.chatId, s.fromSeq ?? 0, s.toSeq ?? 0).filter((e) => (TRIGGER_KINDS as string[]).includes(e.kind));
         for (const e of added) {
           rows.push(
-            tr(at(s.at), incoming(e, ctx.timeZone, { ...owner, tags: [html`<span class="tag mid" title="appended to the result of ${after ?? "a call"}">mid-turn · after ${after ?? "a call"}</span>`] })),
+            tr(at(s.at), incoming(e, ctx.timeZone, { ...owner, tags: [html`<span class="tag mid" title="given to her after ${after ?? "a call"}">mid-turn · after ${after ?? "a call"}</span>`] })),
           );
         }
-        if (!added.length && s.text) rows.push(tr(at(s.at), html`<p class="note">appended after ${after ?? "a call"}: ${excerpt(s.text, 120)}</p>`));
+        if (!added.length && s.text) rows.push(tr(at(s.at), html`<p class="note">given to her after ${after ?? "a call"}: ${excerpt(s.text, 120)}</p>`));
         break;
       }
       case "compaction":
@@ -960,8 +962,8 @@ function rawTab(ctx: PageContext, turn: Turn, transcript: Transcript | undefined
   };
   const toolName = new Map(steps.filter((s) => s.kind === "tool" && s.callId).map((s) => [s.callId!, s.name ?? "?"]));
   const appends = steps
-    .filter((s) => s.kind === "append")
-    .map((s) => block(`appended to the result of ${s.callId ? (toolName.get(s.callId) ?? "a call") : "a call"} · ${offset(Date.parse(s.at) - t0)}`, s.text ?? "", { open: true, extra: s.images?.length ? html`<div class="imgs">${s.images.map((i) => img(i.ref))}</div>` : raw("") }));
+    .filter((s) => s.kind === "append" && (s.text || s.images?.length)) // empty: its message was deleted
+    .map((s) => block(`arrived mid-turn, given after ${s.callId ? (toolName.get(s.callId) ?? "a call") : "a call"} · ${offset(Date.parse(s.at) - t0)}`, s.text ?? "", { open: true, extra: s.images?.length ? html`<div class="imgs">${s.images.map((i) => img(i.ref))}</div>` : raw("") }));
   return html`<div class="raw">${parts(transcript.resumed ? "the new user message (a resumed conversation)" : "the opening prompt (a fresh conversation)", transcript.input)}${appends}</div>`;
 }
 

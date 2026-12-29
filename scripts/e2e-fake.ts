@@ -24,7 +24,8 @@
  * Last, progress reminders (agent/progress.ts): a silent turn of 7 tool calls finds the framework's reminder in
  * the results of its 2nd and 7th calls, and one that `say`s first only 5 calls after that; and although the
  * server's environment forces Claude Code's own silent-turn reminder on, no request in the whole run carries it
- * (server/spawn.ts `childEnv` turns it off).
+ * (server/spawn.ts `childEnv` turns it off). And a message that arrives while a turn works reaches the model in that
+ * turn, after its tool call, as the user's words.
  *
  *   bun scripts/e2e-fake.ts
  */
@@ -113,6 +114,10 @@ function turnInput(messages: Msg[] | undefined): string {
   const m = [...(messages ?? [])].reverse().find((x) => x.role === "user" && (typeof x.content === "string" || x.content.some((b) => b.type === "text")));
   return m ? JSON.stringify(m.content) : "";
 }
+/** Section 12: the first request of the turn a message arrives in waits for it; the last message of the request after the tool call. */
+let midTurnStarted = false;
+let releaseMidTurn: (() => void) | undefined;
+let midTurnLast = "";
 /** The system prompt of each request of the memory section (4), by step. */
 const memorySystems: Record<string, string> = {};
 const anthropic = Bun.serve({
@@ -147,6 +152,16 @@ const anthropic = Bun.serve({
       if (sc === "twice") return tool("mcp__shuvi__pass", {}); // a model that keeps passing
       if (sc === "silent") return stream(`msg_${modelRequests}`, [], "end_turn");
       return stream(`msg_${modelRequests}`, [{ type: "text", text: "." }], "end_turn");
+    }
+    const lastMessage = JSON.stringify(body.messages?.at(-1) ?? "");
+    if (lastMessage.includes("AND-ALSO-THIS")) {
+      midTurnLast = lastMessage;
+      return stream(`msg_${modelRequests}`, [{ type: "text", text: "Both done." }], "end_turn");
+    }
+    if (lastMessage.includes("work on this")) {
+      midTurnStarted = true;
+      await new Promise<void>((r) => (releaseMidTurn = r));
+      return stream(`msg_${modelRequests}`, [{ type: "tool_use", id: "toolu_mid", name: "mcp__shuvi__say", input: { text: "On it." } }], "tool_use");
     }
     // Section 10: a silent turn of 7 calls; a turn that says first, then 6 calls.
     const input = turnInput(body.messages);
@@ -585,6 +600,20 @@ for (const [sc, what] of passCases) {
   const pendingRows = (db.$client.query("select count(*) as n from chat_events where turn_id = ? and status = 'pending'").get(row.id) as { n: number }).n;
   check(pendingRows === 0, `${sc}: nothing of the turn is left waiting to be sent`);
 }
+
+// ---- 12. a message that arrives while the turn works: given to the model in the same turn, as the user's words -----------
+passScenario = null;
+const beforeMid = { turns: (db.$client.query("select count(*) as n from turns").get() as { n: number }).n, texts: texts().length };
+tg.updates.push(dmUpdate(update++, "work on this"));
+await until("the request before the tool call", () => midTurnStarted);
+tg.updates.push(dmUpdate(update++, "AND-ALSO-THIS please"));
+await until("the second message to be recorded", () => (db.$client.query("select count(*) as n from chat_events where payload like '%AND-ALSO-THIS%'").get() as { n: number }).n === 1);
+releaseMidTurn!();
+await until("the mid-turn reply", () => texts().slice(beforeMid.texts).includes("Both done."));
+await until("its turn to close", () => (db.$client.query("select count(*) as n from turns where status = 'running'").get() as { n: number }).n === 0);
+check(/The user sent a new message while you were working[^"]*AND-ALSO-THIS please/.test(midTurnLast), "a message that arrived mid-turn was given to the model after the tool call, as the user's words");
+const midRow = db.$client.query("select t.to_seq as s, c.cursor_seq as c from turns t join chats c on c.id = t.chat_id order by t.id desc limit 1").get() as { s: number; c: number };
+check((db.$client.query("select count(*) as n from turns").get() as { n: number }).n === beforeMid.turns + 1 && midRow.c === midRow.s, "and one turn answered both messages");
 
 log("PASS");
 cleanup();

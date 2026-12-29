@@ -101,6 +101,7 @@ function openAICompatDriver(o: DriverOptions): BackendAdapter {
     ...(model.contextWindow ? { compaction: { contextWindow: model.contextWindow } } : {}),
     onCompaction: (report) => {
       if (report.summaryError !== undefined) o.note("OpenAI-compatible compaction could not summarize the conversation; the runtime kept or pruned its history.");
+      if (report.droppedSteps) o.note(`OpenAI-compatible compaction dropped ${report.droppedSteps} of the oldest steps, which no summary covers: the conversation did not fit the model's context otherwise.`);
       if (report.rejected !== undefined) o.note("OpenAI-compatible compaction rejected the replacement history; the conversation was kept unchanged.");
     },
   });

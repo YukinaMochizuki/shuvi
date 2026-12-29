@@ -25,7 +25,7 @@ import { classify } from "../src/telegram/inbound.ts";
 import { FakeDesk } from "./fake-desk.ts";
 import { FakeHangar } from "./fake-hangar.ts";
 import { FakePorchkit } from "./fake-porchkit.ts";
-import { groupUpdate as tgGroupUpdate, lastSeq, memDb, OWNER, ScriptedAdapter, type Step } from "./helpers.ts";
+import { arrivedText, groupUpdate as tgGroupUpdate, lastSeq, memDb, OWNER, ScriptedAdapter, type Step } from "./helpers.ts";
 
 /**
  * Operators (policy.ts `operators`, `delegate`; agent/turn.ts `callAuthority`): a group may let people
@@ -269,17 +269,17 @@ delegate: [schedules]
     }
   });
 
-  test("an operator's line appended mid-turn lends a delegated tool authority from then on", async () => {
+  test("an operator's line arriving mid-turn lends a delegated tool authority from then on", async () => {
     const db = memDb();
     say(db, BY_ID, BOB, "@shuvi_test_bot remind us");
     const a = await groupTurn(db, BY_ID, [
       setOne,
       { run: () => void say(db, BY_ID, ALICE, "yes, set it") },
-      { tool: "say", args: { text: "one moment" } }, // the append arrives in this result
+      { tool: "say", args: { text: "one moment" } }, // her line arrives after this call
       setOne,
     ]);
     expect(refused(a, 0)).toBe(true);
-    expect(text(a, 1)).toContain("Alice · ⚙ operator");
+    expect(arrivedText(a, 1)).toContain("Alice · ⚙ operator");
     expect(refused(a, 2)).toBe(false);
     expect(activeSchedules(db, groupChat(db).id)[0]!.authorisedBy).toBe(ALICE);
   });

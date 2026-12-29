@@ -384,7 +384,7 @@ export const deletedEvents = sqliteTable(
 /**
  * What a deletion scrubbed besides the rows themselves, with the original value for its undo: a reply's
  * quote of a deleted message (`event`: a `chat_events.payload`), a deleted message's line in a turn's input
- * (`transcript`: `turn_transcripts.input`), in what a turn was appended, or her own deleted message in the turn
+ * (`transcript`: `turn_transcripts.input`), in what a turn was given mid-turn, or her own deleted message in the turn
  * that wrote it (`step`: the `turn_steps` columns written, as JSON `{text?, images?, args?}`). `scrubbed` is the
  * value written, so an undo knows whether it changed since.
  */
@@ -529,7 +529,7 @@ export const turns = sqliteTable(
     termAt: text("term_at"),
     /** The cursor when the turn started; the events it was given are those after it. */
     fromSeq: integer("from_seq").notNull(),
-    /** The last inbound seq the turn has been shown (grows as mid-turn messages are appended). */
+    /** The last inbound seq the turn has been shown (grows as mid-turn messages are handed over; store/turns.ts `giveBack`). */
     toSeq: integer("to_seq").notNull(),
     /**
      * The event the turn was claimed for: the newest one that asked for a turn (in a group, the newest
@@ -652,7 +652,7 @@ export const STEP_KINDS = [
   "text",
   /** A tool call, from its start to its end, or its refusal. */
   "tool",
-  /** What the boundary appended to a tool's result: events that arrived meanwhile, after call `call_id`. */
+  /** An event that arrived mid-turn, given to the model after call `call_id` (older rows: at the end of its result). */
   "append",
   /** Something the framework did to the turn itself (a lost conversation restarted). */
   "note",
@@ -688,11 +688,11 @@ export const turnSteps = sqliteTable(
     /** tool: running → ok | error (the tool said so) | threw | refused (the boundary's refusal, in `error`). */
     status: text("status", { enum: ["running", "ok", "error", "threw", "refused"] }),
     error: text("error"),
-    /** tool: the boundary's call id. append: the call it was appended to. */
+    /** tool: the boundary's call id. append: the call the model was given it after (null: a refused one). */
     callId: text("call_id"),
-    /** tool / append: the images of the result or the appended events, as references. */
+    /** tool / append: the images of the result or the event, as references. */
     images: text("images", { mode: "json" }).$type<{ ref: string; mimeType: string }[]>(),
-    /** append: the events appended, (from_seq, to_seq]. */
+    /** append: the event, (from_seq, to_seq] (older rows: several). */
     fromSeq: integer("from_seq"),
     toSeq: integer("to_seq"),
     /** compaction: the context before and after, in tokens (after only when the driver reports it). */
