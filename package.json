@@ -31,7 +31,7 @@
     "@jimp/wasm-webp": "1.6.1",
     "@lezer/highlight": "1.2.5",
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "agent-runtime": "github:YukinaMochizuki/agent-runtime#155fe2cafb869f52b4180a982f74dc00e8634486",
+    "agent-runtime": "github:YukinaMochizuki/agent-runtime#d6e375eda2f7497e2beee8394fd3000b216c23f8",
     "croner": "^10",
     "drizzle-orm": "^0.45.2",
     "grammy": "^1.46.0",

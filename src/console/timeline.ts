@@ -44,7 +44,7 @@ export interface TurnTimes {
   running: boolean;
   model: { a: number; b: number; kind: ModelKind }[];
   tools: ToolBar[];
-  /** Messages in: the turn's start (what opened it), then each mid-turn append. */
+  /** Messages in: the turn's start (what opened it), then each that arrived mid-turn. */
   in: number[];
   /** Her messages, stickers and files, when each was written (not those whose send failed). */
   out: number[];

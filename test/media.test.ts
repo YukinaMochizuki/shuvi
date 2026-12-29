@@ -26,7 +26,7 @@ import { mediaPrewarms } from "../src/store/schema.ts";
 import { claimTurn, finishTurn } from "../src/store/turns.ts";
 import { FakeHangar } from "./fake-hangar.ts";
 import { FakePorchkit, TINY_JPEG } from "./fake-porchkit.ts";
-import { dmUpdate, groupUpdate, memDb, OWNER, ownerChatId, ownerSays, ScriptedAdapter, type Step } from "./helpers.ts";
+import { arrivedText, dmUpdate, groupUpdate, memDb, OWNER, ownerChatId, ownerSays, ScriptedAdapter, type Step } from "./helpers.ts";
 
 const VIDEO = "https://www.youtube.com/watch?v=abc123def45";
 const SHORT = "https://youtu.be/abc123def45";
@@ -718,7 +718,7 @@ chats:
     expect(p.of("/media/fetch")).toHaveLength(0);
   });
 
-  test("the owner's message appended mid-turn grants it: video_fetch then runs", async () => {
+  test("the owner's message arriving mid-turn grants it: video_fetch then runs", async () => {
     const p = porch();
     const env = withHangar(p);
     const db = memDb();
@@ -732,7 +732,7 @@ chats:
       { tool: "pass" },
     ]);
     expect(refusedText(a, 0)).not.toBeNull();
-    expect(text(a.toolResults[1]!.result)).toContain("yes, download it"); // appended after video_probe
+    expect(arrivedText(a, 1)).toContain("yes, download it"); // after video_probe
     expect(text(a.toolResults[2]!.result)).toStartWith("Started job");
   });
 });

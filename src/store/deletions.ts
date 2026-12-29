@@ -26,8 +26,8 @@ import { TRIGGER_KINDS, type TranscriptPart } from "./schema.ts";
  *   - the deleted message's own line in a turn's input (`turn_transcripts.input`: the line, its indented lines
  *     and the images shown after it), and what in that input counts or names it: the fresh conversation's "The
  *     last N messages", the unread note's N (a group turn's unread messages it did not show), the "You were
- *     called by #S" heading; and its line in what a turn was appended (`turn_steps` of kind `append`: the line,
- *     and the images that were its picture);
+ *     called by #S" heading; and its line in what a turn was given mid-turn (`turn_steps` of kind `append`: the
+ *     line, and the images that were its picture; all of its text when no event of it is left);
  *   - its line in what `read_chat` and `search_chats` gave any turn (a search's chat left without a hit goes);
  *   - a message of HERS as the turn that wrote it recorded it: the `text` step that became it (its text
  *     emptied), or the `say` call that sent it (its `text` argument taken out of `args`; the call is found by
@@ -348,7 +348,11 @@ function scrub(client: Database, id: number, chatId: number, rows: Row[]): void 
       ),
     );
     const images = s.images === null ? null : parse<{ ref: string; mimeType: string }[]>(s.images).filter((i) => !deletedMedia.has(i.ref) || kept.has(i.ref));
-    const text = fixText(s.text);
+    // A step whose every event is gone keeps nothing, not even the heading above the line.
+    const left = client
+      .query(`select 1 from chat_events where chat_id = ? and seq > ? and seq <= ? and kind in (${TRIGGER_KINDS.map(() => "?").join(", ")}) limit 1`)
+      .get(chatId, s.from_seq ?? 0, s.to_seq ?? 0, ...TRIGGER_KINDS);
+    const text = left ? fixText(s.text) : "";
     const imagesJson = images === null ? null : JSON.stringify(images);
     if (text === s.text && imagesJson === s.images) continue;
     scrubStep(client, id, s.id, { text: s.text, images: s.images }, { text, images: imagesJson });

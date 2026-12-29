@@ -107,7 +107,7 @@ Everything is in one SQLite file (WAL mode).
   `chat_events`.
 - **turn transcripts** (`prompt_texts`, `turn_transcripts`, `turn_steps`): each turn as the model saw it,
   for debugging: the system prompt by hash, the input, and a timeline of thinking, text, tool calls and
-  mid-turn appends, secrets redacted and images as paths. Recorded best effort by the runner child, read
+  what arrived mid-turn, secrets redacted and images as paths. Recorded best effort by the runner child, read
   only by the console, pruned after `SHUVI_TRANSCRIPT_DAYS`. Nothing decides anything from it
   (src/agent/transcript.ts, docs/console.md).
 - **jobs**, **schedules**: see §10.
@@ -144,7 +144,7 @@ Everything is in one SQLite file (WAL mode).
   sticker, or hers, with her reactions to them) move out of `chat_events` into `deleted_events`, seq and all,
   so nothing that reads the log sees them again: not a fresh conversation's last 10 messages, not a turn's
   input, not `search_chats` / `read_chat` (their FTS rows go too), not the console. Their verbatim copies go
-  with them: a reply's quote of one; the message's line in turn transcripts (input and mid-turn appends, with
+  with them: a reply's quote of one; the message's line in turn transcripts (input and what arrived mid-turn, with
   what counts or names it there: "the last N messages", the unread note, the "called by" heading) and in what
   `read_chat` / `search_chats` gave a turn; and a message of hers as the turn that wrote it recorded it (its
   text block, or the `say` call's `text`). Nothing marks where they were, and the model is not told. What is
@@ -262,9 +262,11 @@ anything worth saying mid-turn is said through an explicit tool.
 ## 5. Concurrency
 
 - Turns in different chats run in parallel.
-- A chat has one turn at a time. Events arriving while it runs are appended to it at the next tool call,
-  through agent-runtime's tool-boundary append; if the turn will make no more tool calls, the next turn
-  starts as soon as it ends.
+- A chat has one turn at a time. Events arriving while it runs are handed to it after the tool calls in
+  progress, each as a message of its own (agent-runtime's tool-boundary `arrivals`), which shuvi
+  never puts in a tool's result; if the turn will make no more tool calls, or is stopped before they are in
+  the conversation, the next turn takes them, and starts as soon as it ends. In a group each is headed with
+  whether it is the owner's and whether it called her.
 - **Long work always goes to the background.** The tool returns a job id and the turn ends, so the chat
   is never blocked. When the job ends, its result comes back to the origin chat as an event and starts a
   new turn.
@@ -349,7 +351,7 @@ unknown_chat: ignore      # a group not listed: no response, and the owner is to
 - **Authority follows the sender.** Running commands, assigning work and changing settings are the
   owner's, except what a group delegates to its operators (below). The framework checks the sender's Telegram user id; the model's judgement is not relied
   on. A turn may act for the owner when the owner himself is in it: one of the messages that called her,
-  or that were appended to it while it ran, is from the owner's user id. Other people's messages, before
+  or that arrived while it ran, is from the owner's user id. Other people's messages, before
   or after the owner's, neither grant authority nor take it away: the owner is usually in the
   conversation, and people talk after his command. A turn with no message from the owner (strangers only,
   or inbound events only, or started only by schedules or jobs he never authorised) never acts for him; a
@@ -483,7 +485,7 @@ Where a forward came from and the text being replied to are recorded as event fi
   model's first round trip; a third link is left as above. While its prewarm is in flight its turn waits,
   up to `SHUVI_AUTOREAD_WAIT_SEC` (default 15 s, as `read_link`'s own join wait): this is perception
   gating, so like any hold it holds the chat's turn, and a message after it waits too. A message a running
-  turn would take in is not held, and is appended as before. Then, before the model runs,
+  turn would take in is not held, and is shown as it is. Then, before the model runs,
   the runner child reads each link the prewarm answered through `read_link`'s own handler and the turn's
   tool boundary (the same authority, redaction and accounting as her own call, recorded as the
   framework's), for at most `SHUVI_AUTOREAD_READ_SEC` (default 10 s) and never past a stop. The answer
@@ -512,7 +514,7 @@ Where a forward came from and the text being replied to are recorded as event fi
   stickers become a thumbnail or one frame, with their emoji and pack. The server downloads them
   (`media/<file_unique_id>`, once per file); a turn waits a few seconds at most for one still downloading
   (perception gating), then shows the placeholder alone. The image follows the message's line, in a
-  turn's input and in what is appended mid-turn (`src/capabilities/vision/`).
+  turn's input and in what arrives mid-turn (`src/capabilities/vision/`).
 - **Sticker description cache**: a short description keyed by `file_unique_id`, for replay, retrieval
   and the sticker library; the model never sees it instead of the image.
 - **Video and large files** never block a turn: the assistant gets a thumbnail and metadata first and

@@ -15,6 +15,7 @@
  *   2c. A warm turn that passes, then passes again (a model that would go on passing): the second pass ends the run
  *      from the framework, an interrupt of the CLI's turn; the turn closes as `done`, not retried, with only what
  *      it sent before pass; the runner stays warm on the same CLI, and its next turn runs on it.
+ *   2d. A message that arrives while a warm turn works reaches the model in that turn, after its tool call.
  *   3. `/stop` mid-turn: the turn closes as stopped, and its runner exits instead of staying warm.
  *   4. SIGKILL of the server while a runner is idle: the next server (same code) adopts it, and the next turn is
  *      handed to it.
@@ -80,6 +81,10 @@ let afterPass = "";
 /** Every model request of a turn (it offers `say`): its system prompt and its last message. */
 const requests: { system: string; latest: string }[] = [];
 let slowStarted = false;
+/** Section 2d: the first request of the turn a message arrives in waits for it; what the request after the tool call adds. */
+let midTurnStarted = false;
+let releaseMidTurn: (() => void) | undefined;
+let midTurnSince: Msg[] = [];
 /** Section 2b: requests for "fail once" get a 400 until a turn has failed on it (the CLI may ask again within a turn). */
 const aTurnFailed = () => !!db.$client.query("select 1 from turns where status = 'failed'").get();
 let failedRequests = 0;
@@ -94,7 +99,9 @@ const anthropic = Bun.serve({
     if (!body.tools?.some((t) => t.name === "mcp__shuvi__say")) return reply("msg_side", "ok");
     // Only what is new in the last message: a fresh conversation (after /new) opens with the chat's earlier
     // messages ("a slow one" among them) before "(New messages:)".
-    const latest = JSON.stringify(body.messages?.at(-1) ?? "").split("(New messages:)").at(-1)!;
+    // (Everything since the model last spoke: on this model Claude Code adds `system` messages of its own.)
+    const since = (body.messages ?? []).slice((body.messages ?? []).findLastIndex((m) => m.role === "assistant") + 1);
+    const latest = JSON.stringify(since).split("(New messages:)").at(-1)!;
     requests.push({ system: JSON.stringify(body.system ?? ""), latest });
     const n = requests.length;
     // Section 2c: say, pass with a reaction, then pass for as long as it is asked.
@@ -103,6 +110,15 @@ const anthropic = Bun.serve({
       if (passRequests === 1) return toolUse(`p${n}`, "mcp__shuvi__say", { text: "Sending it now." });
       if (passRequests === 2) return toolUse(`p${n}`, "mcp__shuvi__pass", { reaction: "👍" });
       return toolUse(`p${n}`, "mcp__shuvi__pass", {});
+    }
+    if (latest.includes("AND-ALSO-THIS")) {
+      midTurnSince = since;
+      return reply(`msg_${n}`, "Both done.");
+    }
+    if (latest.includes("work on this")) {
+      midTurnStarted = true;
+      await new Promise<void>((r) => (releaseMidTurn = r));
+      return toolUse(`m${n}`, "mcp__shuvi__say", { text: "On it." });
     }
     if (latest.includes("after the pass")) afterPass = JSON.stringify(body.messages ?? []);
     if (latest.includes("a slow one, stop me")) {
@@ -136,7 +152,7 @@ const env = {
   SHUVI_BOT_TOKEN: "TOKEN",
   SHUVI_OWNER_ID: String(OWNER),
   SHUVI_TELEGRAM_API_ROOT: tg.apiRoot,
-  SHUVI_MODEL: "claude-sonnet-4-5",
+  SHUVI_MODEL: "claude-opus-5",
   SHUVI_TZ: "Asia/Taipei",
   SHUVI_METRICS_LISTEN: "127.0.0.1:0",
   SHUVI_WARM_RUNNERS: "on",
@@ -311,6 +327,25 @@ const interrupted = /\[Request interrupted by user\]/.exec(tail);
 const noteAt = tail.indexOf("the framework ended it");
 check(!!interrupted, "the next turn's conversation shows the passing turn as interrupted by the user (Claude Code's marker)");
 check(noteAt > interrupted!.index && tail.indexOf("please say nine") > noteAt, "and its input, after that marker, says first that it was the framework (PASS_END_NOTE)");
+await until("a runner to wait again", () => !!warmRow(), 10_000);
+
+// ---- 2d. a message that arrives while the turn works: given to the model in the same turn, as the user's words ----
+// On this model Claude Code gives it a block of its own; on an older one (e2e-fake.ts) it adds it to the tool's result.
+const beforeMid = { turns: q<{ n: number }>("select count(*) as n from turns").n, texts: texts().length };
+tg.updates.push(dmUpdate(++update, "work on this"));
+await until("the request before the tool call", () => midTurnStarted);
+tg.updates.push(dmUpdate(++update, "AND-ALSO-THIS please"));
+await until("the second message recorded", () => q<{ n: number }>("select count(*) as n from chat_events where payload like '%AND-ALSO-THIS%'").n === 1);
+releaseMidTurn!();
+await until("the mid-turn reply", () => texts().slice(beforeMid.texts).includes("Both done."));
+await until("the turn to close", () => lastTurn().status !== "running");
+if (lastTurn().pid) runners.add(lastTurn().pid!);
+const midBlocks = midTurnSince.flatMap((m) => (Array.isArray(m.content) ? (m.content as { type: string }[]) : [{ type: "text", text: m.content }]).map((b) => ({ role: m.role, type: b.type, text: JSON.stringify(b) })));
+const midIn = midBlocks.filter((b) => b.text.includes("AND-ALSO-THIS"));
+log(`    after the call, the request adds: ${midBlocks.map((b) => `${b.role}/${b.type}`).join(", ")}; the message is in ${midIn.map((b) => `${b.role}/${b.type}`).join(", ")}`);
+check(midIn.length === 1 && midIn[0]!.type === "text", "the message is a block of its own, outside the tool's result");
+check(/The user sent a new message while you were working[^"]*AND-ALSO-THIS please/.test(JSON.stringify(midTurnSince)), "the model was given it after the tool call, as the user's words");
+check(q<{ n: number }>("select count(*) as n from turns").n === beforeMid.turns + 1 && q<{ c: number }>("select cursor_seq as c from chats where id = 1").c === q<{ s: number }>("select to_seq as s from turns order by id desc limit 1").s, "one turn answered both messages");
 await until("a runner to wait again", () => !!warmRow(), 10_000);
 const current = warmRow()!.pid;
 const currentClis = cliPids(current);

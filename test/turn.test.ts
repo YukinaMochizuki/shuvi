@@ -9,12 +9,13 @@ import { GAP_NOTE_MINUTES, isLostSession, isRetryAfterDrain, runTurn } from "../
 import { controlMessagesOf } from "../src/store/control.ts";
 import { enabledCapabilities } from "../src/capabilities/index.ts";
 import type { Db } from "../src/store/db.ts";
-import { enqueueOutbound, forgetConversations, getChat, pendingOutbound, type BotMessagePayload, type BotReactionPayload } from "../src/store/events.ts";
-import { claimTurn, DRAIN_STOP, finishTurn, getTurn, markDrainStop, markStop, PASS_END, saveSession } from "../src/store/turns.ts";
+import { enqueueOutbound, forgetConversations, getChat, pendingOutbound, recordApprovalEvent, recordFrameworkEvent, type BotMessagePayload, type BotReactionPayload } from "../src/store/events.ts";
+import { claimTurn, DRAIN_STOP, finishTurn, getTurn, giveBack, markDrainStop, markStop, PASS_END, saveSession } from "../src/store/turns.ts";
+import { stepsOf } from "../src/store/transcripts.ts";
 import { modelSwitches } from "../src/store/schema.ts";
 import { startClean } from "../src/agent/switch.ts";
 import { addModel, addProvider } from "../src/store/models.ts";
-import { lastSeq, memDb, ownerChatId, ownerSays, ScriptedAdapter, type Step } from "./helpers.ts";
+import { arrivedText, lastSeq, memDb, ownerChatId, ownerSays, ScriptedAdapter, type Step } from "./helpers.ts";
 
 const emptyHome = mkdtempSync(join(tmpdir(), "shuvi-home-"));
 
@@ -301,13 +302,14 @@ describe("runTurn: input and the cursor", () => {
     expect(getChat(db, ownerChatId(db))!.cursorSeq).toBe(second);
   });
 
-  test("a message that arrives mid-turn is appended to the next tool result and counted as answered", async () => {
+  test("a message that arrives mid-turn is handed over after the next tool call, as the user's own message, and counted as answered", async () => {
     const db = memDb();
     ownerSays(db, "check A");
     let late = 0;
     const { adapter, turn } = await turnWith(db, [{ run: () => (late = ownerSays(db, "and check B too")) }, { tool: "say", args: { text: "on it" } }, { token: "A and B are both done" }]);
-    const appended = adapter.toolResults[0]!.result.content.map((c) => (c.type === "text" ? c.text : "")).join("\n");
-    expect(appended).toContain("and check B too");
+    expect(adapter.arrived[0]!.map((m) => m.author)).toEqual(["user"]);
+    expect(arrivedText(adapter, 0)).toMatch(new RegExp(`^\\[#${late} · [^\\]]+ · Owner\\] and check B too$`));
+    expect(JSON.stringify(adapter.toolResults)).not.toContain("and check B too");
     expect(turn.toSeq).toBe(late);
     expect(getChat(db, ownerChatId(db))!.cursorSeq).toBe(late);
   });
@@ -341,14 +343,106 @@ describe("runTurn: input and the cursor", () => {
     expect(getChat(db, ownerChatId(db))!.cursorSeq).toBe(seq);
   });
 
-  test("a message appended after a stop began is left for the next turn", async () => {
+  test("a message that arrives after a stop began is left for the next turn", async () => {
     const db = memDb();
     const seq = ownerSays(db, "do something that takes a long time");
     const ac = new AbortController();
     const { outcome, adapter } = await turnWith(db, [{ run: () => ac.abort() }, { run: () => ownerSays(db, "do B instead") }, { tool: "say", args: { text: "x" } }, { waitForAbort: true }], { signal: ac.signal });
     expect(outcome).toBe("stopped");
-    expect(JSON.stringify(adapter.toolResults[0]!.result)).not.toContain("do B instead");
+    expect(adapter.arrived).toEqual([[]]);
     expect(getChat(db, ownerChatId(db))!.cursorSeq).toBe(seq);
+  });
+
+  test("the owner's answer to an approval card is from the user; a card that expired is not", async () => {
+    const db = memDb();
+    ownerSays(db, "deploy it");
+    const chatId = ownerChatId(db);
+    const card = (approvalId: number, answer: string | null) =>
+      recordApprovalEvent(db, chatId, { from: { id: 1, name: "Owner" }, approvalId, kind: "deploy", title: "Deploy?", answer, label: answer });
+    const { adapter } = await turnWith(db, [{ run: () => [card(1, "yes"), card(2, "no"), card(3, null)] }, { tool: "say", args: { text: "on it" } }, { token: "done" }]);
+    expect(adapter.arrived[0]!.map((m) => m.author)).toEqual(["user", "user", "host"]);
+    expect(String(adapter.arrived[0]![0]!.content)).toContain('the owner answered "yes"');
+  });
+
+  test("events that arrive together are messages of their own, in order: a person's from the user, a framework event's not", async () => {
+    const db = memDb();
+    ownerSays(db, "check A");
+    const chatId = ownerChatId(db);
+    const seqs: number[] = [];
+    const { adapter, turn } = await turnWith(db, [
+      { run: () => seqs.push(ownerSays(db, "and B"), recordFrameworkEvent(db, { chatId, kind: "external", payload: { source: "grafana", text: "disk full", trigger: true }, idemKey: null })!, ownerSays(db, "and C")) },
+      { tool: "say", args: { text: "on it" } },
+      { tool: "say", args: { text: "still on it" } },
+      { token: "done" },
+    ]);
+    expect(adapter.arrived.map((batch) => batch.map((m) => m.author))).toEqual([["user", "host", "user"], []]);
+    expect(adapter.arrived[0]!.map((m) => /^\[#(\d+) /.exec(String(m.content))?.[1])).toEqual(seqs.map(String));
+    const steps = stepsOf(db, turn.id).filter((s) => s.kind === "append");
+    expect(steps.map((s) => [s.fromSeq, s.toSeq, s.text])).toEqual(seqs.map((seq, i) => [seq - 1, seq, String(adapter.arrived[0]![i]!.content)]));
+  });
+
+  test("a message a stop kept from the model is the next turn's again, and the transcript does not say she saw it", async () => {
+    const db = memDb();
+    const first = ownerSays(db, "do something that takes a long time");
+    const ac = new AbortController();
+    let late = 0;
+    const { outcome, turn } = await turnWith(db, [{ run: () => (late = ownerSays(db, "do B too")) }, { tool: "say", args: { text: "x" } }, { run: () => ac.abort() }, { undelivered: true }, { waitForAbort: true }], { signal: ac.signal });
+    expect(outcome).toBe("stopped");
+    expect(turn.toSeq).toBe(first);
+    expect(getChat(db, ownerChatId(db))!.cursorSeq).toBe(first);
+    const steps = stepsOf(db, turn.id);
+    expect(steps.some((s) => s.kind === "append")).toBe(false);
+    expect(steps.find((s) => s.kind === "note")!.text).toBe(`The turn ended before #${late} reached her; the next turn takes it.`);
+    const next = await turnWith(db, [{ token: "B" }]);
+    expect(next.adapter.calls[0]!.prompt).toContain("do B too");
+    expect(next.adapter.calls[0]!.prompt).not.toContain("a long time");
+  });
+
+  test("told late, a stop placed before the message: the later turn has it, and nobody is alerted", async () => {
+    const db = memDb();
+    ownerSays(db, "one");
+    const late = ownerSays(db, "two");
+    const chatId = ownerChatId(db);
+    const turn = claimTurn(db, chatId)!;
+    markStop(db, turn.id, turn.fromSeq);
+    finishTurn(db, turn.id, { status: "stopped" });
+    const next = claimTurn(db, chatId)!;
+    expect([next.fromSeq, next.toSeq]).toEqual([0, late]);
+    expect(giveBack(db, turn.id, late - 1)).toBe(true);
+    expect(controlMessagesOf(db, "alert").some((a) => a.idemKey?.startsWith("unanswered:"))).toBe(false);
+    expect(getChat(db, chatId)!.cursorSeq).toBe(0);
+  });
+
+  test("several given back together: all of them are the next turn's, from the first on", async () => {
+    const db = memDb();
+    const first = ownerSays(db, "a long one");
+    const ac = new AbortController();
+    const { turn } = await turnWith(db, [{ run: () => (ownerSays(db, "B"), void ownerSays(db, "C")) }, { tool: "say", args: { text: "x" } }, { run: () => ac.abort() }, { undelivered: true }, { waitForAbort: true }], { signal: ac.signal });
+    expect(turn.toSeq).toBe(first);
+    expect(stepsOf(db, turn.id).some((s) => s.kind === "append")).toBe(false);
+  });
+
+  test("told only after the turn closed (a warm runner's stop), the cursor moves back; not once a later turn started", async () => {
+    const db = memDb();
+    const first = ownerSays(db, "one");
+    const late = ownerSays(db, "two");
+    const chatId = ownerChatId(db);
+    const turn = claimTurn(db, chatId)!;
+    finishTurn(db, turn.id, { status: "stopped" });
+    expect(getChat(db, chatId)!.cursorSeq).toBe(late);
+    giveBack(db, turn.id, first);
+    expect(getChat(db, chatId)!.cursorSeq).toBe(first);
+    expect(getTurn(db, turn.id)!.toSeq).toBe(first);
+    const second = claimTurn(db, chatId)!;
+    expect([second.fromSeq, second.toSeq]).toEqual([first, late]);
+    finishTurn(db, second.id, { status: "done" });
+    ownerSays(db, "three");
+    claimTurn(db, chatId);
+    expect(giveBack(db, second.id, first)).toBe(false);
+    // It cannot be answered any more: the owner is told which one.
+    expect(controlMessagesOf(db, "alert").find((a) => a.idemKey === `unanswered:${late}`)?.text).toContain('"two"');
+    expect(getChat(db, chatId)!.cursorSeq).toBe(late);
+    expect(getTurn(db, second.id)!.toSeq).toBe(late);
   });
 
   test("after /new, the fresh conversation opens with the chat's recent exchange", async () => {
@@ -610,14 +704,13 @@ describe("runTurn: a sense of time", () => {
     expect(adapter.calls[1]!.prompt as string).toMatch(/^\(It is now [^\n]*\. The last message here was less than a minute ago\.\)\n\(A new conversation\./);
   });
 
-  test("mid-turn appends get no such line, whatever the gap", async () => {
+  test("what arrives mid-turn gets no such line, whatever the gap", async () => {
     const db = memDb();
     const first = ownerSays(db, "one");
     at(db, first, minutesBefore(new Date().toISOString(), 3 * 24 * 60));
     const { adapter } = await turnWith(db, [{ run: () => ownerSays(db, "two") }, { tool: "say", args: { text: "x" } }, { token: "done" }]);
-    const appended = JSON.stringify(adapter.toolResults[0]!.result);
-    expect(appended).toContain("two");
-    expect(appended).not.toContain("It is now");
+    expect(arrivedText(adapter, 0)).toContain("two");
+    expect(arrivedText(adapter, 0)).not.toContain("It is now");
   });
 });
 

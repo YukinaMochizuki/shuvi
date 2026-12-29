@@ -94,7 +94,7 @@ import { searchText, sendSong, SONG_LIMITS, type SongArgs, type SongLimits } fro
  *   auto-read a message that opens a turn with a link, whatever its length, from a sender the boundary lets
  *             call read_link, opens with its first two links already read (autoread.ts; no rule on its length):
  *             `holds` keeps its turn from opening while their prewarm is in flight (at most
- *             SHUVI_AUTOREAD_WAIT_SEC; never a message a running turn would append); then, in the runner child
+ *             SHUVI_AUTOREAD_WAIT_SEC; never a message a running turn would take in); then, in the runner child
  *             before the driver (`prepare`), each link whose prewarm answered is read by read_link's own handler,
  *             through the turn's boundary (authority, redaction, the prewarm's join and accounting), recorded as
  *             the framework's call, for at most SHUVI_AUTOREAD_READ_SEC and given up on at a stop; `perceive`

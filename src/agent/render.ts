@@ -398,7 +398,20 @@ export function renderWithHistory(history: ChatEvent[], input: ChatEvent[], time
   ]);
 }
 
-/** What a running turn is told at its next tool call, when messages arrived while it worked. */
-export function renderMidTurn(events: ChatEvent[], timeZone: string, perceive: Perceive = blind, opts: RenderOptions = {}): Prompt {
-  return joinParts([text("(New messages arrived while you were working:)"), ...eventParts(events, timeZone, perceive, opts)]);
+/**
+ * The line above a person's (or a bot's) mid-turn message in a GROUP. A driver only knows it as the user's (Claude Code
+ * adds "The user sent a new message ... Address the message above"), which in a group is wrong of most lines: so the
+ * framework says whether it is the owner's, and whether it called her.
+ */
+export function groupMidTurnHeading(owner: boolean, calls: boolean): string {
+  return `(Arrived in this group while you were working, ${owner ? "from the owner" : "NOT from the owner"}; ${calls ? "it calls you" : "it does not call you, so it asks nothing of you unless it bears on what you are doing"}:)`;
+}
+
+/**
+ * An event that arrived while a turn runs, as a message of its own (agent/turn.ts `turnBoundary`): in a group under
+ * `heading`, else its line only. The driver says that it arrived meanwhile, and whether it is somebody's words or the
+ * framework's.
+ */
+export function renderMidTurn(event: ChatEvent, timeZone: string, perceive: Perceive = blind, opts: RenderOptions = {}, heading?: string): Prompt {
+  return joinParts([...(heading ? [text(heading)] : []), ...eventParts([event], timeZone, perceive, opts)]);
 }

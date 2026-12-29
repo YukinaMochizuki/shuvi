@@ -21,7 +21,7 @@ import type { TelegramFiles } from "../telegram/files.ts";
  *     server's sender is the only thing that sends. That is why a loop is not handed the bot API, only a
  *     read-only file downloader (`ServerContext.files`).
  *   - Its tools run inside the turn's boundary (agent/turn.ts): after `pass` they are refused, and what
- *     arrives while they run is appended to their result. A capability does not get around that.
+ *     arrives while they run is handed to the model after them. A capability does not get around that.
  *   - A tool that acts FOR THE OWNER (sets a schedule, asks workstream, edits memory) is named in
  *     `ownerOnly`. It is always offered (the tool list and the prompt stay the same turn to turn, so the
  *     cached prefix holds), and the boundary decides at CALL time whether this call may run: only if the
@@ -159,10 +159,10 @@ export interface PerceiveContext {
  */
 export interface HoldContext extends PerceiveContext {
   /**
-   * The event would be APPENDED to a running turn (the boundary's `append`), not open a turn. A hold that only
+   * The event would be handed to a running turn (the boundary's `arrivals`), not open a turn. A hold that only
    * makes sense before a turn opens (media's auto-read: `prepare` runs only then) does not hold it here.
    */
-  appending?: boolean;
+  midTurn?: boolean;
   /**
    * Would a turn answering this event (up to it) be let call `tool` with `args`, by the boundary's own authority
    * rule (agent/turn.ts `callRefusal`)? Decided without running anything. Absent: not known here (treat as yes;
@@ -176,7 +176,7 @@ export interface HoldContext extends PerceiveContext {
  * and no other capability's: never `say`, `pass`, `react` or `sticker`, nor another capability's) THROUGH THE
  * TURN'S BOUNDARY (agent/turn.ts `turnBoundary`), exactly as a model's call goes: refused after `pass` or without
  * the authority it needs (`ownerOnly`, `ownerOnlyWhen`), run in its call's context, recorded in the transcript, but
- * marked as made by the framework (`turn_steps.made_by`). Nothing is appended to its result. `capabilityPrepare`
+ * marked as made by the framework (`turn_steps.made_by`). Nothing that arrives is handed over after it. `capabilityPrepare`
  * binds `call` and `refusal` to the calling capability's tools; a name outside them is answered null.
  */
 export interface PrepareContext {
@@ -308,8 +308,8 @@ export interface Capability<C = unknown> {
    */
   holds?(event: ChatEvent, now: number, config: C, ctx: HoldContext): boolean;
   /**
-   * What the model is shown of `event` beyond its text line (an image, a note), in a turn's input or an
-   * append. It only reads: `ctx.db` is there to read what the server recorded about the event.
+   * What the model is shown of `event` beyond its text line (an image, a note), in a turn's input or
+   * mid-turn. It only reads: `ctx.db` is there to read what the server recorded about the event.
    */
   perceive?(event: ChatEvent, config: C, ctx: Omit<PerceiveContext, "prepared"> & { prepared?: unknown }): ToolContent[];
   /**

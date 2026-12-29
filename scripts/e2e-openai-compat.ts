@@ -7,7 +7,8 @@
  * Covers the production adapter and tool boundary, the model catalog (an endpoint whose key is read from
  * the secrets file), conversation persistence across runner processes, prompt refresh and chat visibility,
  * a lossless switch to another model of the same endpoint (its own conversation, a copy of this one), a lost
- * history, /new, /stop, and
+ * history, /new, /stop, a message that arrives while a turn works (its own user message, outside a tool result
+ * cut for being too long), and
  * a runner surviving a server process-group restart. No model service or external API is used.
  *
  *   bun scripts/e2e-openai-compat.ts
@@ -55,6 +56,8 @@ const seenBodies: Record<string, string> = {};
 let nextCall = 0;
 let restartStarted = false;
 const restartGate: { release?: () => void } = {};
+let midTurnStarted = false;
+const midTurnGate: { release?: () => void } = {};
 let stopStarted = false;
 const stopGate: { release?: () => void } = {};
 
@@ -103,6 +106,7 @@ const SCENARIOS = [
   ["history-first", "history marker first"],
   ["switch", "backend switch check"],
   ["lost", "lost history check"],
+  ["mid-turn", "read the long note"],
 ] as const;
 function currentScenario(input: string): (typeof SCENARIOS)[number][0] | "other" {
   let selected: (typeof SCENARIOS)[number][0] | "other" = "other";
@@ -146,6 +150,9 @@ function answer(body: ChatRequest): Reply {
   if (scenario === "switch") {
     return { text: all.includes("history marker first") ? "Same conversation on the other model." : "The conversation was lost in the switch." };
   }
+  if (scenario === "mid-turn" && !JSON.stringify(body.messages.at(-1)).includes("AND-ALSO-THIS")) {
+    return { tool: "shuvi__read_home", args: { path: "memory/private.md" } };
+  }
   if (scenario === "lost") return { text: "Missing history recovered." };
   if (hasCurrentToolResult(body)) {
     const toolResultText = JSON.stringify(body.messages.at(-1)?.content);
@@ -172,6 +179,10 @@ fake = Bun.serve({
     if (scenario === "restart") {
       restartStarted = true;
       await new Promise<void>((resolve) => { restartGate.release = resolve; });
+    }
+    if (scenario === "mid-turn" && !midTurnStarted) {
+      midTurnStarted = true;
+      await new Promise<void>((resolve) => { midTurnGate.release = resolve; });
     }
     if (scenario === "stop") {
       stopStarted = true;
@@ -250,6 +261,7 @@ function cleanup() {
   } catch {}
   try { restartGate.release?.(); } catch {}
   try { stopGate.release?.(); } catch {}
+  try { midTurnGate.release?.(); } catch {}
   tg.stop();
   fake?.stop(true);
 }
@@ -355,6 +367,23 @@ stopGate.release?.();
 await Bun.sleep(500);
 check((db.$client.query("select status from turns order by id desc limit 1").get() as { status: string }).status === "stopped", "/stop closes the running turn");
 check(texts().length === before, "a stopped turn does not deliver a late model response");
+
+// 5b. A message that arrives while a turn works, beside a tool result far longer than the driver sends whole.
+writeFileSync(join(home, "memory/private.md"), `- ${"long note ".repeat(12_000)}\n`);
+before = texts().length;
+push(dmUpdate(update++, "read the long note"));
+await until("the request before the tool call", () => midTurnStarted);
+const alsoSaid = `AND-ALSO-THIS ${"x".repeat(3000)} END-OF-IT`;
+push(dmUpdate(update++, alsoSaid));
+await until("the second message recorded", () => (db.$client.query("select count(*) as n from chat_events where payload like '%AND-ALSO-THIS%'").get() as { n: number }).n === 1);
+midTurnGate.release?.();
+await until("the mid-turn reply", () => texts().length > before);
+await until("mid-turn completion", idle);
+const [longResult, arrived] = requests.at(-1)!.messages.slice(-2);
+check(longResult?.role === "tool" && JSON.stringify(longResult).length < 100_000 && !JSON.stringify(longResult).includes("AND-ALSO-THIS"), `the tool's result was cut (${JSON.stringify(longResult).length} characters) and holds none of the message`);
+check(arrived?.role === "user" && JSON.stringify(arrived).includes("[Message from the user]") && JSON.stringify(arrived).includes(alsoSaid), "the message that arrived mid-turn is a user message of its own, whole");
+const midTurn = db.$client.query("select t.to_seq, c.cursor_seq from turns t join chats c on c.id = t.chat_id order by t.id desc limit 1").get() as { to_seq: number; cursor_seq: number };
+check(midTurn.cursor_seq === midTurn.to_seq && texts().length === before + 1, "one turn answered both messages");
 
 // 6. A detached runner finishes its turn while the server's entire process group is killed (SIGKILL: a crash,
 // with no drain; SIGTERM drains instead, scripts/e2e-drain.ts) and started again.

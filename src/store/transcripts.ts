@@ -90,6 +90,11 @@ export function addStep(db: Db, turnId: number, n: number, step: StepInsert): vo
     .run();
 }
 
+/** Remove steps `ns` of a turn: what they recorded did not happen after all (agent/transcript.ts `takenBack`). */
+export function removeSteps(db: Db, turnId: number, ns: readonly number[]): void {
+  db.delete(turnSteps).where(and(eq(turnSteps.turnId, turnId), inArray(turnSteps.n, [...ns]))).run();
+}
+
 /** Complete a tool call's running row in place, by its call id. */
 export function completeStep(db: Db, turnId: number, callId: string, step: Partial<StepInsert>): boolean {
   const r = db

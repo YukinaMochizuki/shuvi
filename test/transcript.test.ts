@@ -204,12 +204,37 @@ describe("the turn transcript", () => {
     expect(out).toEqual({ "[REDACTED]": 1, "[REDACTED] (2)": 2, plain: 3 });
   });
 
+  test("what arrives after a refused call names no call; after one that ran, that one", async () => {
+    const db = memDb();
+    const seq = ownerSays(db, "hi");
+    const turn = claimTurn(db, ownerChatId(db))!;
+    const rec = new TurnRecorder(db, turn.id, { dataDir: mkdtempSync(join(tmpdir(), "shuvi-data-")) });
+    const b = recordingBoundary({ refuse: (c) => (c.name === "no" ? "Refused." : null), arrivals: () => [{ author: "user", content: "hello" }], seqOf: () => seq }, rec);
+    for (const name of ["yes", "no"]) {
+      await runAtBoundary(b, { name, recordedName: name, args: {} }, async () => ({ content: [] }));
+      await b.arrivals!();
+    }
+    const steps = stepsOf(db, turn.id);
+    expect(steps.map((s) => s.kind)).toEqual(["tool", "append", "tool", "append"]);
+    expect([steps[1]!.callId, steps[3]!.callId]).toEqual([steps[0]!.callId, null]);
+  });
+
+  test("what a stop kept from the model and no turn can take is noted as such", async () => {
+    const db = memDb();
+    const seq = ownerSays(db, "hi");
+    const turn = claimTurn(db, ownerChatId(db))!;
+    const rec = new TurnRecorder(db, turn.id, { dataDir: mkdtempSync(join(tmpdir(), "shuvi-data-")) });
+    const b = recordingBoundary({ arrivals: () => [{ author: "user", content: "hello" }], undelivered: () => false, seqOf: () => seq }, rec);
+    b.undelivered!((await b.arrivals!())!);
+    expect(stepsOf(db, turn.id).map((s) => [s.kind, s.text])).toEqual([["note", `The turn ended before #${seq} reached her; a later turn had already started, so not all could be left for it (the owner is alerted to what nobody answers).`]]);
+  });
+
   test("parallel tool calls: each completes its own row, in the order they started", async () => {
     const db = memDb();
     ownerSays(db, "hi");
     const turn = claimTurn(db, ownerChatId(db))!;
     const rec = new TurnRecorder(db, turn.id, { dataDir: mkdtempSync(join(tmpdir(), "shuvi-data-")) });
-    const b = recordingBoundary({}, rec, () => turn.toSeq, () => undefined);
+    const b = recordingBoundary({}, rec);
     let release!: () => void;
     const held = new Promise<void>((r) => (release = r));
     const slow = runAtBoundary(b, { name: "slow", recordedName: "slow", args: { i: 1 } }, async () => {

@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { promptParts, textOf, type Appended, type Prompt, type ToolBoundary, type ToolCall, type ToolContent, type ToolResult } from "agent-runtime";
+import { promptParts, textOf, type Prompt, type ToolBoundary, type ToolCall, type ToolContent, type ToolResult, type TurnMessage } from "agent-runtime";
 import type { Db } from "../store/db.ts";
 import { imageFileOf } from "../store/media.ts";
 import type { TranscriptPart } from "../store/schema.ts";
-import { addStep, completeStep, hashText, markRecordingStarted, savePrompt, saveTranscript, setTranscriptModel, type StepInsert } from "../store/transcripts.ts";
+import { addStep, completeStep, hashText, markRecordingStarted, removeSteps, savePrompt, saveTranscript, setTranscriptModel, type StepInsert } from "../store/transcripts.ts";
 import { SECTION_JOIN, type PromptSection } from "./prompt.ts";
 
 /**
@@ -24,10 +24,12 @@ import { SECTION_JOIN, type PromptSection } from "./prompt.ts";
  *       tool      from the tool boundary's record hooks: a `running` row at the start, completed in place
  *                 by call id at the end (result, error, or the throw); a refusal is a row of its own; a call
  *                 the framework made itself before the driver ran (media's auto-read) is marked `made_by`;
- *       append    from the boundary's `append`: which events (from_seq, to_seq] were appended, after which
- *                 call, and the text and images the model was given;
+ *       append    from the boundary's `arrivals`: an event that arrived mid-turn, (from_seq, to_seq], after
+ *                 which call the model was given it, and the text and images it was given. Removed again,
+ *                 with a note, when a stop kept it from the model (`undelivered`);
  *       note      what the framework did to the turn (a lost conversation started over, a model switch since
- *                 the last turn) and what the driver could not do (a compaction that failed);
+ *                 the last turn), what the driver could not do (a compaction that failed) and what it
+ *                 dropped with no summary (a compaction's oldest steps);
  *       compaction  the driver compacted the conversation (`onCompaction`): its trigger, tokens before/after.
  *   - the MODEL; usage and the outcome are on `turns` (store/turns.ts `finishTurn`).
  *
@@ -260,16 +262,28 @@ export class TurnRecorder {
     });
   }
 
-  /** Events (fromSeq, toSeq] were appended to call `callId`'s result, as `content`. */
-  append(callId: string | undefined, fromSeq: number, toSeq: number, content: Appended): void {
-    this.safe("an append", () => {
-      const parts = typeof content === "string" ? [{ type: "text" as const, text: content }] : (content ?? []);
-      const text = parts.filter((p) => p.type === "text").map((p) => (p as { text: string }).text).join("\n");
-      this.step(this.n++, { kind: "append", callId: callId ?? null, fromSeq, toSeq, text: this.redact(text), images: this.images(parts) });
+  /** Event `seq` arrived mid-turn and was given to the model as `content`, after call `callId`. Returns its step's number. */
+  append(callId: string | undefined, seq: number, content: Prompt): number {
+    const n = this.n++;
+    this.safe("what arrived mid-turn", () => {
+      const parts = promptParts(content);
+      const text = parts.filter((p) => p.type === "text").map((p) => p.text).join("\n");
+      this.step(n, { kind: "append", callId: callId ?? null, fromSeq: seq - 1, toSeq: seq, text: this.redact(text), images: this.images(parts) });
     });
+    return n;
   }
 
-  /** The driver compacted the conversation: from here on the model sees a summary of what came before. */
+  /**
+   * The events of `appended` (their seq, by `append`'s step) did not reach the model after all: the turn was stopped
+   * first. `left`: the next turn takes them (else store/turns.ts `giveBack` told the owner).
+   */
+  takenBack(appended: ReadonlyMap<number, number>, left: boolean): void {
+    if (!appended.size) return;
+    this.safe("what a stop kept from the model", () => removeSteps(this.db, this.turnId, [...appended.keys()]));
+    this.note(`The turn ended before ${[...appended.values()].map((seq) => `#${seq}`).join(", ")} reached her; ${left ? `the next turn takes ${appended.size === 1 ? "it" : "them"}` : "a later turn had already started, so not all could be left for it (the owner is alerted to what nobody answers)"}.`);
+  }
+
+  /** The driver compacted the conversation: from here on the model sees a summary of what came before, or, `pruned`, less of it. */
   compaction(e: { trigger: "auto" | "manual"; tokensBefore: number; tokensAfter?: number; summarized?: boolean }): void {
     this.safe("a compaction", () => {
       this.closeThinking();
@@ -309,41 +323,56 @@ export class TurnRecorder {
   }
 }
 
+/** A turn's boundary, which can say which event a message it handed over is (agent/turn.ts `turnBoundary`). */
+export interface TurnBoundary extends ToolBoundary {
+  /** As the runtime's; returns whether the next turn takes them. */
+  undelivered?(messages: TurnMessage[]): boolean;
+  seqOf?(message: TurnMessage): number | undefined;
+}
+
 /**
- * The turn's boundary (agent/turn.ts `turnBoundary`) with the transcript's record hooks added, and its
- * `append` recorded: which events it appended and after which call. `shown()` is the turn's `to_seq`, read
- * before and after; `firstAfter(seq)` is the first event past `seq` the turn takes in (its own outbound rows,
- * which sit between, were not appended). The boundary's own behaviour is unchanged.
+ * The turn's boundary (agent/turn.ts `turnBoundary`) with the transcript's record hooks added, and its `arrivals`
+ * recorded: each event it handed over, and after which call; one the driver gives back (`undelivered`) is taken out
+ * again. The boundary's own behaviour is unchanged.
  *
  * `by: "framework"`: the boundary of the calls the FRAMEWORK makes (capabilities/types.ts `PrepareContext.call`):
- * the same refusals and context, its steps marked as the framework's, and nothing appended.
+ * the same refusals and context, its steps marked as the framework's, and nothing handed over.
  */
-export function recordingBoundary(inner: ToolBoundary, rec: TurnRecorder, shown: () => number, firstAfter: (seq: number) => number | undefined, by?: "framework"): ToolBoundary {
-  const { append: _inner, ...rest } = inner;
+export function recordingBoundary(inner: TurnBoundary, rec: TurnRecorder, by?: "framework"): ToolBoundary {
+  const { arrivals, undelivered, seqOf, ...rest } = inner;
+  /** The last call to end, and undefined when that one was refused (it has no id): what arrivals come after. */
+  let last: string | undefined;
   const recording: ToolBoundary = {
     ...rest,
-    recordRefusal: (call, text) => rec.toolRefused(call, text, by),
+    recordRefusal: (call, text) => {
+      last = undefined;
+      rec.toolRefused(call, text, by);
+    },
     recordStart: (call) => rec.toolStart(call, by),
-    recordEnd: (call, res: ToolResult) => rec.toolEnd(call, res, by),
-    recordThrow: (call, e) => rec.toolThrew(call, e, by),
+    recordEnd: (call, res: ToolResult) => {
+      last = call.callId;
+      rec.toolEnd(call, res, by);
+    },
+    recordThrow: (call, e) => {
+      last = call.callId;
+      rec.toolThrew(call, e, by);
+    },
   };
-  if (by) return recording;
+  if (by || !arrivals) return recording;
+  const recorded = new Map<TurnMessage, { step: number; seq: number }>();
   return {
     ...recording,
-    async append(call, res) {
-      const from = shown();
-      const out = inner.append ? await inner.append(call, res) : null;
-      if (out && (typeof out === "string" || out.length)) {
-        const to = shown();
-        let first = from + 1;
-        try {
-          first = firstAfter(from) ?? first;
-        } catch {
-          // best effort: the range then starts right after what was shown before
-        }
-        rec.append(call.callId, first - 1, to, out);
+    async arrivals() {
+      const messages = await arrivals();
+      for (const m of messages ?? []) {
+        const seq = seqOf?.(m);
+        if (seq !== undefined) recorded.set(m, { step: rec.append(last, seq, m.content), seq });
       }
-      return out;
+      return messages;
+    },
+    undelivered(messages) {
+      const left = undelivered?.(messages) ?? true;
+      rec.takenBack(new Map(messages.flatMap((m) => recorded.get(m) ?? []).map((r) => [r.step, r.seq])), left);
     },
   };
 }
