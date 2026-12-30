@@ -39,9 +39,11 @@ import { createHash } from "node:crypto";
  *                       (name, handle, ids, bio, avatar as a file key, counts, verified), one that gives only its
  *                       handle (`TIKTOK_BARE`: no counts, no bio, no avatar); a JavaScript shell (`SHELL_PAGE`) is
  *                       502 upstream_shell, and one answered as a page (`SHELL_TEXT_PAGE`) is a 200 with a shell's
- *                       text; a `.pdf` is 415 unsupported_type; anything else 404. A speculative read
- *                       leaves a video's transcript and sheet out, as porchkit does. Its files (images,
- *                       posters, the page's whole text and original) are served by GET /files/<key>.
+ *                       text; a bot check (`BLOCKED_PAGE`) is 502 upstream_blocked; an article its paywall cut
+ *                       (`CUT_PAGE`) is a page with `cut_by_paywall`; a `.pdf` is 415 unsupported_type; anything
+ *                       else 404. A speculative read leaves a video's transcript and sheet out, as porchkit does.
+ *                       Its files (images, posters, the page's whole text and original) are served by
+ *                       GET /files/<key>.
  *
  *   /browse             as porchkit's docs/decisions/desktop.md ("API"): `GET /browse/status` from `browse`;
  *                       `POST /browse/sessions/<s>/act` opens the session's window on its first act (at most
@@ -229,6 +231,10 @@ export const RAW_JSON = "https://api.example.com/data.json";
 export const TIKTOK_PROFILE = "https://www.tiktok.com/@example_dancer";
 export const TIKTOK_BARE = "https://www.tiktok.com/@example_quiet";
 export const SHELL_PAGE = "https://shell.example.com/app";
+/** A page whose site answers a bot check (502 upstream_blocked). */
+export const BLOCKED_PAGE = "https://blocked.example.com/world/story";
+/** An article its site's paywall cut: a page with `cut_by_paywall`. */
+export const CUT_PAGE = "https://news.example.com/2026/paid-story";
 /** A page porchkit answers 200 whose text is only a JavaScript shell's own words (what its own guard let through). */
 export const SHELL_TEXT_PAGE = "https://shell.example.com/let-through";
 
@@ -1038,6 +1044,12 @@ export class FakePorchkit {
     }
     if (url === SHELL_TEXT_PAGE) {
       return Response.json({ kind: "page", source: "generic", via: "http", canonical_url: url, title: "", markdown: "Please wait...\nLoading...", truncated: false, offset: 0, notes: [], ...base });
+    }
+    if (url === BLOCKED_PAGE) {
+      return Response.json({ error: "upstream_blocked", detail: "the site answered a bot check instead of the page" }, { status: 502 });
+    }
+    if (url === CUT_PAGE) {
+      return Response.json({ kind: "page", source: "generic", via: "impersonate", canonical_url: url, title: "A paid story", markdown: "The first paragraph of a paid story.", cut_by_paywall: true, truncated: false, offset: 0, notes: [], ...base });
     }
     if (url === SHELL_PAGE) {
       return Response.json({ error: "upstream_shell", detail: 'the page is only a JavaScript shell ("Please wait..."), also in the browser' }, { status: 502 });
