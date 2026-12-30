@@ -20,9 +20,9 @@ import { joinedRead } from "./prewarm.ts";
  * lookout's expert): it asks porchkit's `POST /read` (its decision docs/decisions/read.md is the contract) and hands
  * the model compact text, never porchkit's JSON: a post with its images as IMAGE BLOCKS (fetched with the token, never
  * shown as a URL or a key), each video's probe lines, transcript, song, poster and sheet; a page as markdown, with how
- * to read on when cut; raw text; an account. At most `MAX_READ_IMAGES` images per call. An answer that holds nothing
- * (a JavaScript shell porchkit let through, a page with no text) is an error there, never a page. What shuvi adds
- * around it, here:
+ * to read on when cut, and a line above the text when the site's paywall cut it; raw text; an account. At most
+ * `MAX_READ_IMAGES` images per call. An answer that holds nothing (a JavaScript shell porchkit let through, a page
+ * with no text) is an error there, never a page. What shuvi adds around it, here:
  *
  *   - its wording (client.ts `SHUVI_WORDING`: "the home relay", "the owner's home connection", the song line's
  *     "(song_send plays it)");
@@ -30,11 +30,12 @@ import { joinedRead } from "./prewarm.ts";
  *     (`SAVEABLE_NOTE`);
  *   - THE PREWARM'S JOIN: read_link's request goes through `joinedRead` (prewarm.ts), so a prewarm of the same link
  *     in flight is waited for, and identical calls share one request;
- *   - ITS ERRORS where the chat's policy enables her browser: `unavailable`, `upstream_failed`, `upstream_timeout`
- *     and `upstream_shell` say to try the link with browser_open (her own, signed-in browser) before telling anyone
- *     it can't be read (client.ts `READ_BROWSER_HINT`): read_link is anonymous, and a post Threads shows only to
- *     some audiences, say, opens there. `rate_limited` never does (the browser is on the same home IP), nor do the
- *     other codes, nor any error elsewhere (save_link, an image read back, the prewarm's log);
+ *   - ITS ERRORS where the chat's policy enables her browser: `unavailable`, `upstream_failed`, `upstream_timeout`,
+ *     `upstream_shell` and `upstream_blocked` (a site that blocks automated readers, Reuters say) say to try the link
+ *     with browser_open (her own, signed-in browser) before telling anyone it can't be read (client.ts
+ *     `READ_BROWSER_HINT`): read_link is anonymous, and a post Threads shows only to some audiences, say, opens
+ *     there. `rate_limited` never does (the browser is on the same home IP), nor do the other codes, nor any error
+ *     elsewhere (save_link, an image read back, the prewarm's log);
  *   - the call's signal (`currentCall`): a read auto-read or a stop gives up on aborts porchkit's requests.
  *
  * AUTO-READ (autoread.ts) calls this same read_link, its handler through the turn's boundary, before the driver

@@ -333,9 +333,10 @@ export interface BrowseSituation {
 }
 
 /**
- * What read_link's `unavailable`, `upstream_failed`, `upstream_timeout` and `upstream_shell` add where the chat's policy enables the
- * browser (the shared read_link's `retryHint`). Never for `rate_limited` (a budget, or the site's backoff): the browser goes out on the same home IP, and
- * opening the link at once would make the site trust that IP even less.
+ * What read_link's `unavailable`, `upstream_failed`, `upstream_timeout`, `upstream_shell` and `upstream_blocked` add
+ * where the chat's policy enables the browser (the shared read_link's `retryHint`). Never for `rate_limited` (a budget,
+ * or the site's backoff): the browser goes out on the same home IP, and opening the link at once would make the site
+ * trust that IP even less.
  */
 export const READ_BROWSER_HINT =
   "Your own browser (browser_open) is signed in to your own accounts: try opening the link there before telling anyone it can't be read, and say it can't be read only if the browser can't show it either. Don't guess at what it says.";
@@ -393,12 +394,13 @@ export function describeSongPreview(e: unknown, by: "track" | "link" = "track"):
  * `describe` for `POST /read` (read_link, save_link, the prewarm's log): the same sentences, said of a link
  * rather than a video where they differ (a login wall, the budget, a type it does not read).
  *
- * `upstream_shell` (a JavaScript shell, even in porchkit's browser) is `READ_SHELL`.
+ * `upstream_shell` (a JavaScript shell, even in porchkit's browser) is `READ_SHELL`; `upstream_blocked` (the site
+ * answered a bot check, which is not a login) is `READ_BLOCKED`.
  *
  * `browser`: read_link's, in a chat whose policy enables her browser. `unavailable`, `upstream_failed`,
- * `upstream_timeout` and `upstream_shell` then end with `READ_BROWSER_HINT` (and `unavailable` no longer says links
- * are only ever read anonymously: `READ_UNAVAILABLE_ANON`); every other code, and every text without `browser`, is
- * unchanged.
+ * `upstream_timeout`, `upstream_shell` and `upstream_blocked` then end with `READ_BROWSER_HINT` (and `unavailable` no
+ * longer says links are only ever read anonymously: `READ_UNAVAILABLE_ANON`); every other code, and every text without
+ * `browser`, is unchanged.
  */
 export function describeRead(e: unknown, opts: { browser?: boolean } = {}): string {
   return describeReadShared(e, { wording: SHUVI_WORDING, ...(opts.browser ? { retryHint: READ_BROWSER_HINT } : {}) });

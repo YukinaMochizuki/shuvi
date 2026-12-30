@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { textOf, type ToolResult } from "agent-runtime";
+import { CUT_BY_PAYWALL, READ_BLOCKED } from "agent-runtime/tools/porchkit";
 import { runTurn } from "../src/agent/turn.ts";
 import { enabledCapabilities } from "../src/capabilities/index.ts";
 import { READ_ANON_BROWSER_SENTENCE, READ_ANON_SENTENCE, readSection } from "../src/capabilities/media/index.ts";
@@ -16,7 +17,7 @@ import { recordBatch } from "../src/server/poller.ts";
 import type { Db } from "../src/store/db.ts";
 import { claimTurn } from "../src/store/turns.ts";
 import { FakeHangar } from "./fake-hangar.ts";
-import { FakePorchkit, LONG_HTML, LONG_MARKDOWN, LONG_PAGE, RAW_JSON, REDDIT_POST, SHELL_PAGE, SHELL_TEXT_PAGE, SHORT_PAGE, TIKTOK_BARE, TIKTOK_PROFILE, TINY_JPEG, X_POST } from "./fake-porchkit.ts";
+import { BLOCKED_PAGE, CUT_PAGE, FakePorchkit, LONG_HTML, LONG_MARKDOWN, LONG_PAGE, RAW_JSON, REDDIT_POST, SHELL_PAGE, SHELL_TEXT_PAGE, SHORT_PAGE, TIKTOK_BARE, TIKTOK_PROFILE, TINY_JPEG, X_POST } from "./fake-porchkit.ts";
 import { dmUpdate, memDb, OWNER, ownerChatId, ownerSays, ScriptedAdapter, type Step } from "./helpers.ts";
 
 const fakes: { stop(): void }[] = [];
@@ -331,6 +332,38 @@ describe("porchkit's errors, as the model reads them", () => {
   });
 });
 
+describe("a news site that gives less than the article", () => {
+  const readOne = async (url: string) => {
+    const p = porch();
+    const db = memDb();
+    ownerSays(db, "read this");
+    const a = await dmTurn(db, p.env({ SHUVI_WEB: "off" }), [{ tool: "read_link", args: { url } }, { tool: "pass" }]);
+    return a.toolResults[0]!.result;
+  };
+
+  test("an article its paywall cut is read, with the warning above its text", async () => {
+    const r = await readOne(CUT_PAGE);
+    expect(r.isError).toBeFalsy();
+    const t = text(r);
+    expect(t).toContain(CUT_BY_PAYWALL);
+    expect(t.indexOf(CUT_BY_PAYWALL)).toBeLessThan(t.indexOf("The first paragraph of a paid story."));
+  });
+
+  test("a whole article has no such warning", async () => {
+    expect(text(await readOne(SHORT_PAGE))).not.toContain(CUT_BY_PAYWALL);
+  });
+
+  test("a bot check is an error of its own, never called a login, and points to browser_open where the chat has it", async () => {
+    const r = await readOne(BLOCKED_PAGE); // the DM has her browser
+    expect(r.isError).toBe(true);
+    expect(text(r)).toStartWith(READ_BLOCKED);
+    expect(text(r)).toEndWith(READ_BROWSER_HINT);
+    const blocked = new PorchkitError(502, "upstream_blocked", "the site answered a bot check instead of the page");
+    expect(describeRead(blocked)).toStartWith(READ_BLOCKED);
+    expect(describeRead(blocked)).not.toContain("browser_open");
+  });
+});
+
 describe("read_link's errors where the chat has her browser", () => {
   const failed = new PorchkitError(502, "upstream_failed", "the site answered 500.");
   const slow = new PorchkitError(504, "upstream_timeout", "no answer within 90s.");
@@ -349,7 +382,7 @@ describe("read_link's errors where the chat has her browser", () => {
     );
     expect(describeRead(walled, { browser: false })).toBe(describeRead(walled));
     expect(describeRead(walled, { browser: true })).toBe(
-      "read_link couldn't read this link: it reads anonymously, without anyone's account, and the site shows it only behind a login or to some audiences, or it is private, removed or region-locked. " +
+      "read_link couldn't read this link: it reads anonymously, without anyone's account, and the site refused. It may be behind a login or shown only to some audiences, private, removed or region-locked, or the site may refuse automated readers. " +
         "(The site said: the Threads post page says the post is restricted for some audiences and cannot be seen logged out (porchkit is anonymous).) " +
         "Your own browser (browser_open) is signed in to your own accounts: try opening the link there before telling anyone it can't be read, and say it can't be read only if the browser can't show it either. Don't guess at what it says.",
     );
