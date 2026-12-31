@@ -546,3 +546,11 @@ export function kvGet(db: Db, key: string): string | undefined {
 export function kvSet(db: Db, key: string, value: string): void {
   db.insert(kv).values({ key, value }).onConflictDoUpdate({ target: kv.key, set: { value } }).run();
 }
+
+/**
+ * When the owner last stopped a chat from the control bot (`/stop <chat>`), in ms: that command is no event of the
+ * chat's log, as `/stop` in the chat is, so what goes on in a chat with no turn running is told of it here.
+ */
+const stopKey = (chatId: number) => `chat_stop:${chatId}`;
+export const noteChatStop = (db: Db, chatId: number, at: number): void => kvSet(db, stopKey(chatId), String(at));
+export const chatStoppedAt = (db: Db, chatId: number): number => Number(kvGet(db, stopKey(chatId)) ?? 0);

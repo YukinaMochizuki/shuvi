@@ -29,7 +29,12 @@
  *      `chat-<id>`; the browser's prompt section and tools are offered; then the owner asks for a screenshot:
  *      browser_send queues it and the sender sends it to the DM as a photo, exactly once; then a canvas game: the
  *      answer's hint says it is drawn, a grid screenshot, and browser_pointer at the Start button, which the model
- *      sees hit (the situation, the target, the screenshot and close-up as images)
+ *      sees hit (the situation, the target, the screenshot and close-up as images); then a flow on a made-up site:
+ *      browser_flows, browser_flow (waited for by several calls) stopping before it is done, and the model going on
+ *      in the same window with a browser_snapshot
+ *   3a. a turn cut off while its flow runs, on a cold runner: a /stop, and a SIGTERM whose drain runs out; porchkit is
+ *      told to end the run both times, and after the restart the turn run again is told what became of that run,
+ *      starting none; a /stop before the start was answered, and one after the turn ended with its flow still going
  *   3b. a TikTok profile's link (porchkit's `account` answer): auto-read hands the model the profile (name, handle,
  *      counts, bio) and its avatar as an image; then a page that is only a JavaScript shell (502 `upstream_shell`):
  *      read_link's error says so and points to browser_open (the DM has her browser), never a page
@@ -41,7 +46,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb } from "../src/store/db.ts";
 import { FakeHangar } from "../test/fake-hangar.ts";
-import { CANVAS, FakePorchkit, LONG_HTML, LONG_MARKDOWN, LONG_PAGE, SHELL_PAGE, SHOP, SHOP_ITEM, TIKTOK_PROFILE, X_POST } from "../test/fake-porchkit.ts";
+import { CANVAS, FakePorchkit, FLOW, FLOW_PAGE, FLOW_SITE, flowStopped, LONG_HTML, LONG_MARKDOWN, LONG_PAGE, SHELL_PAGE, SHOP, SHOP_ITEM, TIKTOK_PROFILE, X_POST } from "../test/fake-porchkit.ts";
 import { dmUpdate, FakeTelegram, OWNER } from "../test/helpers.ts";
 
 const t0 = Date.now();
@@ -88,6 +93,8 @@ const bodies: string[] = [];
 let toolsOffered: string[] = [];
 let postResult = "";
 let pointerResult = "";
+let flowResult = "";
+let retriedResult = "";
 let readsWhenFirstTool = -1;
 /** What the model says once it has the post (each scenario its own, so "exactly once" holds per scenario). */
 let postReply = (n: number) => `A post by Example Person; I looked at ${n} image(s).`;
@@ -106,6 +113,13 @@ const SCRIPT: Array<[RegExp, (text: string) => Response]> = [
   [/sent only an empty shell/, (t) => say(`Shell: ${t.includes("browser_open") ? "try the browser" : "no hint"}.`)],
   [/what is on this page/, () => use("read_link", { url: SHELL_PAGE })],
   [/Account on TikTok: Example Dancer \(@example_dancer\)/, (t) => say(`Profile: ${t.includes("12,345 followers") && t.includes("Dancing, made up for tests.") ? "had it" : "did not have it"}, ${t.split('"type":"image"').length - 1} image(s).`)],
+  [/Title: Find - Example Social/, () => say("Found them, the last one by hand.")],
+  [/stopped before it was done: something it needed was not on the page/, (t) => ((flowResult = t), use("browser_snapshot", {}))],
+  [/find_people: Find people by what they do/, () => use("browser_flow", { site: FLOW_SITE, flow: FLOW, args: { query: "example potters" } })],
+  [/The flow is still running/, () => say("It is still going.")],
+  [/This message was being answered before/, (t) => ((retriedResult = t), say("Went on after the restart."))],
+  [/find me some example (weavers|glaziers|joiners|dyers)/, (t) => use("browser_flow", { site: FLOW_SITE, flow: FLOW, args: { query: `example ${/example (\w+)/.exec(t)![1]}` } })],
+  [/find me some example potters/, () => use("browser_flows", {})],
   [/Under the pointer: canvas/, (t) => ((pointerResult = t), say("Started the game."))],
   [/Screenshot of Canvas game/, () => use("browser_pointer", { action: "click", x: 150, y: 125 })],
   [/Hint: page: canvas-heavy/, () => use("browser_screenshot", { grid: true })],
@@ -375,13 +389,77 @@ check(pointerResult.includes('Changed: canvas \\"\\" (+1') && pointerResult.incl
 check((pointerResult.match(/"type":"image"/g) ?? []).length === 2, "the pointer's screenshot and close-up reached the model as images");
 await until("the turn to close", turnsIdle);
 
+porch.flows.waits = 3;
+porch.flows.holdMs = 500;
+porch.flows.outcome = flowStopped("not_found");
+tg.updates.push(dmUpdate(9, "find me some example potters"));
+await replied("Found them, the last one by hand.", "the turn ran a flow and went on by hand where it stopped");
+const flowRun = porch.flows.runs.get("run1");
+check(porch.flows.runs.size === 1 && flowRun?.session === `chat-${dmChat}` && flowRun.args.query === "example potters", "one run, in the chat's own session, with the model's arguments");
+check(porch.of("/browse/flows/runs/run1").length === 4, `waited for by repeated calls (${porch.of("/browse/flows/runs/run1").length})`);
+check(flowResult.includes("Already found: 1 result.") && flowResult.includes("browser_snapshot before anything else"), "the model read what it had found, and to go on with a snapshot first");
+check(porch.browse.sessions.get(`chat-${dmChat}`)?.at(-1) === FLOW_PAGE && porch.of(actPath).at(-1)!.body.action === "snapshot", "the snapshot was of the same window, where the flow left it");
+check(!serverOut.includes("example potters") && !serverOut.includes("Example Potter"), "neither the query nor a result is in the server's output");
+await until("the turn to close", turnsIdle);
+
+// ---- 3a. a turn cut off while its flow runs: /stop, then a drain's deadline (the runner is a cold child) ---
+porch.flows.waits = 1000;
+porch.flows.holdMs = 50_000; // as porchkit does: the stop comes in the middle of a held wait
+porch.flows.starts.length = 0; // no gap to wait out
+tg.updates.push(dmUpdate(10, "find me some example weavers"));
+await until("the flow to run", () => porch.of("/browse/flows/runs/run2").length > 0);
+const stoppedTurn = lastTurn();
+const turnStatus = (id: number) => (db.$client.query("select status from turns where id = ?").get(id) as { status: string }).status;
+tg.updates.push(dmUpdate(11, "/stop"));
+await until("the stopped turn's flow to be cancelled", () => porch.flows.runs.get("run2")!.done, 5_000);
+await until("the turn to close", turnsIdle);
+check(turnStatus(stoppedTurn) === "stopped" && porch.flows.runs.get("run2")!.outcome!.reason === "cancelled", "/stop during a flow: the turn stopped, and porchkit was told to end the run");
+
+server!.kill("SIGTERM");
+check((await server!.exited) === 0, "the server stopped");
+await startServer({ SHUVI_DRAIN_SEC: "1" });
+porch.flows.starts.length = 0;
+tg.updates.push(dmUpdate(12, "find me some example glaziers"));
+await until("the flow to run", () => porch.of("/browse/flows/runs/run3").length > 0);
+server!.kill("SIGTERM");
+check((await server!.exited) === 0, "the server drained to its deadline during a flow");
+check(porch.flows.runs.get("run3")!.done, "the run was cancelled before it exited");
+porch.flows.starts.length = 0; // a second start would not be refused
+await startServer();
+await replied("Went on after the restart.", "the turn run again was told of the run it had started");
+check(porch.flows.runs.size === 3 && retriedResult.includes("run run3, cancelled: nothing of it is left."), `no second run was started without a word, and it was told what became of the first (${porch.flows.runs.size} runs in all)`);
+await until("the turn to close", turnsIdle);
+
+porch.flows.startMs = 60_000; // the stop comes before the start is answered: no run id was ever read
+porch.flows.starts.length = 0;
+tg.updates.push(dmUpdate(13, "find me some example joiners"));
+await until("the flow to start", () => porch.flows.runs.has("run4"));
+tg.updates.push(dmUpdate(14, "/stop"));
+await until("the run whose start was not answered to be cancelled", () => porch.flows.runs.get("run4")!.done, 5_000);
+await until("the turn to close", turnsIdle);
+log("ok  /stop before the start was answered: the session's run was ended");
+porch.flows.startMs = 0;
+
+server!.kill("SIGTERM");
+check((await server!.exited) === 0, "the server stopped");
+await startServer({ SHUVI_BROWSER_FLOW_WAIT_SEC: "1" });
+porch.flows.holdMs = 500;
+porch.flows.starts.length = 0;
+tg.updates.push(dmUpdate(15, "find me some example dyers"));
+await replied("It is still going.", "a flow longer than the wait is left running");
+await until("the turn to close", turnsIdle);
+check(!porch.flows.runs.get("run5")!.done, "it goes on after its turn ended");
+tg.updates.push(dmUpdate(16, "/stop"));
+await until("the run left going to be cancelled", () => porch.flows.runs.get("run5")!.done, 5_000);
+log("ok  /stop with no turn running: the flow left going was ended");
+
 // ---- 3b. a TikTok profile (an `account` answer), then a JavaScript shell (`upstream_shell`) ---------------
 const readsBeforeProfile = porch.of("/read").length;
-tg.updates.push(dmUpdate(9, `who is this? ${TIKTOK_PROFILE}`));
+tg.updates.push(dmUpdate(17, `who is this? ${TIKTOK_PROFILE}`));
 await replied("Profile: had it, 1 image(s).", "auto-read handed the model the profile, counts and bio, and its avatar as an image");
 check(!bodies.some((b) => b.includes('\\"kind\\":\\"account\\"') || b.includes('"kind":"account"')), "porchkit's JSON did not reach the model");
 await until("the turn to close", turnsIdle);
-tg.updates.push(dmUpdate(10, `what is on this page ${SHELL_PAGE}`));
+tg.updates.push(dmUpdate(18, `what is on this page ${SHELL_PAGE}`));
 await replied("Shell: try the browser.", "a JavaScript shell is an error saying so, pointing to browser_open");
 const shellReads = porch.of("/read").slice(readsBeforeProfile).map((c) => c.body);
 check(shellReads.some((b) => b.url === SHELL_PAGE && b.speculative === undefined), `read_link asked porchkit for the shell page (${JSON.stringify(shellReads)})`);
