@@ -73,7 +73,8 @@ describe("the capability", () => {
     const on = enabledCapabilities(p.env());
     expect(on.some((c) => c.capability.id === "browser")).toBe(true);
     expect(browser.always).toBeUndefined();
-    expect(browser.ownerOnly).toBeUndefined(); // browser_save, which writes to the computer, is the computer's
+    expect(browser.ownerOnly).toEqual(["browser_flow_lift"]); // browser_save, which writes to the computer, is the computer's
+    expect(browser.delegable).toBeUndefined();
 
     const policy = policyOf(`
 chats:
@@ -125,6 +126,11 @@ chats:
       "browser_downloads",
       "browser_send",
       "browser_upload",
+      "browser_flows",
+      "browser_flow",
+      "browser_flow_wait",
+      "browser_flow_cancel",
+      "browser_flow_lift",
     ]);
   });
 });
@@ -828,7 +834,7 @@ chats:
   });
 
   test("refusals porchkit makes before the desktop give the approval back: each code", async () => {
-    expect([...DID_NOTHING].sort()).toEqual(["bad_ref", "bad_request", "busy", "button_required", "covered", "dialog_open", "egress_refused", "forbidden", "owner_only", "ref_required", "stale_page", "takeover", "target_changed", "unauthorized"]);
+    expect([...DID_NOTHING].sort()).toEqual(["bad_ref", "bad_request", "busy", "button_required", "covered", "dialog_open", "egress_refused", "flow_running", "forbidden", "owner_only", "ref_required", "stale_page", "takeover", "target_changed", "unauthorized"]);
     const p = porch();
     const db = memDb();
     const { chat, t, id } = await approvedAtCheckout(db, p);

@@ -71,7 +71,7 @@ bun scripts/e2e-jobs.ts      # schedules, callback and expired jobs, inbound POS
 bun scripts/e2e-computer.ts  # each chat's computer on a fake Hangar: exec, a background job, a secret-gated exec, an owner grant, personal info
 bun scripts/e2e-groups.ts    # a group: triggers, unseen messages, owner-only refusal, an unknown group added
 bun scripts/e2e-media.ts     # videos from links on a fake porchkit: a prewarmed read, a probe, sheets of a link, a fetch into ~/inbox
-bun scripts/e2e-read.ts      # reading links on the same fakes (read_link, save_link, the prewarm), and her browser: open a page, click
+bun scripts/e2e-read.ts      # reading links on the same fakes (read_link, save_link, the prewarm), and her browser: open a page, click, a flow
 bun scripts/e2e-drain.ts     # SIGTERM drains: a running turn finishes and is delivered, exit 0; the deadline stops and retries
 bun scripts/e2e-warm.ts      # warm runners on: a chat's turns on one resident CLI, re-warm on a home/ edit, /stop, restarts; timings
 bun scripts/console-fixture.ts  # the console over made-up fixture data, on 127.0.0.1:8787, to look at
@@ -184,6 +184,15 @@ coordinates (`browser_pointer`), marked or gridded screenshots, `browser_zoom`, 
 `browser_wait_for`, `browser_hover` and `browser_select` (`src/capabilities/browser/pointer.ts`); every answer
 starts with what her action did and porchkit's hints about the page (`look.ts`), and a pointer action on a
 checkout needs the owner's approval as a click does.
+Where porchkit has a written flow for a task on a site (a search, say), she can have it run by itself in the chat's
+window instead: `browser_flows` lists them, `browser_flow` starts one and waits for its results (up to
+`SHUVI_BROWSER_FLOW_WAIT_SEC`, default 180; then `browser_flow_wait` or `browser_flow_cancel`). porchkit caps each
+site's runs. When a flow stops early she goes on in the same window herself; at a captcha or a sign-in or
+verification screen or an account warning she sends the owner the live view link instead. A site halted for one runs
+no flow until he has looked: his press on a card in the control bot lifts it (`browser_flow_lift`). A `/stop` cancels
+the chat's running flow, also one left going after its turn ended, and a turn answered again after a restart does not
+start a second one without a word: it gets the run it had started, or is told what became of it
+(`src/capabilities/browser/flows.ts`, `halt.ts`, `flow-runs.ts`).
 
 ## The world model (lookout)
 

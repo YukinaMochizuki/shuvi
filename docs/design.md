@@ -498,7 +498,13 @@ Where a forward came from and the text being replied to are recorded as event fi
   It only changes what the model is given: the framework still never speaks (§1, 5).
 - **Her own browser** goes through porchkit too (`src/capabilities/browser/`): a real Chrome on the
   owner's home machine, signed in to accounts made for her, driven step by step through `/browse` with
-  generic tools (no per-site scripts), one window per chat. Unlike reading, it is not anonymous and not
+  generic tools (shuvi holds no per-site scripts), one window per chat; a task porchkit has a written flow for
+  can run there by itself, within porchkit's cap for the site, and when it stops early she goes on in the same
+  window, except at a captcha, a sign-in, a verification or an account warning, which is the owner's: a site halted
+  for one runs no flow until he presses a card saying he has looked (`halt.ts`). The server, not the runner child,
+  cancels the run of a turn that was stopped, and a turn run again gets the run it had started, or is told
+  what became of it before a new one starts (`flow-runs.ts`;
+  `src/capabilities/browser/flows.ts`). Unlike reading, it is not anonymous and not
   limited to reading: a chat whose policy enables `browser` may have her act on a site, anyone there may
   ask, and the owner watches or takes over from a live view. Money never moves without him: porchkit
   refuses the action that may place an order (a final-step button anywhere; on a checkout page any button,
@@ -562,7 +568,8 @@ stickers:
   in the transaction that handles the batch, as the main poller does (src/control/bot.ts).
   - `/status`: running turns (chat, how long, pid), turns that failed in the last day with their error,
     outbound rows still pending, and the deployed commit.
-  - `/stop <chat>`: stop that chat's turn, with the same semantics as `/stop` in the chat.
+  - `/stop <chat>`: stop that chat's turn, with the same semantics as `/stop` in the chat (a browser
+    flow left going there ends too).
   - `/turn <id>`: one paragraph on a turn, and its link in the console.
   - `/model <chat>`: a card to switch that chat's model (below); `/model <chat> <provider>/<model>
     lossless|lossy|clean` switches with no card and replies with the result.

@@ -10,7 +10,7 @@ import { stopTurn } from "../server/commands.ts";
 import type { SignalTurn } from "../server/spawn.ts";
 import { markControlFailed, markControlSent, pendingControl, queueHtmlReply, queueReply, raiseAlert, approvalCard, cardMessage, type ControlMessage } from "../store/control.ts";
 import type { Db } from "../store/db.ts";
-import { allChats, getChat, kvGet, kvSet, type Speaker } from "../store/events.ts";
+import { allChats, getChat, kvGet, kvSet, noteChatStop, type Speaker } from "../store/events.ts";
 import { approvals, chatEvents, OUTBOUND_KINDS, turns } from "../store/schema.ts";
 import { chatLabel, IMMEDIATE, runningTurns } from "../store/turns.ts";
 import { answerApproval, cardKeyboard, getApproval, parseCallback } from "./approvals.ts";
@@ -28,7 +28,8 @@ const LOGIN_OFF = "Signing in from here is not available in this process.";
  *
  *   /status          running turns, recently failed turns, outbound rows still pending, the deployed commit
  *   /stop <chat>     stop that chat's turn, exactly as `/stop` in the chat does (server/commands.ts
- *                    `stopTurn`); <chat> is the chat number /status shows, or its Telegram id
+ *                    `stopTurn`), and end a browser flow left going there (store/events.ts `noteChatStop`, read by
+ *                    the browser's loop); <chat> is the chat number /status shows, or its Telegram id
  *   /policy [chat]   the policy in effect, in words (policy/view.ts): every chat, or one in detail with
  *                    what is off; <chat> is the number /policy shows, or the Telegram id. Telegram HTML,
  *                    queued as `reply_html` rows, one per message
@@ -251,8 +252,9 @@ function handleUpdate(db: Db, u: Update, deps: ControlDeps, out: Handled): void 
   if (name === "stop") {
     const chat = findChat(db, arg);
     if (!chat) return queueReply(db, key, arg ? `No chat ${arg}. /status lists the chats with running turns.` : "Usage: /stop <chat>");
+    noteChatStop(db, chat.id, now);
     const stopped = stopTurn(db, chat.id, currentSeq(db), (pid, start) => out.signals.push({ pid, start }));
-    return queueReply(db, key, stopped ? `Stopping turn ${stopped.id} in ${chatLabel(chat)}.` : `No turn is running in ${chatLabel(chat)}.`);
+    return queueReply(db, key, stopped ? `Stopping turn ${stopped.id} in ${chatLabel(chat)}.` : `No turn is running in ${chatLabel(chat)}. If a browser flow is still going there, it is being ended.`);
   }
   if (name === "turn") return queueReply(db, key, /^\d+$/.test(arg) ? turnSummary(db, Number(arg), deps.timeZone) : "Usage: /turn <id>");
   const failed = (error: string) => queueReply(db, key, `/${name} failed: ${error}`);
