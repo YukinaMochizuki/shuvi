@@ -67,6 +67,15 @@ import {
  *                                                    ≤ 10 per session); act {action: "upload", files: [id], ref?}
  *                                                    sets it on a file input, or arms the next file chooser
  *   DELETE /browse/sessions/<session>                close that window
+ *   GET  /browse/flows                               the sites and their written flows, each site's runs and halt
+ *   POST /browse/sessions/<session>/flows {site, flow, args}
+ *                                                    start one in that window: 202 {run}; until it ends, every other
+ *                                                    act there is 409 `flow_running`
+ *   GET  /browse/flows/runs/<run>?wait=<0..60>       how it stands, held until it is done or the seconds pass;
+ *                                                    kept for about an hour after its end
+ *   DELETE /browse/sessions/<s>/flows                end the session's run, whichever it is
+ *   DELETE /browse/flows/runs/<run>                  end it; answered once it has ended
+ *   POST /browse/flows/halts/<site>/lift {owner: true, since}  lift a site's halt (the one of `since`), the owner's alone
  *
  * Errors are `{error, detail, ...}`; `PorchkitError` carries them, and `describe` turns one into a plain
  * sentence for the model (what happened, what to do). A URL porchkit answered with (a sheet's) is fetched
@@ -291,6 +300,52 @@ export interface BrowseBox {
   h: number;
 }
 
+/** A site's flows, and how many more may run there (`GET /browse/flows`). */
+export interface FlowSite {
+  site: string;
+  /** Runs started in the last 24 hours, whatever their end, and the most there may be. */
+  runs_24h: number;
+  cap: number;
+  gap_seconds: number;
+  /** When the next run may start, UTC (`2027-01-15T08:02:00Z`); null: now. */
+  next_at?: string | null;
+  /** `reason`: `captcha`, `screen:<name>`, or `unfinished` (porchkit was cut off during a run). `since`: UTC. */
+  halted?: { reason?: string | null; since?: string | null } | null;
+  flows: { flow: string; version?: number | string | null; summary?: string | null; args?: Record<string, { type?: string | null; required?: boolean | null; minimum?: number | null }> | null }[];
+}
+
+/** How a flow ended. `reason` when stopped: capabilities/browser/flows.ts `WHY` lists them. */
+export interface FlowOutcome {
+  status: "ok" | "degraded" | "stopped" | string;
+  result?: unknown[] | null;
+  /** Stopped: what it had collected by then. */
+  partial?: unknown[] | null;
+  reason?: string | null;
+  /** One plain sentence; it may name an element, never the query or a result. On `ok` and `degraded`: a note. */
+  detail?: string | null;
+  /** The place in the site's map where it stopped. */
+  at?: string | null;
+  done?: unknown[] | null;
+  /** What ended the collecting. */
+  stopped_by?: "limit" | "end" | "time" | string | null;
+  /** Entries it could not read, and fields empty in every entry. */
+  skipped?: number | null;
+  empty_fields?: string[] | null;
+  route?: string[] | null;
+  seed?: number | null;
+  /** The site takes no more flows until the owner has its halt lifted. */
+  halts_site?: boolean | null;
+}
+
+export interface FlowRun {
+  run: string;
+  site: string;
+  flow: string;
+  session: string;
+  state: "running" | "done" | string;
+  outcome?: FlowOutcome | null;
+}
+
 /** What was under a point (pointer; also on a 403 `approval_required` and a 409 `target_changed`). */
 export interface BrowseTarget {
   role?: string | null;
@@ -487,6 +542,38 @@ export class Porchkit extends SharedPorchkit {
   async browseClose(session: string): Promise<void> {
     if (!BROWSE_SESSION.test(session)) throw new PorchkitError(0, "bad_request", "a session id porchkit does not take");
     await this.call("DELETE", `/browse/sessions/${session}`);
+  }
+
+  async browseFlows(): Promise<FlowSite[]> {
+    return (await this.json<{ sites?: FlowSite[] }>("GET", "/browse/flows")).sites ?? [];
+  }
+
+  browseFlowStart(session: string, body: { site: string; flow: string; args: Record<string, unknown> }): Promise<{ run: string; state: string }> {
+    if (!BROWSE_SESSION.test(session)) throw new PorchkitError(0, "bad_request", "a session id porchkit does not take");
+    return this.json("POST", `/browse/sessions/${session}/flows`, body);
+  }
+
+  /** How a run stands, held by porchkit for up to `wait` seconds (0–60) while it is still running. */
+  browseFlowRun(run: string, wait: number, signal?: AbortSignal): Promise<FlowRun> {
+    return this.json("GET", `/browse/flows/runs/${encodeURIComponent(run)}?wait=${wait}`, undefined, signal);
+  }
+
+  async browseFlowCancel(run: string): Promise<void> {
+    await this.call("DELETE", `/browse/flows/runs/${encodeURIComponent(run)}`);
+  }
+
+  /** End whatever run `session` has, a start still under way included; nothing to end is no error. An older porchkit: 404 or 405. */
+  async browseFlowCancelSession(session: string): Promise<void> {
+    if (!BROWSE_SESSION.test(session)) throw new PorchkitError(0, "bad_request", "a session id porchkit does not take");
+    await this.call("DELETE", `/browse/sessions/${session}/flows`);
+  }
+
+  /**
+   * Lift a site's halt: only ever on the owner's own call (`owner: true` says so), and only the halt of `since`
+   * (`FlowSite.halted`'s own text): another one by now is 409 `halt_changed`, with its `reason` and `since`; none by now is no error.
+   */
+  async browseFlowLift(site: string, since: string): Promise<void> {
+    await this.call("POST", `/browse/flows/halts/${encodeURIComponent(site)}/lift`, { owner: true, since });
   }
 
   /** Bytes [start, end] (inclusive) of a fetched file, its total size and its media type. */

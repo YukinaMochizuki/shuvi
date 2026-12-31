@@ -78,6 +78,22 @@ import { createHash } from "node:crypto";
  *                       "delta"` and a page text that says nothing changed (`DELTA_NOTHING`, then the URL and
  *                       title); with `whole: true` (porchkit's flag) it answers the whole page instead.
  *
+ *   /browse/flows       one made-up site (`FLOW_SITE`) with one flow (`FLOW`: `query`, `limit?`), kept in `flows`:
+ *                       `GET /browse/flows`; `POST /browse/sessions/<s>/flows` starts a run (202 `{run, state}`), or
+ *                       refuses it uncounted: 404 not_found, 400 bad_request (no `query` or a blank one, `limit` below 1, an unknown argument), 409
+ *                       site_halted, flow_running (`what`: session or site), 429 flow_limit (`what`: cap or gap,
+ *                       `retry_after`); `GET /browse/flows/runs/<run>?wait=` answers `running` for the run's first
+ *                       `flows.waits` waits, each held at most `flows.holdMs`, then `done` with `flows.outcome`
+ *                       (which halts the site when it says `halts_site`); a `wait=0` read advances nothing.
+ *                       `DELETE` ends it as `cancelled`, and `DELETE /browse/sessions/<s>/flows` whatever run the
+ *                       session has; `POST /browse/flows/halts/<site>/lift` needs `owner: true` (403 owner_only) and
+ *                       the halt's `since` (409 halt_changed; 400 without one). A start under way (`flows.underWayMs`)
+ *                       when its session's run is ended is 409 flow_cancelled, uncounted; `flows.runnable = false`:
+ *                       503 unavailable on a start alone. While a run holds a session, any act on it and closing it is 409
+ *                       flow_running (`run`). A run leaves its window on `FLOW_PAGE`. `flows.offered = false`: an
+ *                       older porchkit without these routes (404 not_found, "Not Found"); `flows.readable = false`:
+ *                       one whose record of the runs is broken; `cutOffFlow()`: a restart in the middle of the run.
+ *
  * Errors by URL (any endpoint but /browse): one containing `private` is 422 unavailable, `busy` 429 (Retry-After 180),
  * `internal.example` 403 egress_refused, `broken` 502, `slow` 504. `failNext(path, …)` queues one answer for
  * the next call of a path. Every request is recorded (`calls`), with whether it carried the token.
@@ -116,6 +132,10 @@ export const SLOW = "https://slow.example.com/results";
 export const SIGN_IN = "https://club.example.com/sign-in";
 export const PM_MENU_HINT = "password-manager: menu open (only in a screenshot; Escape closes it)";
 export const LOADING_HINT = "page: may still be loading (wait, then read it again)";
+/** The made-up site with a flow, and the page its flow leaves the window on. */
+export const FLOW_SITE = "social.example";
+export const FLOW = "find_people";
+export const FLOW_PAGE = "https://social.example.com/find";
 /** porchkit's hints per page (the fake's own). */
 const PAGE_HINTS: Record<string, string[]> = {
   [CANVAS]: ["page: canvas-heavy"],
@@ -155,6 +175,7 @@ const SHOP_PAGES: Record<string, { title: string; refs: Record<string, [string, 
   [CANVAS]: { title: "Canvas game", refs: { e1: ["canvas", "", null] } },
   [CAPTCHA]: { title: "Just a moment...", refs: { e1: ["checkbox", "I am human", null] } },
   [POPUP_PAGE]: { title: "Cookies", refs: { e1: ["link", "Home", SHOP] } },
+  [FLOW_PAGE]: { title: "Find - Example Social", refs: { e1: ["searchbox", "Find", null], e2: ["link", "Example Potter", null] } },
   [SLOW]: { title: "Results", refs: { e1: ["button", "Apply filter", null] } },
   [SIGN_IN]: { title: "Sign in - Example Club", refs: { e1: ["textbox", "Email", null], e2: ["textbox", "Password", null], e3: ["button", "Sign in", null] } },
   [FORM]: { title: "A long form", refs: { e1: ["textbox", "Name", null], e2: ["combobox", "Country", null], e3: ["button", "Next", null], e4: ["link", "Terms", null] } },
@@ -215,6 +236,67 @@ export interface FakeBrowse {
   watchUrls?: string[];
   /** A size a screenshot's or a PDF's answer claims instead of its own. */
   reportBytes?: number;
+}
+
+/** A flow's outcome when nothing else is said: two people found. */
+export const FLOW_OK = {
+  status: "ok",
+  result: [
+    { name: "Example Potter", handle: "example_potter", followers: 1200 },
+    { name: "Another Potter", handle: "another_potter", followers: null },
+  ],
+  partial: [],
+  reason: null,
+  detail: null,
+  at: null,
+  done: ["go to find", "type the query", "collect the people"],
+  stopped_by: "end",
+  skipped: 0,
+  empty_fields: [],
+  route: ["home", "find"],
+  seed: 4187,
+  halts_site: false,
+};
+/** The outcome of a flow stopped by `reason`, with one person found before. */
+export const flowStopped = (reason: string, more: Record<string, unknown> = {}): Record<string, unknown> => ({
+  ...FLOW_OK,
+  status: "stopped",
+  result: [],
+  partial: [FLOW_OK.result[0]],
+  reason,
+  at: "find",
+  done: ["go to find"],
+  stopped_by: null,
+  ...more,
+});
+
+/** The outcome of a cancelled run: porchkit keeps nothing of what it did or found. */
+export const FLOW_CANCELLED: Record<string, unknown> = { ...flowStopped("cancelled"), detail: "the run was cancelled", partial: [], done: [], route: [], at: null };
+
+/** A time as porchkit writes it: UTC, whole seconds. */
+const utc = (ms: number) => new Date(ms).toISOString().replace(/\.\d+Z$/, "Z");
+
+export interface FakeFlows {
+  offered: boolean;
+  /** False: an older porchkit, which cannot end a session's run without its id (405). */
+  bySession: boolean;
+  /** How long a start's answer takes, once its run is going; how long before that it is still under way. */
+  startMs: number;
+  underWayMs: number;
+  /** False: a desktop too old for flows (503 on a start), while the list and the browser work. */
+  runnable: boolean;
+  /** False: the flows' own record cannot be read (503 on the list and on a start), while the browser works. */
+  readable: boolean;
+  cap: number;
+  gapSeconds: number;
+  /** When each counted run started (ms). */
+  starts: number[];
+  halted: { reason: string; since: string } | null;
+  /** What the next run ends with, how many waits it answers `running` first, and how long it holds each at most. */
+  outcome: Record<string, unknown> | null;
+  waits: number;
+  holdMs: number;
+  runs: Map<string, { session: string; site: string; flow: string; args: Record<string, unknown>; waits: number; outcome: Record<string, unknown> | null; done: boolean; lost?: boolean }>;
 }
 
 /** The desktop's page text of a delta where nothing changed (porchkit_desktop.snapshot's own words). */
@@ -350,6 +432,7 @@ export class FakePorchkit {
   private readonly queued = new Map<string, { status: number; body: Record<string, unknown>; headers?: Record<string, string> }[]>();
   private server: ReturnType<typeof Bun.serve>;
   readonly browse: FakeBrowse = { available: true, takeover: false, google: true, liveUrl: "https://porchkit.example.ts.net:8444/", maxSessions: 3, sessions: new Map(), dialogs: new Map(), downloads: new Map(), uploads: new Map(), armed: new Map(), chosen: new Map(), inputs: new Map(), pointers: [], canvasHits: 0, screenshots: [], selected: new Map(), popupClosed: false };
+  readonly flows: FakeFlows = { offered: true, bySession: true, startMs: 0, underWayMs: 0, runnable: true, readable: true, cap: 30, gapSeconds: 120, starts: [], halted: null, outcome: FLOW_OK, waits: 0, holdMs: 50, runs: new Map() };
 
   constructor(readonly token = FAKE_TOKEN) {
     this.videos.set("https://www.youtube.com/watch?v=abc123def45", {
@@ -453,7 +536,7 @@ export class FakePorchkit {
     const q = this.queued.get(u.pathname)?.shift();
     if (q) return Response.json(q.body, { status: q.status, ...(q.headers ? { headers: q.headers } : {}) });
     if (u.pathname.startsWith("/browse/")) {
-      const answer = this.browseRoute(req.method, u.pathname, body, owner === true);
+      const answer = (await this.flowsRoute(req.method, u, body, owner === true)) ?? this.browseRoute(req.method, u.pathname, body, owner === true);
       if (!this.dropNext.delete(u.pathname)) return answer;
       const half = (await answer.text()).slice(0, 10);
       return new Response(
@@ -615,6 +698,110 @@ export class FakePorchkit {
   }
 
   // ---- /browse --------------------------------------------------------------------------------------------
+
+  /** Sessions whose run was ended while a start may have been under way there. */
+  private readonly cancelledStarts = new Set<string>();
+
+  /** porchkit restarted during a run: its runs are gone, and the site one was on is halted as `unfinished`. */
+  cutOffFlow(): void {
+    if ([...this.flows.runs.values()].some((r) => !r.done)) this.flows.halted = { reason: "unfinished", since: utc(Date.now()) };
+    for (const r of this.flows.runs.values()) Object.assign(r, { done: true, lost: true });
+  }
+
+  /** The flows' routes, and the refusal of any other act in a window a run holds; null: not the flows' to answer. */
+  private async flowsRoute(method: string, u: URL, body: Record<string, unknown>, owner: boolean): Promise<Response | null> {
+    const f = this.flows;
+    const fail = (status: number, error: string, detail: string, more: Record<string, unknown> = {}) => Response.json({ error, detail, ...more }, { status });
+    const parts = u.pathname.split("/").slice(2).map(decodeURIComponent); // after /browse/
+    const start = method === "POST" && parts[0] === "sessions" && parts[2] === "flows";
+    const holding = (session: string) => [...f.runs].find(([, r]) => r.session === session && !r.done)?.[0];
+    if (parts[0] !== "flows" && !start && !(method === "DELETE" && parts[0] === "sessions" && parts[2] === "flows")) {
+      const act = parts[0] === "sessions" && ((method === "POST" && parts[2] === "act") || (method === "DELETE" && parts.length === 2));
+      const run = act ? holding(parts[1]!) : undefined;
+      return run ? fail(409, "flow_running", "a flow is running in this session", { run }) : null;
+    }
+    if (!f.offered) return fail(404, "not_found", "Not Found");
+    if (method === "DELETE" && parts[0] === "sessions") {
+      if (!f.bySession) return fail(405, "method_not_allowed", "Method Not Allowed");
+      this.cancelledStarts.add(parts[1]!);
+      const run = holding(parts[1]!);
+      if (run) Object.assign(f.runs.get(run)!, { done: true, outcome: FLOW_CANCELLED });
+      return new Response(null, { status: 204 });
+    }
+    if (!this.browse.available) return fail(503, "unavailable", "no desktop is configured");
+    const now = Date.now();
+    const recent = f.starts.filter((t) => t > now - 86_400_000);
+    const free = Math.max((recent.at(-1) ?? 0) + f.gapSeconds * 1000, recent.length >= f.cap ? recent[0]! + 86_400_000 : 0);
+    if (!f.readable && (start || (method === "GET" && parts.length === 1))) return fail(503, "unavailable", "the record of the flows' runs cannot be read");
+    if (method === "GET" && parts.length === 1)
+      return Response.json({
+        sites: [
+          {
+            site: FLOW_SITE,
+            runs_24h: recent.length,
+            cap: f.cap,
+            gap_seconds: f.gapSeconds,
+            next_at: free > now ? utc(free) : null,
+            halted: f.halted,
+            flows: [{ flow: FLOW, version: 1, summary: "Find people by what they do", args: { query: { type: "string", required: true }, limit: { type: "integer", required: false, minimum: 1 } } }],
+          },
+        ],
+      });
+    if (start) {
+      const session = parts[1]!;
+      const args = (body.args ?? {}) as Record<string, unknown>;
+      if (body.site !== FLOW_SITE || body.flow !== FLOW) return fail(404, "not_found", "no such flow");
+      if (typeof args.limit === "number" && args.limit < 1) return fail(400, "bad_request", "limit must be at least 1");
+      const unknown = Object.keys(args).filter((k) => k !== "query" && k !== "limit").length;
+      if (unknown) return fail(400, "bad_request", `this flow takes limit, query, and was given ${unknown} it does not`);
+      if (typeof args.query !== "string" || !args.query.trim()) return fail(400, "bad_request", "query must not be blank");
+      if (this.browse.takeover) return fail(409, "takeover", "the owner holds the live view; wait or ask him");
+      if (f.halted) return fail(409, "site_halted", "flows on this site are halted", f.halted);
+      if (holding(session)) return fail(409, "flow_running", "this session has a run", { what: "session" });
+      if ([...f.runs.values()].some((r) => !r.done)) return fail(409, "flow_running", "another session runs a flow on this site", { what: "site" });
+      if (free > now) return fail(429, "flow_limit", "not yet", { what: recent.length >= f.cap ? "cap" : "gap", retry_after: Math.ceil((free - now) / 1000) });
+      if (!this.browse.sessions.has(session) && this.browse.sessions.size >= this.browse.maxSessions) return fail(503, "busy", `${this.browse.maxSessions} sessions are open`);
+      if (!f.runnable) return fail(503, "unavailable", "this desktop's image is too old to run flows");
+      if (f.underWayMs) {
+        this.cancelledStarts.delete(session);
+        await Bun.sleep(f.underWayMs);
+        if (this.cancelledStarts.delete(session)) return fail(409, "flow_cancelled", "the start was cancelled");
+      }
+      f.starts.push(now);
+      const run = `run${f.runs.size + 1}`;
+      f.runs.set(run, { session, site: FLOW_SITE, flow: FLOW, args, waits: f.waits, outcome: f.outcome, done: false });
+      this.browse.sessions.set(session, [...(this.browse.sessions.get(session) ?? []), FLOW_PAGE]);
+      if (f.startMs) await Bun.sleep(f.startMs);
+      return Response.json({ run, state: "running" }, { status: 202 });
+    }
+    if (parts[1] === "halts" && parts[3] === "lift" && method === "POST") {
+      if (!owner) return fail(403, "owner_only", "only the owner lifts a halt", { what: "site_halt" });
+      if (parts[2] !== FLOW_SITE) return fail(404, "not_found", "no such site");
+      if ("since" in body ? typeof body.since !== "string" || !body.since : f.halted) return fail(400, "bad_request", "since: String should have at least 1 character");
+      if (f.halted && body.since !== f.halted.since) return fail(409, "halt_changed", "the site was halted again", f.halted);
+      f.halted = null;
+      return new Response(null, { status: 204 });
+    }
+    const r = parts[1] === "runs" ? f.runs.get(parts[2] ?? "") : undefined;
+    if (!r || r.lost) return fail(404, "not_found", "no such run");
+    if (method === "DELETE") {
+      if (!r.done) Object.assign(r, { done: true, outcome: FLOW_CANCELLED });
+      return new Response(null, { status: 204 });
+    }
+    const wait = Number(u.searchParams.get("wait") ?? 0);
+    if (!(wait >= 0 && wait <= 60)) return fail(400, "bad_request", `wait: Input should be ${wait > 60 ? "less than or equal to 60" : "greater than or equal to 0"}`);
+    if (!r.done && wait > 0) {
+      if (r.waits > 0) {
+        r.waits--;
+        await Bun.sleep(Math.min(wait * 1000, f.holdMs));
+      } else {
+        r.done = true;
+        if (r.outcome?.halts_site) f.halted = { reason: String(r.outcome.reason), since: utc(Date.now()) };
+      }
+    }
+    if (r.lost) return fail(404, "not_found", "no such run");
+    return Response.json({ run: parts[2], site: r.site, flow: r.flow, session: r.session, state: r.done ? "done" : "running", outcome: r.done ? r.outcome : null });
+  }
 
   private browseRoute(method: string, path: string, body: Record<string, unknown>, owner = false): Response {
     const fail = (status: number, error: string, detail: string) => Response.json({ error, detail }, { status });
