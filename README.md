@@ -186,7 +186,9 @@ starts with what her action did and porchkit's hints about the page (`look.ts`),
 checkout needs the owner's approval as a click does.
 Where porchkit has a written flow for a task on a site (a search, say), she can have it run by itself in the chat's
 window instead: `browser_flows` lists them, `browser_flow` starts one and waits for its results (up to
-`SHUVI_BROWSER_FLOW_WAIT_SEC`, default 180; then `browser_flow_wait` or `browser_flow_cancel`). porchkit caps each
+`SHUVI_BROWSER_FLOW_WAIT_SEC`, default 180; then `browser_flow_wait` or `browser_flow_cancel`). Where the flow
+kept pictures of what it found (a post search), she sees them as numbered sheets
+(`src/capabilities/browser/flow-pictures.ts`). porchkit caps each
 site's runs. When a flow stops early she goes on in the same window herself; at a captcha or a sign-in or
 verification screen or an account warning she sends the owner the live view link instead. A site halted for one runs
 no flow until he has looked: his press on a card in the control bot lifts it (`browser_flow_lift`). A `/stop` cancels

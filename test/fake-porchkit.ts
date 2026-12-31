@@ -94,6 +94,11 @@ import { createHash } from "node:crypto";
  *                       older porchkit without these routes (404 not_found, "Not Found"); `flows.readable = false`:
  *                       one whose record of the runs is broken; `cutOffFlow()`: a restart in the middle of the run.
  *
+ *                       `GET /browse/flows/runs/<run>/sheet?from=&count=` (recorded in `flows.sheets`, answered after
+ *                       `flows.sheetMs`): a JPEG in the file cache for entries of `result` or `partial` whose
+ *                       `thumbnail` has a key (`FLOW_POSTS` makes such posts), the rest in `missing`, also those of
+ *                       `flows.expired`; 400 for a `count` outside 1–24, 409 while it runs, 404 no_pictures.
+ *
  * Errors by URL (any endpoint but /browse): one containing `private` is 422 unavailable, `busy` 429 (Retry-After 180),
  * `internal.example` 403 egress_refused, `broken` 502, `slow` 504. `failNext(path, …)` queues one answer for
  * the next call of a path. Every request is recorded (`calls`), with whether it carried the token.
@@ -270,6 +275,20 @@ export const flowStopped = (reason: string, more: Record<string, unknown> = {}):
   ...more,
 });
 
+/** The outcome of a post search with `n` posts, as porchkit keeps their pictures; `none`: the posts without one. */
+export const flowPosts = (n: number, none: readonly number[] = []): Record<string, unknown> => ({
+  ...FLOW_OK,
+  stopped_by: "limit",
+  result: Array.from({ length: n }, (_, i) => ({
+    id: `post${i + 1}`,
+    text: i % 2 ? null : `Example post ${i + 1}`,
+    thumbnail: none.includes(i + 1) ? null : { key: hex(`cover ${i + 1}`), bytes: 4000 + i, type: "image/webp" },
+    thumbnail_error: none.includes(i + 1) ? "late" : null,
+    video: i % 2 === 1,
+    several: false,
+  })),
+});
+
 /** The outcome of a cancelled run: porchkit keeps nothing of what it did or found. */
 export const FLOW_CANCELLED: Record<string, unknown> = { ...flowStopped("cancelled"), detail: "the run was cancelled", partial: [], done: [], route: [], at: null };
 
@@ -296,6 +315,12 @@ export interface FakeFlows {
   outcome: Record<string, unknown> | null;
   waits: number;
   holdMs: number;
+  /** The sheets asked for, how long each takes, and the entries whose picture the file cache has dropped. */
+  sheets: { run: string; from: number; count: number }[];
+  sheetMs: number;
+  /** How long a kept file takes to be served. */
+  fileMs: number;
+  expired: number[];
   runs: Map<string, { session: string; site: string; flow: string; args: Record<string, unknown>; waits: number; outcome: Record<string, unknown> | null; done: boolean; lost?: boolean }>;
 }
 
@@ -432,7 +457,7 @@ export class FakePorchkit {
   private readonly queued = new Map<string, { status: number; body: Record<string, unknown>; headers?: Record<string, string> }[]>();
   private server: ReturnType<typeof Bun.serve>;
   readonly browse: FakeBrowse = { available: true, takeover: false, google: true, liveUrl: "https://porchkit.example.ts.net:8444/", maxSessions: 3, sessions: new Map(), dialogs: new Map(), downloads: new Map(), uploads: new Map(), armed: new Map(), chosen: new Map(), inputs: new Map(), pointers: [], canvasHits: 0, screenshots: [], selected: new Map(), popupClosed: false };
-  readonly flows: FakeFlows = { offered: true, bySession: true, startMs: 0, underWayMs: 0, runnable: true, readable: true, cap: 30, gapSeconds: 120, starts: [], halted: null, outcome: FLOW_OK, waits: 0, holdMs: 50, runs: new Map() };
+  readonly flows: FakeFlows = { offered: true, bySession: true, startMs: 0, underWayMs: 0, runnable: true, readable: true, cap: 30, gapSeconds: 120, starts: [], halted: null, outcome: FLOW_OK, waits: 0, holdMs: 50, sheets: [], sheetMs: 0, fileMs: 0, expired: [], runs: new Map() };
 
   constructor(readonly token = FAKE_TOKEN) {
     this.videos.set("https://www.youtube.com/watch?v=abc123def45", {
@@ -674,6 +699,7 @@ export class FakePorchkit {
     const file = u.pathname.match(/^\/files\/([0-9a-f]{32})$/);
     const readFile = file ? this.readFiles.get(file[1]!) : undefined;
     if (req.method === "GET" && readFile) {
+      if (this.flows.fileMs) await Bun.sleep(this.flows.fileMs);
       const all = readFile.bytes;
       const r = req.headers.get("range")?.match(/^bytes=(\d+)-(\d*)$/);
       if (!r) return new Response(all, { headers: { "content-type": readFile.type } });
@@ -787,6 +813,20 @@ export class FakePorchkit {
     if (method === "DELETE") {
       if (!r.done) Object.assign(r, { done: true, outcome: FLOW_CANCELLED });
       return new Response(null, { status: 204 });
+    }
+    if (parts[3] === "sheet") {
+      const from = Number(u.searchParams.get("from") ?? 1);
+      const count = Number(u.searchParams.get("count") ?? 24);
+      f.sheets.push({ run: parts[2]!, from, count });
+      if (!(from >= 1 && count >= 1 && count <= 24)) return fail(400, "bad_request", "count: Input should be less than or equal to 24");
+      if (!r.done) return fail(409, "flow_running", "the run has not ended");
+      if (f.sheetMs) await Bun.sleep(f.sheetMs);
+      const o = r.outcome as { result: { thumbnail?: { key?: string } | null }[]; partial: { thumbnail?: { key?: string } | null }[] };
+      const items = o.result.length ? o.result : o.partial;
+      if (!items.some((i) => i.thumbnail?.key)) return fail(404, "no_pictures", "no entry has a picture");
+      const to = Math.min(items.length, from + count - 1);
+      const missing = Array.from({ length: to - from + 1 }, (_, i) => from + i).filter((n) => !items[n - 1]!.thumbnail?.key || f.expired.includes(n));
+      return Response.json({ key: this.keep(`sheet ${parts[2]} ${from} ${to}`, TINY_JPEG, "image/jpeg"), width: 1200, height: 900, bytes: TINY_JPEG.length, from, to, missing });
     }
     const wait = Number(u.searchParams.get("wait") ?? 0);
     if (!(wait >= 0 && wait <= 60)) return fail(400, "bad_request", `wait: Input should be ${wait > 60 ? "less than or equal to 60" : "greater than or equal to 0"}`);

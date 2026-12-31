@@ -7,7 +7,8 @@ import type { TurnState } from "../../agent/turn.ts";
 import { PorchkitError, waitLabel, type FlowOutcome, type FlowRun, type FlowSite, type Porchkit } from "../../porchkit/client.ts";
 import type { Db } from "../../store/db.ts";
 import type { Chat } from "../../store/events.ts";
-import { askOf, earlierRuns, flowRecords, kept, noteGone, noteRun, noteStart, noteTold, sameAsk, sameMessage, startAccepted, startRefused, unread, type FlowRecord } from "./flow-runs.ts";
+import { askOf, earlierRuns, flowRecords, kept, noteGone, noteRun, noteStart, noteTold, sameAsk, sameMessage, startAccepted, startRefused, turnOver, unread, type FlowRecord } from "./flow-runs.ts";
+import { isPicture, picturesCut, picturesIn, picturesOf, type Shown } from "./flow-pictures.ts";
 import { unseen } from "./fresh.ts";
 import { claimLift, releaseLift, requestLift, type Halt } from "./halt.ts";
 
@@ -38,6 +39,9 @@ import { claimLift, releaseLift, requestLift, type Halt } from "./halt.ts";
  *   results   strangers' text, and possibly long. Each value on one line, quoted and escaped, inside a framework part
  *             that says it is no instruction (`siteText`); long texts and long lists are cut and said to be, and
  *             browser_flow_wait on the finished run reads on (`from`) or reads one whole (`full`), without a new run.
+ *   pictures  of the entries an answer shows, where the flow kept them (a post search does): as numbered sheets after
+ *             the text (flow-pictures.ts), but with `full`, which is for reading; an entry's own file key is never
+ *             printed. The run is `read` only once the answer goes out with them: a turn over by then never got it.
  *   counted   a run counts against its site's cap when it starts, whatever its end, so a turn run again does not start a
  *             second one without a word (flow-runs.ts FIND). The same site, flow and arguments get the run the earlier
  *             try had (so does a later message's turn, while nobody has read that run). Any other call is not started the
@@ -190,7 +194,7 @@ function flat(s: string, max: number): string {
 export interface ReadOptions {
   /** The first entry to print, from 1. */
   from?: number;
-  /** Print long texts whole (`FULL_FIELD_CHARS`). */
+  /** Print long texts whole (`FULL_FIELD_CHARS`); no pictures come with them. */
   full?: boolean;
   /** The secrets' redaction, applied to each text BEFORE it is cut or escaped, which would hide a value from it. */
   redact?: (s: string) => string;
@@ -199,11 +203,15 @@ export interface ReadOptions {
 /** The site's text, a value at a time, counting the ones it cut. */
 class SiteText {
   cut = 0;
+  /** The entry is of a list with pictures: its marks (`video`, `several`) read yes or no. */
+  private pictured = false;
   constructor(private readonly o: ReadOptions) {}
 
   value(v: unknown, max = this.o.full ? FULL_FIELD_CHARS : FIELD_CHARS): string {
     if (v === null || v === undefined || v === "") return "";
+    if (typeof v === "boolean" && this.pictured) return v ? "yes" : "no";
     if (typeof v === "number" || typeof v === "boolean") return String(v);
+    if (isPicture(v)) return ""; // shown on a sheet; its file key is nobody's to read
     if (Array.isArray(v)) return `[${v.map((x) => this.value(x, max)).filter(Boolean).join(", ")}]`;
     if (typeof v === "object") return `{${this.fields(v, ", ", max)}}`;
     const chars = [...(this.o.redact ?? ((s) => s))(String(v))];
@@ -213,7 +221,14 @@ class SiteText {
   }
 
   private fields(v: object, between: string, max?: number): string {
+    const all = v as Record<string, unknown>;
+    /** Why a picture is missing, in porchkit's own word: said by number instead (flow-pictures.ts). */
+    const whyNone = (k: string) => {
+      const field = k.endsWith("_error") ? k.slice(0, -"_error".length) : "";
+      return field !== "" && field in all && (all[field] === null || isPicture(all[field]));
+    };
     return Object.entries(v)
+      .filter(([k]) => !whyNone(k))
       .map(([k, x]) => [k.replace(/[^\p{L}\p{N}_ -]/gu, "").slice(0, 40), this.value(x, max)] as const)
       .filter(([, x]) => x !== "")
       .map(([k, x]) => `${k}: ${x}`)
@@ -222,6 +237,7 @@ class SiteText {
 
   /** One entry of a result, on one line, never longer than all of them may be. */
   entry(v: unknown): string {
+    this.pictured = picturesIn(v);
     const t = v !== null && typeof v === "object" && !Array.isArray(v) ? this.fields(v, " · ") : this.value(v);
     if (t.length <= ENTRIES_CHARS) return t || "(empty)";
     this.cut++;
@@ -232,9 +248,9 @@ class SiteText {
 /**
  * What strangers wrote, inside a framework part nothing in it can close (agent/render.ts `frameworkPart`), as auto-read
  * shows a page: the entries, and porchkit's `detail`, which may quote the page (where a run stopped, before them; of one
- * that did not stop, a note after them). Then how to read the rest.
+ * that did not stop, a note after them). Then how to read the rest. `to`: the last entry shown (below `from`: none).
  */
-function siteText(r: Pick<FlowRun, "run" | "site">, items: readonly unknown[], { detail, note }: { detail?: string | null; note?: string | null }, o: ReadOptions): string[] {
+function siteText(r: Pick<FlowRun, "run" | "site">, items: readonly unknown[], { detail, note }: { detail?: string | null; note?: string | null }, o: ReadOptions): { lines: string[]; from: number; to: number } {
   const text = new SiteText(o);
   const lines: string[] = detail ? [`About where it stopped: ${text.value(detail, 300)}`] : [];
   const from = Math.max(1, o.from ?? 1);
@@ -263,10 +279,15 @@ function siteText(r: Pick<FlowRun, "run" | "site">, items: readonly unknown[], {
   if (from > items.length && items.length) out.push(`There is no entry ${from}: there are ${items.length}.`);
   else if (from > 1 || next <= items.length) {
     const left = items.length - (next - from);
-    out.push(`Shown: entries ${from} to ${next - 1} of ${items.length}; ${left} left out.${next <= items.length ? ` ${again} and from: ${next} reads on. It starts no new run; porchkit keeps a finished one for about an hour.` : ""}`);
+    const keeps = "It starts no new run; porchkit keeps a finished one for about an hour.";
+    const pictures = next <= items.length && !o.full ? picturesCut({ items, from, to: next - 1 }) : undefined;
+    // Both cut: one place to read on from, the lower one.
+    if (pictures !== undefined)
+      out.push(`Shown: entries ${from} to ${next - 1} of ${items.length}, and pictures only up to entry ${pictures - 1}. ${again} and from: ${pictures} reads on: the pictures from entry ${pictures} on, and the entries after ${next - 1}. ${keeps}`);
+    else out.push(`Shown: entries ${from} to ${next - 1} of ${items.length}; ${left} left out.${next <= items.length ? ` ${again} and from: ${next} reads on. ${keeps}` : ""}`);
   }
   if (cuts && !o.full) out.push(`Longer texts are cut at ${FIELD_CHARS} characters: ${again}, from: <the entry's number> and full: true gives them whole.`);
-  return out;
+  return { lines: out, from, to: next - 1 };
 }
 
 /** Why the collecting ended, when it says something about what is not there. */
@@ -287,15 +308,24 @@ function nothing(stoppedBy: string | null | undefined, noted: boolean): string {
 const nothingLeft = (o: FlowOutcome): boolean => o.reason === "cancelled" && !o.partial?.length && !o.result?.length;
 
 /** A run's outcome, as the model reads it. */
-export function renderOutcome(r: Pick<FlowRun, "run" | "site" | "flow">, o: FlowOutcome, x: ReadOptions & { live?: string | null } = {}): string {
+export const renderOutcome = (...a: Parameters<typeof readOutcome>): string => readOutcome(...a).text;
+
+/** `renderOutcome`, and which entries it shows (their pictures go with it). */
+export function readOutcome(r: Pick<FlowRun, "run" | "site" | "flow">, o: FlowOutcome, x: ReadOptions & { live?: string | null } = {}): { text: string; shown: Shown } {
   const name = `The flow ${r.flow} on ${r.site}`;
   const result = o.result ?? [];
   // Of an outcome that is no stop, `detail` is a note: what may make the list shorter than the site's.
   const note = o.status !== "stopped" ? o.detail : null;
   const ended = note && o.stopped_by === "end" ? " The list ended there, but there may be more: see porchkit's note." : (ENDED[o.stopped_by ?? ""] ?? "");
   const out: string[] = [];
+  let seen: Shown = { items: [], from: 1, to: 0 };
+  const read = (items: readonly unknown[], said: { detail?: string | null; note?: string | null }): string[] => {
+    const { lines, from, to } = siteText(r, items, said, x);
+    seen = { items, from, to };
+    return lines;
+  };
   if (o.status === "ok") {
-    out.push(result.length ? `${name} finished: ${plural(result.length, "result")}.${ended}` : `${name} ${nothing(o.stopped_by, !!note)}`, ...siteText(r, result, { note }, x));
+    out.push(result.length ? `${name} finished: ${plural(result.length, "result")}.${ended}` : `${name} ${nothing(o.stopped_by, !!note)}`, ...read(result, { note }));
   } else if (o.status === "degraded") {
     const missing = [
       ...(o.skipped ? [`${plural(o.skipped, "entry", "entries")} could not be read and ${o.skipped === 1 ? "is" : "are"} left out`] : []),
@@ -304,7 +334,7 @@ export function renderOutcome(r: Pick<FlowRun, "run" | "site" | "flow">, o: Flow
     out.push(
       `${name} finished, but read the page badly: ${plural(result.length, "result")}, with something missing.${ended}`,
       `Missing: ${sentence(missing.join("; ") || (note ? "see porchkit's note" : "porchkit did not say what"))}`,
-      ...siteText(r, result, { note }, x),
+      ...read(result, { note }),
       `Say what is missing when you pass this on. If it matters for what was asked, read it yourself: ${GO_ON}`,
     );
   } else {
@@ -320,12 +350,12 @@ export function renderOutcome(r: Pick<FlowRun, "run" | "site" | "flow">, o: Flow
       out.push(o.done?.length ? `Done before that: ${flat(o.done.map(String).join("; "), 600).replace(/[.\s]*$/, ".")}` : "Done before that: nothing.");
       out.push(found.length ? `Already found: ${plural(found.length, "result")}.` : "Already found: nothing.");
     }
-    out.push(...siteText(r, found, { detail: o.detail }, x));
+    out.push(...read(found, { detail: o.detail }));
     if (his) out.push(`${reason === "unfinished" ? HIS_UNFINISHED : HIS}${o.halts_site ? ` ${LIFT}` : ""}${link(x.live ?? null)}`);
     else out.push(NEXT[reason] ?? GO_ON);
   }
   out.push(`(Run ${r.run}${o.seed != null ? `, seed ${o.seed}` : ""}.)`);
-  return out.join("\n");
+  return { text: out.join("\n"), shown: seen };
 }
 
 /** browser_flows, as the model reads it. */
@@ -449,9 +479,16 @@ export function flowTools(x: FlowToolsContext): ToolDef[] {
   const stopped = () => x.s.stopping || !!currentCall()?.signal?.aborted;
 
   async function ended(r: FlowRun, o: ReadOptions & { lead?: string } = {}): Promise<ToolResult> {
-    noteRun(x.db, x.chat.id, r, x.s.turnId, "read");
+    const note = (state: "ended" | "read") => noteRun(x.db, x.chat.id, r, x.s.turnId, state);
+    note(r.outcome && !nothingLeft(r.outcome) ? "ended" : "read");
     if (!r.outcome) return lost("The flow ended without saying how.", r.site);
-    return ok(`${o.lead ?? ""}${renderOutcome(r, r.outcome, { ...o, redact: x.redact, live: isHis(r.outcome) ? await x.liveUrl() : null })}`);
+    const { text, shown } = readOutcome(r, r.outcome, { ...o, redact: x.redact, live: isHis(r.outcome) ? await x.liveUrl() : null });
+    const signal = currentCall()?.signal;
+    const over = () => stopped() || turnOver(x.db, x.s.turnId);
+    const pictures = o.full ? [] : await picturesOf(porch, r, shown, { over, ...(signal ? { signal } : {}) });
+    if (!over()) note("read");
+    const answer = ok(`${o.lead ?? ""}${text}`);
+    return pictures.length ? { ...answer, content: [...answer.content, ...pictures] } : answer;
   }
 
   /** This chat's run as it stands now, or the answer when there is none (the header's "whose"). */
@@ -581,7 +618,7 @@ export function flowTools(x: FlowToolsContext): ToolDef[] {
   const flow: ToolDef<{ site: string; flow: string; args?: Record<string, string | number | boolean> }> = {
     name: "browser_flow",
     description:
-      "Run a flow from browser_flows in this chat's window and wait for its results (a few minutes at most; still running then, it answers the run's id for browser_flow_wait). Nothing else can be done in the window meanwhile. If it stops early, the answer says why, where, what it had found, and what to do next. Each start counts: a site takes only so many in any 24 hours.",
+      "Run a flow from browser_flows in this chat's window and wait for its results (a few minutes at most; still running then, it answers the run's id for browser_flow_wait). Nothing else can be done in the window meanwhile. If it stops early, the answer says why, where, what it had found, and what to do next. Where the flow kept pictures of what it found (a search of posts may), they come too, as sheets numbered like the entries: look at them, a post's text often says little. Each start counts: a site takes only so many in any 24 hours.",
     inputSchema: {
       site: name,
       flow: z.string().min(1).max(100).describe("The flow, as browser_flows names it"),
@@ -604,7 +641,7 @@ export function flowTools(x: FlowToolsContext): ToolDef[] {
         if (refused) startRefused(db, chat.id, start);
         else unseen(db, chat.id);
         // porchkit does not name the run that holds this window; the record may.
-        if (e instanceof PorchkitError && e.code === "flow_running" && e.body.what !== "site" && last && unread(last)) e.body.run ??= last.run;
+        if (e instanceof PorchkitError && e.code === "flow_running" && e.body.what !== "site" && last && unread(last) && last.state !== "ended") e.body.run ??= last.run;
         return err(`${await refusal(e, a.site)}${refused ? "" : LOST_START}`);
       }
       startAccepted(db, chat.id, start, run);
@@ -616,11 +653,11 @@ export function flowTools(x: FlowToolsContext): ToolDef[] {
   const wait: ToolDef<{ run: string; from?: number; full?: boolean }> = {
     name: "browser_flow_wait",
     description:
-      "Wait on for a flow that was still running, by its run id; answers its results as browser_flow does. On a flow that has ended it reads the results again, without a new run: `from` an entry on when not all were shown, and with `full` its long texts whole.",
+      "Wait on for a flow that was still running, by its run id; answers its results as browser_flow does. On a flow that has ended it reads the results again, without a new run: `from` an entry on when not all were shown, and with `full` its long texts whole. The pictures of the entries it shows come along, where the flow kept them, but not with `full`.",
     inputSchema: {
       run: runId,
       from: z.number().int().positive().optional().describe("The first entry to show, by its number (default 1)"),
-      full: z.boolean().optional().describe("Show long texts whole; fewer entries fit then"),
+      full: z.boolean().optional().describe("Show long texts whole; fewer entries fit then, and no pictures come with them"),
     },
     async handler(a) {
       const r = await ours(a.run);
