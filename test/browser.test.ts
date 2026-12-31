@@ -73,7 +73,8 @@ describe("the capability", () => {
     const on = enabledCapabilities(p.env());
     expect(on.some((c) => c.capability.id === "browser")).toBe(true);
     expect(browser.always).toBeUndefined();
-    expect(browser.ownerOnly).toBeUndefined(); // browser_save, which writes to the computer, is the computer's
+    expect(browser.ownerOnly).toEqual(["browser_flow_lift"]); // browser_save, which writes to the computer, is the computer's
+    expect(browser.delegable).toBeUndefined();
 
     const policy = policyOf(`
 chats:
@@ -129,6 +130,7 @@ chats:
       "browser_flow",
       "browser_flow_wait",
       "browser_flow_cancel",
+      "browser_flow_lift",
     ]);
   });
 });

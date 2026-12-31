@@ -200,7 +200,7 @@ describe("browser_save (the computer's tool)", () => {
     expect(a.calls[0]!.tools).not.toContain("browser_save");
     expect(a.calls[0]!.systemPrompt).toContain(BROWSER_SECTION);
     expect(a.calls[0]!.systemPrompt).not.toContain("browser_save");
-    expect(browser.ownerOnly).toBeUndefined();
+    expect(browser.ownerOnly).not.toContain("browser_save");
 
     // The computer without porchkit: offered with the computer, refused with why.
     const hangar = new FakeHangar();

@@ -501,7 +501,7 @@ Where a forward came from and the text being replied to are recorded as event fi
   generic tools (shuvi holds no per-site scripts), one window per chat; a task porchkit has a written flow for
   can run there by itself, within porchkit's cap for the site, and when it stops early she goes on in the same
   window, except at a captcha, a sign-in, a verification or an account warning, which is the owner's: a site halted
-  for one runs no flow until that halt is lifted. The server, not the runner child,
+  for one runs no flow until he presses a card saying he has looked (`halt.ts`). The server, not the runner child,
   cancels the run of a turn that was stopped, and a turn run again gets the run it had started, or is told
   what became of it before a new one starts (`flow-runs.ts`;
   `src/capabilities/browser/flows.ts`). Unlike reading, it is not anonymous and not

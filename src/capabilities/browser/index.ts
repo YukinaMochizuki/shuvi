@@ -47,8 +47,9 @@ import { CARRY_MS, claimCarry, claimPurchase, grantCarry, hostOf, PURCHASE_TTL_M
  *             files.ts. Saving one onto the computer (browser_save) is the computer capability's tool: its
  *             authority is the computer's (`delegate: [computer]`), not the browser's.
  *   who       anyone whose message starts a turn in a chat whose policy enables `browser` (the owner decided
- *             it: groups included). Nothing here is owner-only; the purchase card is the owner's, as every
- *             card is (control/approvals.ts: only he answers).
+ *             it: groups included). Owner-only here: typing a secret (below) and lifting a site's halt
+ *             (browser_flow_lift), neither delegable; the purchase card is the owner's, as every card is
+ *             (control/approvals.ts: only he answers).
  *   session   one window per chat: porchkit's session `chat-<chat id>`, opened by its first action and closed by
  *             porchkit after 30 minutes idle (or browser_close). Another chat's window is never named to her.
  *   dialogs   an alert is accepted by porchkit (a note says so); a confirm / prompt stays open and comes back as
@@ -101,7 +102,7 @@ import { CARRY_MS, claimCarry, claimPurchase, grantCarry, hostOf, PURCHASE_TTL_M
  *
  *   beyond the page text  browser_pointer, browser_zoom, browser_watch, browser_find, browser_wait_for, browser_hover,
  *             browser_select (pointer.ts); every answer's `situation` and images (look.ts), read first.
- *   flows     browser_flows, browser_flow, browser_flow_wait, browser_flow_cancel (flows.ts): a
+ *   flows     browser_flows, browser_flow, browser_flow_wait, browser_flow_cancel, browser_flow_lift (flows.ts): a
  *             task written once and run by porchkit without a model, in this chat's window. While one runs, every
  *             other act there is 409 `flow_running`, which did nothing. No contact is reported for its results.
  *   loops     `browser-attachments`: fetch a file someone sent, for browser_upload (attachments.ts; a runner child
@@ -752,9 +753,14 @@ export const browser = defineCapability<BrowserConfig>({
   enable: browserConfig,
   tools: (ctx, cfg) => [{ serverName: "shuvi", tools: redactingAll(ctx, cfg, tools(ctx, cfg)) }],
   section: () => BROWSER_SECTION,
+  // A site's halt is lifted on the owner's word alone, never delegable.
+  ownerOnly: ["browser_flow_lift"],
   // Typing a secret acts with the owner's credentials: his call only, never an operator's or anyone else's.
   ownerOnlyWhen: { browser_type: (args) => typeof args.secret === "string" },
-  ownerOnlyNote: { browser_type: "Typing a secret (secret: ...) fills in the owner's own data, so only he can ask for it. Ask him to do it, or to fill the field himself in the live view." },
+  ownerOnlyNote: {
+    browser_flow_lift: "Only the owner lifts a site's halt, once he has looked at what the site showed; send him the live view link. He can ask you for it himself, in any chat with you.",
+    browser_type: "Typing a secret (secret: ...) fills in the owner's own data, so only he can ask for it. Ask him to do it, or to fill the field himself in the live view.",
+  },
   loops: ({ db, files }, cfg) => {
     const cancel = cancelPass(db, browserClient(cfg));
     return [

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { err, ok, type ToolDef, type ToolResult } from "agent-runtime";
+import { actingFor } from "../../agent/acting.ts";
 import { currentCall } from "../../agent/call-context.ts";
 import { formatTime, frameworkPart } from "../../agent/render.ts";
 import type { TurnState } from "../../agent/turn.ts";
@@ -8,6 +9,7 @@ import type { Db } from "../../store/db.ts";
 import type { Chat } from "../../store/events.ts";
 import { askOf, earlierRuns, flowRecords, kept, noteGone, noteRun, noteStart, noteTold, sameAsk, sameMessage, startAccepted, startRefused, unread, type FlowRecord } from "./flow-runs.ts";
 import { unseen } from "./fresh.ts";
+import { claimLift, releaseLift, requestLift, type Halt } from "./halt.ts";
 
 /**
  * Flows: whole tasks on a site (a search, say) that porchkit runs by itself in this chat's window, written once and
@@ -18,8 +20,12 @@ import { unseen } from "./fresh.ts";
  *                        (`CHUNK_SEC` each, so a run may outlast one call's timeout), for `waitMs` at most; still
  *                        running then, it answers the run's id.
  *   browser_flow_wait(run, from?, full?), browser_flow_cancel(run)   wait on, or read a finished one's results on; end it.
+ *   browser_flow_lift(site, approval?)   asks the owner, on a card, to let a halted site's flows run again; with the
+ *                        card he answered yes to, does it (halt.ts).
  *
- *   who       as every browser tool.
+ *   who       as every browser tool, but for browser_flow_lift: the owner's own (`ownerOnly`, never delegable), and
+ *             sent with `owner: true` only on his press of a card for that very halt (halt.ts): that something in the
+ *             turn is his does not say that he has looked.
  *   whose     porchkit knows a run by its caller, and every chat is the same caller: a run is waited for, read or
  *             cancelled here only when its `session` is this chat's. Another chat's reads as one that is not there.
  *   stopped   she goes on from there herself, in the same window, a snapshot first, without asking (decided by the
@@ -123,7 +129,7 @@ const link = (live: string | null) => (live ? ` The live view: ${live}` : " (bro
 /** What is his alone: she sends the link and stops. */
 const HIS = "That is the owner's alone. Do nothing more for this on that site, neither step by step nor with a flow, until he says so: send him the live view link, say what the page shows, and leave it there.";
 const HIS_UNFINISHED = "The page may show nothing of it now. The owner should look at the site in the live view: send him the link, say this, and do nothing more for this on that site, neither step by step nor with a flow, until he has looked.";
-const LIFT = "No flow runs on this site until its halt is lifted.";
+const LIFT = "No flow runs on this site until its halt is lifted: once he says he has dealt with it, browser_flow_lift asks him to confirm it on a card.";
 
 /** Whether this outcome is the owner's to deal with (the header's "stopped"). */
 const isHis = (o: FlowOutcome): boolean => o.halts_site === true || o.reason === "captcha" || o.reason === "unfinished" || !!o.reason?.startsWith("screen:");
@@ -646,5 +652,38 @@ export function flowTools(x: FlowToolsContext): ToolDef[] {
     },
   };
 
-  return [flows, flow, wait, cancel] as ToolDef[];
+  const lift: ToolDef<{ site: string; approval?: number }> = {
+    name: "browser_flow_lift",
+    description:
+      "Let flows run again on a halted site (a captcha, a verification, a warning, a run cut off). The owner's alone, and only his own press does it: without `approval` this sends him a card saying which site, since when and why. End your turn then; his answer wakes this chat with the card's number, and calling again with it as `approval` lifts the halt.",
+    inputSchema: { site: name, approval: z.number().int().positive().optional().describe("The number of the card he answered yes to") },
+    async handler(a) {
+      if (actingFor(x.s, "browser_flow_lift")?.by !== "owner") return err("Only the owner lifts a site's halt. Nothing was done.");
+      const now = await sitesNow();
+      if (!Array.isArray(now)) return err(now.error);
+      const site = now.find((s) => s.site === a.site);
+      if (!site) return err("There is no such site. Nothing was done. browser_flows lists the ones there are.");
+      if (!site.halted) return ok(`Flows on ${a.site} are not halted: there is nothing to lift.`);
+      // The lift names the halt by its `since`: without one porchkit takes none, and a card would promise what it cannot do.
+      if (!site.halted.since) return err(`porchkit does not say since when ${a.site} is halted, so its halt cannot be lifted from here. Nothing was done; tell the owner.`);
+      const halt: Halt = { site: a.site, since: site.halted.since, reason: site.halted.reason ?? "" };
+      if (a.approval === undefined) {
+        const card = requestLift(x.db, { chat: x.chat, halt, liveUrl: await x.liveUrl(), timeZone: x.timeZone });
+        return ok(`${card.open ? "The owner already has the card for this" : "Sent the owner a card"} (#${card.id}): it asks him to look at ${a.site} and let its flows run again. Nothing is lifted yet. End your turn now; his answer wakes this chat.`);
+      }
+      const why = claimLift(x.db, a.approval, x.chat, halt);
+      if (why) return err(`Refused: ${why}. The halt stands. If he wants it lifted, browser_flow_lift without \`approval\` asks him with a new card.`);
+      try {
+        await porch.browseFlowLift(a.site, halt.since);
+        return ok(`Lifted the halt on ${a.site}, on the owner's card #${a.approval}: flows may run there again, within its cap (in any 24 hours) and the gap between them.`);
+      } catch (e) {
+        if (e instanceof PorchkitError && e.code === "halt_changed")
+          return err(`Nothing was lifted: ${a.site} was halted again meanwhile, and the owner's card #${a.approval} was for the halt before, so a new card is needed (browser_flow_lift without \`approval\`). ${haltedText(a.site, e.body, x.timeZone, await x.liveUrl())}`);
+        releaseLift(x.db, a.approval);
+        return err(`${await refusal(e, a.site)} (Card #${a.approval} was not used up.)`);
+      }
+    },
+  };
+
+  return [flows, flow, wait, cancel, lift] as ToolDef[];
 }

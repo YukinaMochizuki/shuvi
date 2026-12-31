@@ -189,10 +189,10 @@ window instead: `browser_flows` lists them, `browser_flow` starts one and waits 
 `SHUVI_BROWSER_FLOW_WAIT_SEC`, default 180; then `browser_flow_wait` or `browser_flow_cancel`). porchkit caps each
 site's runs. When a flow stops early she goes on in the same window herself; at a captcha or a sign-in or
 verification screen or an account warning she sends the owner the live view link instead. A site halted for one runs
-no flow until that halt is lifted. A `/stop` cancels
+no flow until he has looked: his press on a card in the control bot lifts it (`browser_flow_lift`). A `/stop` cancels
 the chat's running flow, also one left going after its turn ended, and a turn answered again after a restart does not
 start a second one without a word: it gets the run it had started, or is told what became of it
-(`src/capabilities/browser/flows.ts`, `flow-runs.ts`).
+(`src/capabilities/browser/flows.ts`, `halt.ts`, `flow-runs.ts`).
 
 ## The world model (lookout)
 
