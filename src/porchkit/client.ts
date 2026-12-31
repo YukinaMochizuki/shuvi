@@ -73,6 +73,9 @@ import {
  *                                                    act there is 409 `flow_running`
  *   GET  /browse/flows/runs/<run>?wait=<0..60>       how it stands, held until it is done or the seconds pass;
  *                                                    kept for about an hour after its end
+ *   GET  /browse/flows/runs/<run>/sheet?from=<1..>&count=<1..24>
+ *                                                    the pictures of a finished run's entries, numbered on one sheet: a
+ *                                                    file key; 409 while it runs, 404 `no_pictures` when there is none
  *   DELETE /browse/sessions/<s>/flows                end the session's run, whichever it is
  *   DELETE /browse/flows/runs/<run>                  end it; answered once it has ended
  *   POST /browse/flows/halts/<site>/lift {owner: true, since}  lift a site's halt (the one of `since`), the owner's alone
@@ -346,6 +349,14 @@ export interface FlowRun {
   outcome?: FlowOutcome | null;
 }
 
+/** A contact sheet of a run's entries (`GET /browse/flows/runs/<run>/sheet`); numbers are places in `result`, from 1. */
+export interface FlowSheet extends BrowseImage {
+  from?: number | null;
+  to?: number | null;
+  /** The entries it has no picture of. */
+  missing?: number[] | null;
+}
+
 /** What was under a point (pointer; also on a 403 `approval_required` and a 409 `target_changed`). */
 export interface BrowseTarget {
   role?: string | null;
@@ -556,6 +567,11 @@ export class Porchkit extends SharedPorchkit {
   /** How a run stands, held by porchkit for up to `wait` seconds (0–60) while it is still running. */
   browseFlowRun(run: string, wait: number, signal?: AbortSignal): Promise<FlowRun> {
     return this.json("GET", `/browse/flows/runs/${encodeURIComponent(run)}?wait=${wait}`, undefined, signal);
+  }
+
+  /** The sheet of a finished run's `count` entries (24 at most) from `from` on. */
+  browseFlowSheet(run: string, from: number, count: number, signal?: AbortSignal): Promise<FlowSheet> {
+    return this.json("GET", `/browse/flows/runs/${encodeURIComponent(run)}/sheet?from=${from}&count=${count}`, undefined, signal);
   }
 
   async browseFlowCancel(run: string): Promise<void> {

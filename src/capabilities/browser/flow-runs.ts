@@ -20,6 +20,8 @@ import { sessionOf } from "./keys.ts";
  *   state    `starting`   asked for, porchkit's answer not read (no `run`): it may have started.
  *            `waiting`    a turn (`turn`) waits for it now, or was cut off while it did.
  *            `left`       still running when the wait ended: the model was told its id.
+ *            `ended`      it has ended with something to read, and its answer is being put together (the pictures take a
+ *                         while) or was never handed over, its turn being over by then: nothing to cancel, still unread.
  *            `read`       its outcome was handed to the model, or porchkit no longer had it and she was told.
  *            `cancelled`  ended by the pass below.
  *
@@ -67,7 +69,7 @@ export interface FlowRecord {
   /** When it came on record (ms), and the chat's newest event then: a /stop after it means this run. */
   at: number;
   seq: number;
-  state: "starting" | "waiting" | "left" | "read" | "cancelled";
+  state: "starting" | "waiting" | "left" | "ended" | "read" | "cancelled";
 }
 
 /** How long porchkit keeps a finished run. */
@@ -118,18 +120,26 @@ export const startRefused = (db: Db, chatId: number, start: FlowRecord): void =>
 /** Its answer: the run's id. What the turn already had or was told of this same ask is behind it. */
 export const startAccepted = (db: Db, chatId: number, start: FlowRecord, run: string): void =>
   change(db, chatId, (rs) =>
-    rs.map((r) => (r.id === start.id ? { ...r, run, state: "waiting" as const } : r.ask === start.ask && r.handed === start.turn ? { ...r, replaced: true as const } : r)),
+    rs.map((r) => {
+      if (r.id === start.id) return { ...r, run, state: "waiting" as const };
+      // `ended`: another call of this turn is still putting its answer together.
+      const had = r.handed === start.turn || (r.state === "ended" && r.turn === start.turn);
+      return r.ask === start.ask && had ? { ...r, replaced: true as const } : r;
+    }),
   );
 
-/** `turn` follows, leaves or has read `run`, a run of this chat: on record from here on if it was not. */
-export function noteRun(db: Db, chatId: number, run: Pick<FlowRecord, "site" | "flow"> & { run: string }, turn: number, state: "waiting" | "left" | "read"): void {
+/**
+ * `turn` follows, leaves, finds ended or has read `run`, a run of this chat: on record from here on if it was not. One
+ * read before stays read when it is found ended again.
+ */
+export function noteRun(db: Db, chatId: number, run: Pick<FlowRecord, "site" | "flow"> & { run: string }, turn: number, state: "waiting" | "left" | "ended" | "read"): void {
   const now = { turn, from: fromOf(db, turn), told: turn, state };
   change(db, chatId, (rs) => {
     // A run no record names is that of the last start, when that one's answer was lost: a window has one run at a time.
     const last = rs.at(-1);
     const r = rs.find((o) => o.run === run.run) ?? (last && !last.run && kept(last) && last.site === run.site && last.flow === run.flow ? last : undefined);
     const handed = state === "read" ? turn : (r?.handed ?? null);
-    if (r) return rs.map((o) => (o === r ? { ...o, ...now, run: run.run, handed } : o));
+    if (r) return rs.map((o) => (o === r ? { ...o, ...now, run: run.run, handed, state: state === "ended" && o.state === "read" ? o.state : state } : o));
     // Field by field: porchkit's answer about a run holds its results, which are not kept.
     return [...rs, { id: randomUUID(), run: run.run, site: run.site, flow: run.flow, ask: null, by: null, ...now, handed, at: Date.now(), seq: newestSeq(db, chatId) }];
   });
@@ -152,7 +162,7 @@ export function noteGone(db: Db, chatId: number, run: string, turn: number): voi
 }
 
 /** Whether nobody has read the outcome of a run whose id is known, and porchkit may still have it. */
-export const unread = (r: FlowRecord): r is FlowRecord & { run: string } => !!r.run && kept(r) && (r.state === "waiting" || r.state === "left");
+export const unread = (r: FlowRecord): r is FlowRecord & { run: string } => !!r.run && kept(r) && (r.state === "waiting" || r.state === "left" || r.state === "ended");
 
 /** The record of the run `turn` gets for `ask` instead of a new one (the header's FIND), the newest. */
 export function sameAsk(db: Db, chatId: number, turn: number, ask: string): FlowRecord | undefined {
@@ -181,12 +191,18 @@ const stoppedSince = (db: Db, chatId: number, r: FlowRecord): boolean =>
 
 /** Is `r`'s run to be ended (the header's CANCEL)? */
 function abandoned(db: Db, chatId: number, r: FlowRecord): boolean {
-  if (r.state === "read" || r.state === "cancelled" || !kept(r)) return false;
+  if (r.state === "ended" || r.state === "read" || r.state === "cancelled" || !kept(r)) return false;
   if (stoppedSince(db, chatId, r)) return true;
   const t = db.select({ status: turns.status, stopSeq: turns.stopSeq, termAt: turns.termAt }).from(turns).where(eq(turns.id, r.turn)).get();
   if (!t) return false;
   if (t.status === "running" || t.status === "stopped") return t.status === "stopped" || t.stopSeq != null || t.termAt != null;
   return t.status === "done" && r.state === "waiting";
+}
+
+/** Has turn `id` ended, or been told to (a /stop, a drain)? Nobody waits for an answer of it then. */
+export function turnOver(db: Db, id: number): boolean {
+  const t = db.select({ status: turns.status, stopSeq: turns.stopSeq, termAt: turns.termAt }).from(turns).where(eq(turns.id, id)).get();
+  return !!t && (t.status !== "running" || t.stopSeq != null || t.termAt != null);
 }
 
 const turnRuns = (db: Db, id: number): boolean => db.select({ status: turns.status }).from(turns).where(eq(turns.id, id)).get()?.status === "running";

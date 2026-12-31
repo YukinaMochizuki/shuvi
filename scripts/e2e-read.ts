@@ -34,7 +34,8 @@
  *      in the same window with a browser_snapshot
  *   3a. a turn cut off while its flow runs, on a cold runner: a /stop, and a SIGTERM whose drain runs out; porchkit is
  *      told to end the run both times, and after the restart the turn run again is told what became of that run,
- *      starting none; a /stop before the start was answered, and one after the turn ended with its flow still going
+ *      starting none; a /stop before the start was answered, and one after the turn ended with its flow still going;
+ *      then a post search, whose pictures reach the model as one numbered sheet
  *   3b. a TikTok profile's link (porchkit's `account` answer): auto-read hands the model the profile (name, handle,
  *      counts, bio) and its avatar as an image; then a page that is only a JavaScript shell (502 `upstream_shell`):
  *      read_link's error says so and points to browser_open (the DM has her browser), never a page
@@ -46,7 +47,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb } from "../src/store/db.ts";
 import { FakeHangar } from "../test/fake-hangar.ts";
-import { CANVAS, FakePorchkit, FLOW, FLOW_PAGE, FLOW_SITE, flowStopped, LONG_HTML, LONG_MARKDOWN, LONG_PAGE, SHELL_PAGE, SHOP, SHOP_ITEM, TIKTOK_PROFILE, X_POST } from "../test/fake-porchkit.ts";
+import { CANVAS, FakePorchkit, FLOW, FLOW_PAGE, FLOW_SITE, flowPosts, flowStopped, LONG_HTML, LONG_MARKDOWN, LONG_PAGE, SHELL_PAGE, SHOP, SHOP_ITEM, TIKTOK_PROFILE, X_POST } from "../test/fake-porchkit.ts";
 import { dmUpdate, FakeTelegram, OWNER } from "../test/helpers.ts";
 
 const t0 = Date.now();
@@ -95,6 +96,7 @@ let postResult = "";
 let pointerResult = "";
 let flowResult = "";
 let retriedResult = "";
+let postsResult = "";
 let readsWhenFirstTool = -1;
 /** What the model says once it has the post (each scenario its own, so "exactly once" holds per scenario). */
 let postReply = (n: number) => `A post by Example Person; I looked at ${n} image(s).`;
@@ -116,9 +118,10 @@ const SCRIPT: Array<[RegExp, (text: string) => Response]> = [
   [/Title: Find - Example Social/, () => say("Found them, the last one by hand.")],
   [/stopped before it was done: something it needed was not on the page/, (t) => ((flowResult = t), use("browser_snapshot", {}))],
   [/find_people: Find people by what they do/, () => use("browser_flow", { site: FLOW_SITE, flow: FLOW, args: { query: "example potters" } })],
+  [/Example post 1/, (t) => ((postsResult = t), say(`Saw the posts, and ${t.split('"type":"image"').length - 1} sheet(s) of their pictures.`))],
   [/The flow is still running/, () => say("It is still going.")],
   [/This message was being answered before/, (t) => ((retriedResult = t), say("Went on after the restart."))],
-  [/find me some example (weavers|glaziers|joiners|dyers)/, (t) => use("browser_flow", { site: FLOW_SITE, flow: FLOW, args: { query: `example ${/example (\w+)/.exec(t)![1]}` } })],
+  [/find me some example (weavers|glaziers|joiners|dyers|posts)/, (t) => use("browser_flow", { site: FLOW_SITE, flow: FLOW, args: { query: `example ${/example (\w+)/.exec(t)![1]}` } })],
   [/find me some example potters/, () => use("browser_flows", {})],
   [/Under the pointer: canvas/, (t) => ((pointerResult = t), say("Started the game."))],
   [/Screenshot of Canvas game/, () => use("browser_pointer", { action: "click", x: 150, y: 125 })],
@@ -453,13 +456,22 @@ tg.updates.push(dmUpdate(16, "/stop"));
 await until("the run left going to be cancelled", () => porch.flows.runs.get("run5")!.done, 5_000);
 log("ok  /stop with no turn running: the flow left going was ended");
 
+porch.flows.waits = 0;
+porch.flows.starts.length = 0;
+porch.flows.outcome = flowPosts(24, [3]);
+tg.updates.push(dmUpdate(17, "find me some example posts"));
+await replied("Saw the posts, and 1 sheet(s) of their pictures.", "a post search reached the model with its contact sheet as an image");
+check(postsResult.includes("The pictures of entries 1 to 24, each under its entry's number:") && postsResult.includes("There is no picture of entry 3."), "the sheet's entries, and the one without a picture, are said by number");
+check(!/thumbnail|[0-9a-f]{32}/.test(postsResult.replace(/"data":"[^"]*"/g, "")), "no file key reached the model");
+await until("the turn to close", turnsIdle);
+
 // ---- 3b. a TikTok profile (an `account` answer), then a JavaScript shell (`upstream_shell`) ---------------
 const readsBeforeProfile = porch.of("/read").length;
-tg.updates.push(dmUpdate(17, `who is this? ${TIKTOK_PROFILE}`));
+tg.updates.push(dmUpdate(18, `who is this? ${TIKTOK_PROFILE}`));
 await replied("Profile: had it, 1 image(s).", "auto-read handed the model the profile, counts and bio, and its avatar as an image");
 check(!bodies.some((b) => b.includes('\\"kind\\":\\"account\\"') || b.includes('"kind":"account"')), "porchkit's JSON did not reach the model");
 await until("the turn to close", turnsIdle);
-tg.updates.push(dmUpdate(18, `what is on this page ${SHELL_PAGE}`));
+tg.updates.push(dmUpdate(19, `what is on this page ${SHELL_PAGE}`));
 await replied("Shell: try the browser.", "a JavaScript shell is an error saying so, pointing to browser_open");
 const shellReads = porch.of("/read").slice(readsBeforeProfile).map((c) => c.body);
 check(shellReads.some((b) => b.url === SHELL_PAGE && b.speculative === undefined), `read_link asked porchkit for the shell page (${JSON.stringify(shellReads)})`);
