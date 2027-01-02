@@ -99,6 +99,8 @@ export {
   type FetchStatus,
   type FileRef,
   type Page,
+  type Pdf,
+  type Picture,
   type Post,
   type PostAuthor,
   type PostImage,

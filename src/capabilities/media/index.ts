@@ -51,8 +51,8 @@ import { searchText, sendSong, SONG_LIMITS, type SongArgs, type SongLimits } fro
  * no chat loses a way to read a link when web_fetch goes (web/index.ts).
  *
  *   tools     read_link(url, comments?, offset?, video?): any link read through porchkit's `/read` (a post,
- *             a page, raw text), as text with the post's images as images (read.ts); save_link(url, what?):
- *             a page's whole text or the page as received into ~/inbox/ on the computer (read.ts; owner-only,
+ *             a page, a picture, a PDF, raw text), as text with its images as images (read.ts); save_link(url, what?):
+ *             a page's or a PDF's whole text, or the file as received (a picture too), into ~/inbox/ on the computer (read.ts; owner-only,
  *             as video_fetch, and offered only where the chat has the computer).
  *             video_probe(url): what a video is, as a few lines; video_subs(url, lang?, from?, to?): its
  *             subtitles as `[mm:ss] line` text, in pages; video_sheet(url | path, …): contact sheets, from
@@ -205,7 +205,7 @@ export function readSection(computer: boolean, delegated = false, autoread = fal
   const who = delegated ? "the owner or this group's operators" : "the owner";
   return `## Reading links
 
-To read any link, use \`read_link\`: a social post comes whole (its full text, who posted it and when, the post it quotes, and its pictures shown to you), an article or other page as markdown, JSON and plain text as they are. A post's video comes with what it is, what is said in it and a few frames when it is short; the video tools below go further with its link. \`comments\` adds a post's replies. A long page is cut: call read_link again with the \`offset\` it gives to read on${
+To read any link, use \`read_link\`: a social post comes whole (its full text, who posted it and when, the post it quotes, and its pictures shown to you), an article or other page as markdown, a picture's own link as the picture, a PDF as its text (and a picture of a page that is only scanned), a text file as it is. A post's video comes with what it is, what is said in it and a few frames when it is short; the video tools below go further with its link. \`comments\` adds a post's replies. A long page or PDF is cut: call read_link again with the \`offset\` it gives to read on${
     computer ? `, or have the whole text put on your computer with \`save_link\` (only ${who} can ask for that)` : ""
   }. When a message is followed by "(Prepared: … read_link …)", its link was read already and read_link answers at once.${autoread ? ` ${AUTOREAD_SENTENCE}` : ""}
 

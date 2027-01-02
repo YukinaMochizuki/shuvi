@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { err, ok, type ToolContent, type ToolDef, type ToolResult } from "agent-runtime";
 import { linkSchema, porchkitTools, readContent as sharedReadContent, renderRead as sharedRenderRead, type Rendered } from "agent-runtime/tools/porchkit";
-import { describeRead, FILE_KEY, READ_BROWSER_HINT, SHUVI_WORDING, type FileRef, type Page, type Porchkit, type Raw, type ReadAnswer } from "../../porchkit/client.ts";
+import { describeRead, FILE_KEY, READ_BROWSER_HINT, SHUVI_WORDING, type FileRef, type Page, type Pdf, type Picture, type Porchkit, type Raw, type ReadAnswer } from "../../porchkit/client.ts";
 import type { Db } from "../../store/db.ts";
 import type { Chat } from "../../store/events.ts";
 import type { ComputerConfig } from "../computer/config.ts";
@@ -20,8 +20,8 @@ import { joinedRead } from "./prewarm.ts";
  * lookout's expert): it asks porchkit's `POST /read` (its decision docs/decisions/read.md is the contract) and hands
  * the model compact text, never porchkit's JSON: a post with its images as IMAGE BLOCKS (fetched with the token, never
  * shown as a URL or a key), each video's probe lines, transcript, song, poster and sheet; a page as markdown, with how
- * to read on when cut, and a line above the text when the site's paywall cut it; raw text; an account. At most
- * `MAX_READ_IMAGES` images per call. An answer that holds nothing (a JavaScript shell porchkit let through, a page
+ * to read on when cut, and a line above the text when the site's paywall cut it; raw text; a picture; a PDF; an account. At most
+ * `MAX_READ_IMAGES` images per call (`images_from` goes on). An answer that holds nothing (a JavaScript shell porchkit let through, a page
  * with no text) is an error there, never a page. What shuvi adds around it, here:
  *
  *   - its wording (client.ts `SHUVI_WORDING`: "the home relay", "the owner's home connection", the song line's
@@ -46,7 +46,8 @@ import { joinedRead } from "./prewarm.ts";
  * its call was given up on: auto-read's cap, a stop), save_link once the save has succeeded and its answer returns;
  * the keepers record them (one per turn and thing read: lookout's contacts.ts).
  *
- * `save_link` puts a page's (or raw answer's) whole text and/or the page as received into ~/inbox/ on the
+ * `save_link` puts a page's, a PDF's or a raw answer's whole text and/or the file as received (a picture is only
+ * that) into ~/inbox/ on the
  * chat's computer: porchkit's file keys (`full`, `original`) copied by video_fetch's resumable copy
  * (fetch.ts `copyInto`), or, for a page read whole, the text itself. It acts for the owner, as every way of
  * putting a file on the computer does (`ownerOnly`, delegable to a group's operators with media).
@@ -73,12 +74,15 @@ export function readContent(porch: Porchkit, r: Rendered, signal?: AbortSignal):
 
 // ---- save_link ----------------------------------------------------------------------------------------
 
-const EXT: Record<string, string> = { "text/html": "html", "application/xhtml+xml": "html", "application/json": "json", "text/plain": "txt", "text/markdown": "md", "text/csv": "csv", "application/xml": "xml", "text/xml": "xml" };
+const EXT: Record<string, string> = { "text/html": "html", "application/xhtml+xml": "html", "application/json": "json", "text/plain": "txt", "text/markdown": "md", "text/csv": "csv", "application/xml": "xml", "text/xml": "xml", "application/pdf": "pdf", "image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp", "image/avif": "avif", "image/heic": "heic", "image/tiff": "tif", "image/bmp": "bmp" };
 const extOf = (type: string | null | undefined, fallback: string) => EXT[(type ?? "").split(";")[0]!.trim().toLowerCase()] ?? fallback;
 
+/** What save_link saves of a link; any other kind has another way (`NOT_SAVED`). */
+export type Saved = Page | Raw | Pdf | Picture;
+
 /** `inbox/<slug>-<hash>`: a slug from the title (or the link), and the link's key so two pages never collide. */
-export function saveBase(a: Page | Raw, url: string): string {
-  let words = a.kind === "page" ? (a.title ?? "") : "";
+export function saveBase(a: Saved, url: string): string {
+  let words = a.kind === "page" || a.kind === "pdf" ? (a.title ?? "") : "";
   if (!words.trim()) {
     try {
       const u = new URL(a.canonical_url ?? url);
@@ -102,11 +106,12 @@ type SavePlan = { path: string; what: string; from: { key: string } | { bytes: U
 const kb = (b: number) => (b >= 1e6 ? `${(b / 1e6).toFixed(1)} MB` : `${Math.max(1, Math.round(b / 1e3))} KB`);
 
 /** What save_link writes for `what`, or why it can't. */
-export function savePlan(a: Page | Raw, url: string, what: "text" | "original" | "both"): { plans: SavePlan[]; notes: string[] } | { error: string } {
+export function savePlan(a: Saved, url: string, what: "text" | "original" | "both"): { plans: SavePlan[]; notes: string[] } | { error: string } {
   const base = saveBase(a, url);
   const plans: SavePlan[] = [];
   const notes: string[] = [];
   const file = (f: FileRef | null | undefined) => (f?.key ? { key: f.key } : undefined);
+  if (a.kind === "image") return { plans: [{ path: `${base}.${extOf(a.content_type ?? a.file.type, "bin")}`, what: "the picture as received", from: { key: a.file.key } }], notes };
   if (a.kind === "raw") {
     // The raw text is the body as received: one file, whichever is asked for.
     const ext = extOf(a.content_type ?? a.original?.type, "txt");
@@ -116,15 +121,17 @@ export function savePlan(a: Page | Raw, url: string, what: "text" | "original" |
     else return { error: "The media service kept no whole copy of that answer, so only what read_link shows can be had; read on with its offset." };
     return { plans, notes };
   }
+  const thing = a.kind === "pdf" ? "PDF" : "page";
   if (what !== "original") {
     const full = file(a.full);
-    if (full) plans.push({ path: `${base}.md`, what: "the whole text as markdown", from: full });
-    else if (!a.truncated) plans.push({ path: `${base}.md`, what: "the whole text as markdown", from: { bytes: new TextEncoder().encode(a.markdown) } });
-    else return { error: "The media service kept no whole copy of that page's text, so only what read_link shows can be had; read on with its offset." };
+    const [path, said, text] = a.kind === "pdf" ? [`${base}.txt`, "the whole text, page by page", a.text] : [`${base}.md`, "the whole text as markdown", a.markdown];
+    if (full) plans.push({ path, what: said, from: full });
+    else if (!a.truncated) plans.push({ path, what: said, from: { bytes: new TextEncoder().encode(text) } });
+    else return { error: "The media service kept no whole copy of that text, so only what read_link shows can be had; read on with its offset." };
   }
   if (what !== "text") {
     const orig = file(a.original);
-    if (orig) plans.push({ path: `${base}.${extOf(a.original?.type, "html")}`, what: "the page as received", from: orig });
+    if (orig) plans.push({ path: `${base}.${extOf(a.original?.type, "html")}`, what: `the ${thing} as received`, from: orig });
     else if (what === "original") return { error: "The media service did not keep that page as received (it keeps it when the text was cut, or read poorly). save_link with what: \"text\" saves the text." };
     else notes.push("The page as received was not kept by the media service (it keeps it when the text was cut, or read poorly); only the text is saved.");
   }
@@ -149,6 +156,15 @@ export interface ReadToolsContext {
   report?: (c: Contact) => void;
 }
 
+const ONLY = "save_link only saves pages, PDFs, pictures and text files";
+/** Why save_link saves nothing of a link, and the way that there is. */
+const NOT_SAVED = {
+  post: `That link is a post: read_link shows it whole, images included, and ${ONLY}. A video in it goes onto the computer with video_fetch and its url.`,
+  account: `That link is an account's profile: read_link shows it whole (name, counts, bio, avatar), and ${ONLY}.`,
+  media: `That link is an audio or video file: video_fetch puts it onto the computer, and ${ONLY}.`,
+  torrent: `That link is a torrent's page: read_link shows it whole, and ${ONLY}.`,
+} as const;
+
 export function readTools(x: ReadToolsContext): ToolDef[] {
   const { db, chat, turnId, porch, computer } = x;
 
@@ -171,8 +187,8 @@ export function readTools(x: ReadToolsContext): ToolDef[] {
   const saveLink: ToolDef<{ url: string; what?: "text" | "original" | "both" }> = {
     name: "save_link",
     description:
-      "Save a page's whole text (markdown) and/or the page as it was received into ~/inbox/ on your computer, to work on it there (a long page read_link cuts, a document to parse). Only the owner may ask for it. " +
-      '`what`: "text" (the default), "original" or "both". For JSON or plain text, the body as received. Not for posts (read_link shows them whole) or videos (video_fetch).',
+      "Save a page's whole text (markdown) and/or the page as it was received into ~/inbox/ on your computer, to work on it there (a long page read_link cuts, a document to parse); a PDF's text and/or the PDF, or a picture as it is, the same way. Only the owner may ask for it. " +
+      '`what`: "text" (the default), "original" or "both". For a text file, the body as received. Not for posts (read_link shows them whole) or videos (video_fetch).',
     inputSchema: {
       url: link,
       what: z.enum(["text", "original", "both"]).optional().describe('"text" (default), "original" or "both"'),
@@ -184,8 +200,7 @@ export function readTools(x: ReadToolsContext): ToolDef[] {
       } catch (e) {
         return err(describeRead(e));
       }
-      if (answer.kind === "post") return err("That link is a post: read_link shows it whole, images included, and save_link only saves pages and raw text. A video in it goes onto the computer with video_fetch and its url.");
-      if (answer.kind === "account") return err("That link is an account's profile: read_link shows it whole (name, counts, bio, avatar), and save_link only saves pages and raw text.");
+      if (answer.kind === "post" || answer.kind === "account" || answer.kind === "media" || answer.kind === "torrent") return err(NOT_SAVED[answer.kind]);
       const plan = savePlan(answer, a.url, a.what ?? "text");
       if ("error" in plan) return err(plan.error);
       for (const p of plan.plans) if ("key" in p.from && !FILE_KEY.test(p.from.key)) return err("The media service answered with a file key that is not its own; nothing was saved.");
