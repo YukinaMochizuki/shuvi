@@ -72,6 +72,7 @@ bun scripts/e2e-computer.ts  # each chat's computer on a fake Hangar: exec, a ba
 bun scripts/e2e-groups.ts    # a group: triggers, unseen messages, owner-only refusal, an unknown group added
 bun scripts/e2e-media.ts     # videos from links on a fake porchkit: a prewarmed read, a probe, sheets of a link, a fetch into ~/inbox
 bun scripts/e2e-read.ts      # reading links on the same fakes (read_link, save_link, the prewarm), and her browser: open a page, click, a flow
+bun scripts/e2e-page-readings.ts  # a page read for lookout's expert: the owner's cards, the reading, restarts
 bun scripts/e2e-drain.ts     # SIGTERM drains: a running turn finishes and is delivered, exit 0; the deadline stops and retries
 bun scripts/e2e-warm.ts      # warm runners on: a chat's turns on one resident CLI, re-warm on a home/ edit, /stop, restarts; timings
 bun scripts/console-fixture.ts  # the console over made-up fixture data, on 127.0.0.1:8787, to look at
@@ -230,6 +231,18 @@ expert wakes the job when its turn ends (`POST /lookout/expert-wake` on the hook
 `SHUVI_INBOUND_LOOKOUT_TOKEN`), so the reply is read at once. With `SHUVI_LOOKOUT_UI_URL` set, the reply links
 the session's page in lookout's web UI. The expert's own messages (its questions, once a day; a reply while the
 owner is away from lookout's web page) come in through the inbound source `lookout` and name their session.
+
+When the expert cannot read a page itself, it may ask her to (`src/capabilities/lookout/readings/`). With porchkit, the
+hooks and `SHUVI_INBOUND_LOOKOUT_TOKEN` set, its request (`POST /lookout/page-requests`) becomes a card in the control
+bot, one per page, answerable for 24 hours; a run nobody talks with names the time its cards go out. Nothing is opened
+before the owner approves. Approved, she reads the page in a conversation of its own, apart from every chat, whose only
+tools are those on one browser window. porchkit holds that window to looking: reading, scrolling, finding, links within
+the site, tabs, what unfolds and the search field are free; one button, or a link to another site, is a card of its own
+with a screenshot, answerable for 15 minutes and good once; typing elsewhere, passwords, orders, uploads, downloads and
+acting at coordinates are refused whatever anyone approved. She keeps up to 5 pages (text and a screenshot each), which
+the expert reads from `/lookout/page-results` for 7 days. lookout is told how each request ended (`POST
+/v1/sessions/<session>/page-readings`). Needs a control bot, a Claude model, and a porchkit with look-only sessions:
+an older one refuses the first act, and the request ends as failed, nothing read.
 
 ## Each chat's computer
 

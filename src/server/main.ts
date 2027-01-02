@@ -328,7 +328,8 @@ if (cfg.controlBotToken) {
 }
 
 const files = telegramFiles(api, cfg.botToken, cfg.telegramApiRoot);
-startLoops(capabilityLoops(capabilities, { db, home: cfg.home, timeZone: cfg.timeZone, ownerId: cfg.ownerId, policy: () => policies.current(), files, signal: stop.signal }), stop.signal);
+const leaving: (() => Promise<void>)[] = [];
+startLoops(capabilityLoops(capabilities, { db, onLeave: (f) => void leaving.push(f), home: cfg.home, timeZone: cfg.timeZone, ownerId: cfg.ownerId, policy: () => policies.current(), files, signal: stop.signal }), stop.signal);
 
 /** At exit, how long the drain's alerts may take to reach the owner, and how long a send in flight may take. */
 const CONTROL_FLUSH_MS = 5_000;
@@ -343,6 +344,7 @@ async function shutdown(signal: string): Promise<void> {
   vitals.draining = true;
   vitals.drainDeadline = Date.now() + cfg.drainMs;
   intake.abort();
+  const left = leaving.map((f) => f().catch((e) => console.error("drain: a capability did not stop cleanly:", e)));
   // No runner stays warm after its turn now, and the idle ones leave (server/warm.ts).
   try {
     const retired = drainWarmRunners(db);
@@ -365,10 +367,10 @@ async function shutdown(signal: string): Promise<void> {
     while (pendingControl(db).length && Date.now() < until) await Bun.sleep(200);
   }
   // Stop every loop, and let the senders finish the pass in flight (capped): a send cut off between Telegram
-  // accepting it and its id being recorded would be sent again by the next server.
+  // accepting it and its id being recorded would be sent again by the next server. The capabilities' own processes too.
   stop.abort();
-  const settled = await Promise.race([Promise.all(senders).then(() => true), Bun.sleep(SEND_SETTLE_MS).then(() => false)]);
-  console.log(`shuvi server exiting${settled ? "" : " (a send was still in flight after the cap)"}`);
+  const settled = await Promise.race([Promise.all([...senders, ...left]).then(() => true), Bun.sleep(SEND_SETTLE_MS).then(() => false)]);
+  console.log(`shuvi server exiting${settled ? "" : " (a send, or a capability's process, was still going after the cap)"}`);
   process.exit(0);
 }
 process.on("SIGINT", () => void shutdown("SIGINT"));

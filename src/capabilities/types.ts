@@ -117,6 +117,9 @@ export interface ServerContext {
   files: TelegramFiles;
   /** Aborted when the server is shutting down. */
   signal: AbortSignal;
+  /** Call `stop` when the server begins to leave (its drain), and wait for it, a few seconds at most, before it exits:
+   *  for a capability with a process of its own, which a container would otherwise kill with the server. */
+  onLeave?: (stop: () => Promise<void>) => void;
   /** Every enabled capability's job kinds (`jobKinds`), filled by `capabilityLoops`. */
   jobKinds?: readonly JobKind[];
   /** Every enabled capability's hook routes (`hookRoutes`), filled by `capabilityLoops`. */

@@ -455,6 +455,12 @@ An **inbound source** carries external events the assistant did not start (a mon
 `home/inbound.yaml`; its token is in the server's environment (`SHUVI_INBOUND_<NAME>_TOKEN`), never in
 `home/`, which the assistant can read. It becomes an `external` event in that chat.
 
+One kind of work is asked for from outside and belongs to **no chat**: a page lookout's expert could not read
+(src/capabilities/lookout/readings/). The owner's approval names one page, and giving it to a chat's turn would widen it:
+the chat would hold every tool it has, and its history the owner's other words. So it runs as a conversation of its own,
+with no tool but looking at that page's window, and its cards have no origin chat, so an approval never becomes an event
+or the owner speaking. What the window may do is enforced by porchkit, not by the prompt.
+
 ## 11. Media
 
 The framework does not filter noise on the assistant's behalf, and does not prefetch links, with one
@@ -871,6 +877,10 @@ it: a runner child can no longer outlive the server, so invariant 3 is kept by w
    told in the control bot;
 4. the senders finish the send in flight (up to 10 s, so a message Telegram accepted is recorded and not
    sent again by the next server), and the server exits 0.
+
+A capability with a process of its own (a page reading, `capabilities/lookout/readings/`) is told as the drain
+begins (`ServerContext.onLeave`): it starts nothing more, stops that process with SIGTERM, and the server waits for it
+before it exits, within the cap of step 4. The process gives its row back, and the next server reads on.
 
 What holds through it:
 
