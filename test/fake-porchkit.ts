@@ -36,11 +36,13 @@ import { createHash } from "node:crypto";
  *                       (`RAW_JSON`), a known video's link (`videos`) as a `youtube` post whose video carries
  *                       its probe and poster; the X post's video (not on a speculative read) carries `song`
  *                       (`SONG`, as /media/song answers it); a TikTok profile (`TIKTOK_PROFILE`) as an `account`
- *                       (name, handle, ids, bio, avatar as a file key, counts, verified), one that gives only its
+ *                       (name, handle, ids, bio, avatar as a file key, metrics, verified), one that gives only its
  *                       handle (`TIKTOK_BARE`: no counts, no bio, no avatar); a JavaScript shell (`SHELL_PAGE`) is
  *                       502 upstream_shell, and one answered as a page (`SHELL_TEXT_PAGE`) is a 200 with a shell's
  *                       text; a bot check (`BLOCKED_PAGE`) is 502 upstream_blocked; an article its paywall cut
- *                       (`CUT_PAGE`) is a page with `cut_by_paywall`; a `.pdf` is 415 unsupported_type; anything
+ *                       (`CUT_PAGE`) is a page with `cut_by_paywall`; a PDF (`PDF_FILE`: one page
+ *                       of text, one a picture), a picture (`PICTURE_FILE`) and a video file (`VIDEO_FILE`) by their own
+ *                       URLs; a `.zip` is 415 unsupported_type; anything
  *                       else 404. A speculative read leaves a video's transcript and sheet out, as porchkit does.
  *                       Its files (images, posters, the page's whole text and original) are served by
  *                       GET /files/<key>.
@@ -335,6 +337,9 @@ export const REDDIT_POST = "https://www.reddit.com/r/example/comments/abc123/an_
 export const LONG_PAGE = "https://news.example.com/long-article";
 export const SHORT_PAGE = "https://news.example.com/short-note";
 export const RAW_JSON = "https://api.example.com/data.json";
+export const PDF_FILE = "https://docs.example.com/programme.pdf";
+export const PICTURE_FILE = "https://img.example.com/poster.jpg";
+export const VIDEO_FILE = "https://files.example.com/clip.mp4";
 export const TIKTOK_PROFILE = "https://www.tiktok.com/@example_dancer";
 export const TIKTOK_BARE = "https://www.tiktok.com/@example_quiet";
 export const SHELL_PAGE = "https://shell.example.com/app";
@@ -1146,7 +1151,18 @@ export class FakePorchkit {
     const video = (body.video as string) ?? "auto";
     const offset = Number(body.offset ?? 0);
     const base = { cached: false };
-    if (/\.pdf(\?|$)/i.test(url)) return Response.json({ error: "unsupported_type", content_type: "application/pdf", detail: "application/pdf is not read by /read" }, { status: 415 });
+    if (/\.zip(\?|$)/i.test(url)) return Response.json({ error: "unsupported_type", content_type: "application/zip", detail: "the URL is application/zip, which porchkit does not read" }, { status: 415 });
+    if (url === PDF_FILE)
+      return Response.json({
+        kind: "pdf", source: "generic", via: "http", canonical_url: url, title: "Example programme", byline: null, pages: 2,
+        text: "[page 1]\nDoors open at six.\n\n[page 2]\n(no text here: see the picture of this page)\n\n",
+        pictures: [{ page: 2, key: this.keep("pdf-page-2", TINY_JPEG, "image/jpeg") }],
+        truncated: false, offset: 0, next_offset: null, total_chars: 84, full: null,
+        original: { key: this.keep("pdf-original", FAKE_PDF, "application/pdf"), bytes: FAKE_PDF.length, type: "application/pdf" },
+        notes: [], ...base,
+      });
+    if (url === PICTURE_FILE) return Response.json({ kind: "image", source: "generic", via: "http", canonical_url: url, content_type: "image/jpeg", width: 1200, height: 800, file: { key: this.keep("picture", TINY_JPEG, "image/jpeg"), bytes: TINY_JPEG.length, type: "image/jpeg" }, notes: [], ...base });
+    if (url === VIDEO_FILE) return Response.json({ kind: "media", source: "generic", via: "http", canonical_url: url, type: "video", content_type: "video/mp4", bytes: 991017, media_url: url, notes: [], ...base });
 
     const xId = url.match(/^https:\/\/(?:www\.|mobile\.)?(?:x|twitter)\.com\/[^/]+\/status\/(\d+)/)?.[1];
     if (xId === "1234567890") {
@@ -1252,13 +1268,13 @@ export class FakePorchkit {
         via: "rehydration",
         canonical_url: TIKTOK_PROFILE,
         url: TIKTOK_PROFILE,
-        handle: "example_dancer",
+        id: "tiktok:6800000000000000001",
+        ids: { uid: "6800000000000000001", sec_uid: "MS4wLjABAAAAexample" },
+        handle: "@example_dancer",
         name: "Example Dancer",
-        sec_uid: "MS4wLjABAAAAexample",
-        uid: "6800000000000000001",
         bio: "Dancing, made up for tests.\nBookings: see link",
-        avatar: { key: this.keep("tiktok-avatar", TINY_JPEG, "image/jpeg"), bytes: TINY_JPEG.length, type: "image/jpeg" },
-        counts: { followers: 12345, following: 67, likes: 890123, videos: 42 },
+        avatar: { type: "image", key: this.keep("tiktok-avatar", TINY_JPEG, "image/jpeg"), width: 720, height: 720, alt: null },
+        metrics: { followers: 12345, following: 67, likes: 890123, posts: 42 },
         verified: true,
         private: false,
         notes: [],
@@ -1266,8 +1282,8 @@ export class FakePorchkit {
       });
     }
     if (url === TIKTOK_BARE) {
-      // An answer with only what the site gave: no name, no counts, no bio, no avatar, an id as a number.
-      return Response.json({ kind: "account", source: "tiktok", canonical_url: TIKTOK_BARE, handle: "@example_quiet", uid: 6800000000000002, counts: { followers: null }, private: true, extra_field_from_a_newer_porchkit: { x: 1 }, ...base });
+      // An answer with only what the site gave: no name, no counts, no bio, no avatar.
+      return Response.json({ kind: "account", source: "tiktok", canonical_url: TIKTOK_BARE, handle: "@example_quiet", id: "tiktok:6800000000000002", metrics: { followers: null }, private: true, extra_field_from_a_newer_porchkit: { x: 1 }, ...base });
     }
     if (url === SHELL_TEXT_PAGE) {
       return Response.json({ kind: "page", source: "generic", via: "http", canonical_url: url, title: "", markdown: "Please wait...\nLoading...", truncated: false, offset: 0, notes: [], ...base });

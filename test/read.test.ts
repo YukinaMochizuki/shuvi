@@ -17,7 +17,7 @@ import { recordBatch } from "../src/server/poller.ts";
 import type { Db } from "../src/store/db.ts";
 import { claimTurn } from "../src/store/turns.ts";
 import { FakeHangar } from "./fake-hangar.ts";
-import { BLOCKED_PAGE, CUT_PAGE, FakePorchkit, LONG_HTML, LONG_MARKDOWN, LONG_PAGE, RAW_JSON, REDDIT_POST, SHELL_PAGE, SHELL_TEXT_PAGE, SHORT_PAGE, TIKTOK_BARE, TIKTOK_PROFILE, TINY_JPEG, X_POST } from "./fake-porchkit.ts";
+import { BLOCKED_PAGE, CUT_PAGE, FAKE_PDF, FakePorchkit, LONG_HTML, LONG_MARKDOWN, LONG_PAGE, PDF_FILE, PICTURE_FILE, RAW_JSON, REDDIT_POST, SHELL_PAGE, SHELL_TEXT_PAGE, SHORT_PAGE, TIKTOK_BARE, TIKTOK_PROFILE, TINY_JPEG, VIDEO_FILE, X_POST } from "./fake-porchkit.ts";
 import { dmUpdate, memDb, OWNER, ownerChatId, ownerSays, ScriptedAdapter, type Step } from "./helpers.ts";
 
 const fakes: { stop(): void }[] = [];
@@ -176,10 +176,10 @@ describe("a post", () => {
     };
     const r = renderRead(post, { saveable: false });
     expect(r.images).toHaveLength(MAX_READ_IMAGES);
-    expect(r.leftOut).toBe(2);
+    expect(r.leftOut).toBe(3); // the one not fetched among them: asked for, it is
     expect(r.text).toContain(`Image ${MAX_READ_IMAGES + 1}: not shown (one read_link returns at most ${MAX_READ_IMAGES} images)`);
     expect(r.text).toContain(`Image ${MAX_READ_IMAGES + 3}: not fetched by the media service`);
-    expect(r.text).toEndWith(`(2 more image(s) not shown: one read_link returns at most ${MAX_READ_IMAGES}.)`);
+    expect(r.text).toEndWith(`(3 more image(s) not shown: one read_link returns at most ${MAX_READ_IMAGES}. Call it again with images_from: ${MAX_READ_IMAGES + 1}, and the same other arguments, for the next.)`);
   });
 });
 
@@ -194,7 +194,7 @@ describe("a page", () => {
       `…(cut at character 20,000 of ${LONG_MARKDOWN.length.toLocaleString("en-US")}. To read on, call read_link again with offset: 20000 (free: it comes from the cache). save_link puts the whole text onto your computer (for the owner).)`,
     );
     expect(r.text).toContain("Videos on the page: https://www.youtube.com/watch?v=abc123def45 — video_probe, video_subs and video_sheet look at them.");
-    expect(r.text).toContain('Images on the page (1, listed, not fetched): https://news.example.com/a.jpg ("An example picture")');
+    expect(r.text).toContain('Images on the page, by their links (read_link on one shows it) (1): https://news.example.com/a.jpg ("An example picture")');
     expect(r.text).toContain("Links (1): https://news.example.com/next");
     expect(r.images).toHaveLength(0);
     expect(renderRead(a, { saveable: false }).text).not.toContain("save_link");
@@ -228,8 +228,8 @@ describe("an account (a social profile)", () => {
         "Account on TikTok: Example Dancer (@example_dancer)",
         "verified",
         "Link: https://www.tiktok.com/@example_dancer",
-        "12,345 followers · 67 following · 890,123 likes · 42 videos",
-        "IDs: uid 6800000000000000001, sec_uid MS4wLjABAAAAexample",
+        "12,345 followers · 67 following · 890,123 likes · 42 posts",
+        "IDs: tiktok:6800000000000000001, uid 6800000000000000001, sec_uid MS4wLjABAAAAexample",
         "",
         "Bio:\nDancing, made up for tests.\nBookings: see link",
         "",
@@ -238,13 +238,13 @@ describe("an account (a social profile)", () => {
         "(1 image(s) follow, in order.)",
       ].join("\n"),
     );
-    expect(r.images).toEqual([{ label: "Example Dancer (@example_dancer)'s avatar", source: { file: (a as { avatar: { key: string } }).avatar.key } }]);
+    expect(r.images).toEqual([{ n: 1, label: "Example Dancer (@example_dancer)'s avatar", source: { file: (a as { avatar: { key: string } }).avatar.key } }]);
     const content = await readContent(client(p), r);
     expect(content.filter((c) => c.type === "image")).toHaveLength(1);
     expect(JSON.stringify(content)).not.toContain("/files/");
   });
 
-  test("only what the site gave: missing counts are said to be missing, never zero; a numeric id, extra fields, no avatar", async () => {
+  test("only what the site gave: missing counts are said to be missing, never zero; extra fields, no avatar", async () => {
     const p = porch();
     const r = renderRead(await client(p).read({ url: TIKTOK_BARE }), { saveable: false });
     expect(r.text).toBe(
@@ -253,15 +253,15 @@ describe("an account (a social profile)", () => {
         "private (its posts are shown only to its followers)",
         "Link: https://www.tiktok.com/@example_quiet",
         "Counts: the site gave none (followers, likes and the rest are unknown, not zero).",
-        "IDs: uid 6800000000000002",
+        "IDs: tiktok:6800000000000002",
         "",
         "(no bio)",
       ].join("\n"),
     );
     expect(r.images).toHaveLength(0);
     // Some counts given: the rest named as not given.
-    const some = renderRead({ kind: "account", handle: "a", counts: { followers: 0, videos: 3 } }, { saveable: false }).text;
-    expect(some).toContain("0 followers · 3 videos (not given: following, likes)");
+    const some = renderRead({ kind: "account", handle: "a", metrics: { followers: 0, posts: 3 } }, { saveable: false }).text;
+    expect(some).toContain("0 followers · 3 posts (not given: following, likes)");
     // An avatar that is a URL, not porchkit's file key, is never fetched nor shown.
     const url = renderRead({ kind: "account", handle: "a", avatar: "https://p16.tiktokcdn.com/a.jpeg" } as never, { saveable: false });
     expect(url.images).toHaveLength(0);
@@ -302,7 +302,7 @@ describe("porchkit's errors, as the model reads them", () => {
     expect(await fail("https://x.com/busy/status/1")).toBe(
       "Not now: links are read through the owner's home connection, which keeps a request budget for each site, and that budget is used up for now. It should free up in about 3 minutes. Tell whoever asked that it is busy right now and roughly how long, rather than trying again and again.",
     );
-    expect(await fail("https://docs.example.com/report.pdf")).toBe("That link leads to a file of type application/pdf, which read_link does not read: it reads posts, web pages, JSON and plain text. Say what it is rather than guessing at what is in it.");
+    expect(await fail("https://docs.example.com/report.zip")).toBe("That link leads to a file of type application/zip, which read_link does not read: it reads posts, web pages, pictures, PDFs and text files. (the URL is application/zip, which porchkit does not read.) Say what it is rather than guessing at what is in it.");
     expect(describeRead(new PorchkitError(415, "unsupported_type", "an archive"))).toContain("(an archive.)");
     expect(await fail("https://nothing.example.com/")).toBe("Nothing to read there: nothing at that URL.");
     // A JavaScript shell ("Please wait...") is an error, never a page: nothing may be judged from it.
@@ -684,6 +684,31 @@ describe("save_link", () => {
     expect(text(a.toolResults[1]!.result)).toContain("did not keep that page as received");
     expect(text(a.toolResults[2]!.result)).toStartWith("That link is a post: read_link shows it whole");
     expect(p.of("/files/")).toHaveLength(0);
+  });
+
+  test("a PDF is shown and saved as its text and as received, a picture as it is; a video file is refused with video_fetch", async () => {
+    const { p, hangar, env } = world();
+    const db = memDb();
+    ownerSays(db, "save those");
+    const a = await dmTurn(db, env, [
+      { tool: "read_link", args: { url: PDF_FILE } },
+      { tool: "read_link", args: { url: PICTURE_FILE } },
+      { tool: "save_link", args: { url: PDF_FILE, what: "both" } },
+      { tool: "save_link", args: { url: PICTURE_FILE } },
+      { tool: "save_link", args: { url: VIDEO_FILE } },
+      { tool: "pass" },
+    ]);
+    const [pdf, picture, savedPdf, savedPicture, video] = a.toolResults.map((r) => r.result);
+    expect(text(pdf!)).toContain("Doors open at six.");
+    expect(images(pdf!)).toHaveLength(1); // the page that is only a picture
+    expect(images(picture!)).toHaveLength(1);
+    const file = (r: ToolResult, ext: string) => readFileSync(join(hangar.home("shuvi-1001"), text(r).match(new RegExp(`~/(inbox/[a-z0-9-]+\\.${ext})`))![1]!));
+    expect(file(savedPdf!, "txt").toString()).toContain("Doors open at six.");
+    expect(file(savedPdf!, "pdf").equals(Buffer.from(FAKE_PDF))).toBe(true);
+    expect(file(savedPicture!, "jpg").equals(Buffer.from(TINY_JPEG))).toBe(true);
+    expect(video!.isError).toBe(true);
+    expect(text(video!)).toContain("video_fetch puts it onto the computer");
+    expect(p.of("/files/").length).toBeGreaterThan(0);
   });
 
   test("only the owner may ask: in a group, a stranger's call is refused with why and what instead", async () => {

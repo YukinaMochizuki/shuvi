@@ -209,7 +209,7 @@ export async function joinedRead(
   const row = await waitInFlight(db, chatId, hash, "read", opts);
   // A read that may be given up on (`signal`) asks on its own: its abort must not fail another call sharing it.
   if (opts.signal) return { answer: await porch.read(req, opts.signal), joined: row?.outcome === "ok" ? "prewarm" : null };
-  const key = `${hash}|${req.comments ?? 0}|${req.video ?? "auto"}|${req.offset ?? 0}`;
+  const key = `${hash}|${req.comments ?? 0}|${req.video ?? "auto"}|${req.offset ?? 0}|${req.whole ? "whole" : ""}`;
   const shared = readFlights.get(key);
   if (shared) return { answer: await shared, joined: "flight" };
   const p = porch.read(req).finally(() => readFlights.delete(key));

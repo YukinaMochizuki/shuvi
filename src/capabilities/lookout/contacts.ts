@@ -207,11 +207,12 @@ const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v =
  * `submitter`. A post's also its `id`, `author`,
  * `created_at`, `lang`, its text (cut to `MAX_READ_TEXT`), every media item (its `type` and `media_url`, so lookout
  * counts them: a reel is a post whose one media is its video), a video's probe as `videoOf` keys it (with yt-dlp's
- * `extractor_key`), and its quoted post, one level. Never a page's markdown, raw text, a torrent's description, a
+ * `extractor_key`), and its quoted post, one level. Never a page's markdown, a PDF's or raw text, a torrent's description, a
  * profile's ids and counts, a video's transcript, poster, sheet or song, metrics, replies, links or notes.
  */
 export function readOf(a: Record<string, unknown>, quoted = false): Record<string, unknown> {
-  const out = pick(a, ["kind", "source", "canonical_url", "id", "created_at", "lang", "title", "site_name", "published", "info_hash", "size", "category", "submitter"]);
+  const out: Record<string, unknown> = pick(a, ["kind", "source", "canonical_url", "id", "created_at", "lang", "title", "site_name", "published", "info_hash", "size", "category", "submitter"]);
+  if (a.kind === "account") delete out.id;
   if (a.kind !== "post") return out;
   if (str(a.text)) out.text = cutBytes(a.text as string, MAX_READ_TEXT);
   const author = authorOf(a.author as Post["author"]);
@@ -270,6 +271,7 @@ function ofAnswer(a: ReadAnswer): Pick<ContactBody, "title" | "excerpt" | "read"
     return { title: `Post${site ? ` on ${site}` : ""} by ${who(a)}`, excerpt: `${a.text?.trim() ?? ""}${quoted}`.trim(), read };
   }
   if (a.kind === "page") return { ...(str(a.title) ? { title: a.title!.trim() } : {}), excerpt: a.markdown ?? "", read };
+  if (a.kind === "pdf") return { ...(str(a.title) ? { title: a.title!.trim() } : {}), excerpt: a.text, read };
   if (a.kind === "account") return { title: accountTitle(a), excerpt: str(a.bio)?.trim() ?? "", read };
   return { excerpt: (a as { text?: string }).text ?? "", read };
 }
