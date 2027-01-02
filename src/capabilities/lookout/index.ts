@@ -11,6 +11,7 @@ import { nodePage, queryLink } from "./links.ts";
 import { scopeFor, turnSaysPrivate } from "./private.ts";
 import { noticeRoute } from "./expert-login.ts";
 import { expertJobKind, expertTool, wakeRoute } from "./expert.ts";
+import { readingLoops, readingRoutes, readingsConfig } from "./readings/index.ts";
 import { inboundTokenVar } from "../jobs/inbound.ts";
 import { hasValue, renderAggregate, renderDescribe, renderFind, renderRead, renderReads, renderTimeline, type AggregateAnswer, type DescribeAnswer, type FindAnswer, type NodeOut, type ReadAnswer, type TimelineAnswer } from "./render.ts";
 
@@ -77,6 +78,9 @@ import { hasValue, renderAggregate, renderDescribe, renderFind, renderRead, rend
  *   its login the expert runs on its own Claude login; when it ends, the expert's notice comes in on the hook route
  *             `/lookout/expert-login` (with the same inbound token) and the control bot's login card renews it
  *             (expert-login.ts, control/login-cards.ts): the code never reaches her or a chat.
+ *   pages     a page the expert cannot read she reads for it, once the owner approved it on a card: in a conversation
+ *             apart from every chat, in a window porchkit holds to looking (readings/index.ts). No tool of a chat is
+ *             part of it.
  *   secrets   the tokens are redacted from turn transcripts (`[REDACTED:lookout]`).
  *
  *   SHUVI_LOOKOUT_URL     lookout's base URL, e.g. https://lookout.example.ts.net   (both set: on)
@@ -112,7 +116,7 @@ export function lookoutConfig(env: Record<string, string | undefined>): LookoutC
   const noticeToken = env[inboundTokenVar("lookout")]?.trim() || null;
   const loginToken = env.SHUVI_LOOKOUT_LOGIN_TOKEN?.trim() || null;
   const uiUrl = env.SHUVI_LOOKOUT_UI_URL?.trim().replace(/\/+$/, "") || null;
-  return {
+  const cfg: LookoutConfig = {
     url: url.replace(/\/+$/, ""),
     token,
     ownerId: ownerIdFrom(env),
@@ -123,6 +127,7 @@ export function lookoutConfig(env: Record<string, string | undefined>): LookoutC
     expertDeadlineMs: positive(env.SHUVI_LOOKOUT_EXPERT_DEADLINE_MIN, 60) * 60_000,
     uiUrl,
   };
+  return { ...cfg, readings: readingsConfig(env, cfg) };
 }
 
 /**
@@ -483,12 +488,12 @@ export const lookout = defineCapability<LookoutConfig>({
     lookout_expert: "Only the owner talks with lookout's expert through her.",
   },
   jobKinds: (cfg) => [expertJobKind(cfg, lookoutOf(cfg))],
-  hookRoutes: (cfg) => (cfg.noticeToken ? [noticeRoute(cfg.noticeToken), wakeRoute(cfg.noticeToken)] : []),
+  hookRoutes: (cfg) => [...(cfg.noticeToken ? [noticeRoute(cfg.noticeToken), wakeRoute(cfg.noticeToken)] : []), ...(cfg.readings ? readingRoutes(cfg.readings) : [])],
   section: (ctx, cfg) => section(isOwnerDm(ctx.chat, cfg.ownerId) ? "dm" : ctx.chat.kind === "group" ? "group" : "other", catalogueText(ctx.db), cfg.uiUrl),
   contact(c, ctx, cfg) {
     keepContact(ctx.db, cfg.ownerId, c, ctx);
   },
-  loops: ({ db }, cfg) => [
+  loops: ({ db, signal, onLeave }, cfg) => [
     {
       name: "lookout-contacts",
       everyMs: DRAIN_EVERY_MS,
@@ -511,6 +516,7 @@ export const lookout = defineCapability<LookoutConfig>({
         return CATALOGUE_EVERY_MS;
       },
     },
+    ...(cfg.readings ? readingLoops({ db, signal, onLeave }, cfg.readings) : []),
   ],
   secrets: (cfg) => ({
     lookout: cfg.token,

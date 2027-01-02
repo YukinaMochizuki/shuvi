@@ -182,7 +182,7 @@ export interface SongFetch {
 
 // ---- /browse (porchkit's docs/decisions/desktop.md; the fields shuvi reads) --------------------------------
 
-/** A session id porchkit accepts: shuvi sends `chat-<chat id>`. */
+/** A session id porchkit accepts: shuvi sends `chat-<chat id>`, and `look-<request id>` for a page read for lookout's expert. */
 export const BROWSE_SESSION = /^[A-Za-z0-9_-]{1,64}$/;
 
 export interface BrowseStatus {
@@ -230,6 +230,8 @@ export interface BrowseAnswer {
   tabs?: { index: number; url?: string | null; title?: string | null; active?: boolean }[];
   /** porchkit thinks the page is a checkout: placing the order needs `approved`. */
   checkout?: boolean;
+  /** The session is held to looking at one site (named `look-…`; capabilities/lookout/readings/page.ts). */
+  look_only?: boolean | null;
   notes?: string[];
   screenshot?: BrowseImage | null;
   /** The page as a PDF (`{action: "pdf"}`), in the file cache. */

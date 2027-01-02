@@ -1164,6 +1164,66 @@ export const stickerLibrary = sqliteTable(
   (t) => [uniqueIndex("sticker_library_file_n").on(t.file, t.n), index("sticker_library_pack_n").on(t.pack, t.n)],
 );
 
+/** A page a reading kept (src/capabilities/lookout/readings/page.ts); `image` is a file name under `<data>/page-readings`. */
+export interface KeptPage {
+  url: string;
+  title: string | null;
+  text: string;
+  /** The text went on past what a reading may keep. */
+  cut?: boolean;
+  image: string | null;
+}
+
+/**
+ * Pages lookout's expert asked her to read for it (src/capabilities/lookout/readings/), one row per request. It belongs
+ * to no chat and is no turn: the owner answers its cards in the control bot, and a process of its own reads the page.
+ */
+export const pageReadings = sqliteTable(
+  "page_readings",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    /** The expert's own key for the request: a retried POST lands once. */
+    key: text("key").notNull().unique(),
+    /** lookout's session that asked, which is told the outcome. */
+    session: text("session").notNull(),
+    url: text("url").notNull(),
+    question: text("question").notNull(),
+    /** Asked by a run nobody talks with: at most `MAX_UNATTENDED` of them per session. */
+    unattended: integer("unattended", { mode: "boolean" }).notNull(),
+    /**
+     * waiting (its card goes out at `due_at`) → asked → due (to be read from `due_at` on) → reading → read, with paused
+     * (a card about one button waits) → due in between; or declined, expired (nobody answered), failed (`error`).
+     */
+    state: text("state", { enum: ["waiting", "asked", "due", "reading", "paused", "read", "declined", "expired", "failed"] }).notNull(),
+    dueAt: text("due_at").notNull(),
+    /** The card about the page, and the one about a button or another site last asked while reading it. */
+    approvalId: integer("approval_id"),
+    cardId: integer("card_id"),
+    approvedAt: text("approved_at"),
+    /** The reading's process, alive while `pid` started at `pid_start` (server/spawn.ts); null until it has taken the row. */
+    pid: integer("pid"),
+    pidStart: text("pid_start"),
+    startedAt: text("started_at"),
+    /** Since when it is tried again because the browser was taken or down; null while it has its window. */
+    noWindowSince: text("no_window_since"),
+    /** Starts since the last one that ended in order. */
+    attempts: integer("attempts").notNull().default(0),
+    /** Its conversation with the model, resumed after a card or a restart. */
+    conversation: text("conversation"),
+    pages: text("pages", { mode: "json" }).notNull().$type<KeptPage[]>().default([]),
+    /** What she handed back in her own words. */
+    remarks: text("remarks"),
+    error: text("error"),
+    createdAt: text("created_at").notNull(),
+    endedAt: text("ended_at"),
+    /** lookout has taken the outcome. */
+    toldAt: text("told_at"),
+    /** The pages and remarks are gone, `KEEP_MS` after the end; the row stays, for what he declined. */
+    purgedAt: text("purged_at"),
+  },
+  (t) => [index("page_readings_state").on(t.state), index("page_readings_session").on(t.session)],
+);
+
 /**
  * Prewarms (src/capabilities/media/prewarm.ts): each link of a message that starts a turn (and of the message
  * it replies to), read through porchkit's `/read` as soon as the message is recorded, alongside the turn being

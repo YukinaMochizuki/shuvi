@@ -10,6 +10,7 @@
  */
 
 import type { KeySort } from "./fields.ts";
+import type { ReadingsConfig } from "./readings/index.ts";
 
 export interface LookoutConfig {
   /** The base URL, without a trailing slash. */
@@ -38,6 +39,8 @@ export interface LookoutConfig {
    * Unset: none of them.
    */
   uiUrl?: string | null;
+  /** Reading a page for the expert (readings/index.ts); null or absent: off. */
+  readings?: ReadingsConfig | null;
 }
 
 /** The most ids one batch read takes. */
